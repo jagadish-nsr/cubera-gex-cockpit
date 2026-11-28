@@ -5250,6 +5250,34 @@ def _go_position_alerts(sym: str, dash=None) -> list[dict]:
     return out
 
 
+# 28-Nov: a refresh that moves an open GO's mark by more than this fraction of the last
+# valid mark is held back once. It is accepted only if the next refresh confirms it.
+# Limit: a feed that stays wrong for two refreshes is accepted. This catches single-tick
+# spikes only. Stops booked at a stale or inflated peak need the settlement change.
+MARK_MAX_JUMP_FRAC = 0.5
+MARK_CONFIRM_TOL_FRAC = 0.1
+_PENDING_MARK_JUMP: dict[str, float] = {}
+
+
+def _mark_jump_check(decision_id, prev_mark, new_mark) -> str:
+    """'accept' or 'hold'. Pure except for the pending-confirmation table."""
+    if prev_mark is None or float(prev_mark) == 0:
+        _PENDING_MARK_JUMP.pop(str(decision_id), None)
+        return "accept"
+    prev_abs = abs(float(prev_mark))
+    new_abs = abs(float(new_mark))
+    jump = abs(new_abs - prev_abs) / max(prev_abs, 1.0)
+    if jump <= MARK_MAX_JUMP_FRAC:
+        _PENDING_MARK_JUMP.pop(str(decision_id), None)
+        return "accept"
+    pending = _PENDING_MARK_JUMP.get(str(decision_id))
+    if pending is not None and abs(new_abs - pending) <= MARK_CONFIRM_TOL_FRAC * max(pending, 1.0):
+        _PENDING_MARK_JUMP.pop(str(decision_id), None)
+        return "accept"
+    _PENDING_MARK_JUMP[str(decision_id)] = new_abs
+    return "hold"
+
+
 def _record_mark_audit_safe(decision_id, source, mark_premium, mark_spot, legs) -> None:
     """Write the mark audit row. Logging only: a failure here must never block a mark."""
     try:
@@ -5306,6 +5334,13 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
             else:
                 net -= float(px)
         if priced == 0:
+            continue
+        if _mark_jump_check(row["decision_id"], row.get("mark_premium"), round(net, 2)) == "hold":
+            _record_mark_audit_safe(row["decision_id"], "held_jump", round(net, 2), spot, audit_legs)
+            log.warning(
+                "GO mark held: %s moved from %s to %s in one refresh; accepted only if confirmed",
+                row["decision_id"], row.get("mark_premium"), round(net, 2),
+            )
             continue
         if go_eff.mark_open(
             row["decision_id"],

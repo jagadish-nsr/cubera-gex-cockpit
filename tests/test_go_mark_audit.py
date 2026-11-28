@@ -110,3 +110,70 @@ def test_refresh_records_expiry_used_and_keeps_mark(ge, monkeypatch):
     assert legs[0]["expiry_used"] == "2026-11-17"
     assert legs[0]["price"] == 28.5
     assert legs[0]["strike"] == 25500.0
+
+
+# --- 28-Nov: single-tick mark jump guard -------------------------------------------
+
+def test_mark_jump_small_move_accepted_and_clears_pending():
+    import web_server as ws
+
+    ws._PENDING_MARK_JUMP.clear()
+    assert ws._mark_jump_check("d1", -30.0, -40.0) == "accept"  # 33% move
+    assert "d1" not in ws._PENDING_MARK_JUMP
+
+
+def test_mark_jump_first_big_move_held_then_confirmed():
+    import web_server as ws
+
+    ws._PENDING_MARK_JUMP.clear()
+    assert ws._mark_jump_check("d2", -30.0, -143.3) == "hold"  # 4.8x in one refresh
+    assert ws._mark_jump_check("d2", -30.0, -143.3) == "accept"  # confirmed next refresh
+
+
+def test_mark_jump_unconfirmed_spike_does_not_stick():
+    import web_server as ws
+
+    ws._PENDING_MARK_JUMP.clear()
+    assert ws._mark_jump_check("d3", -30.0, -143.3) == "hold"
+    assert ws._mark_jump_check("d3", -30.0, -31.0) == "accept"  # back to normal, spike dropped
+    assert ws._mark_jump_check("d3", -30.0, -143.3) == "hold"  # a new spike is held again
+
+
+def test_mark_jump_first_mark_always_accepted():
+    import web_server as ws
+
+    ws._PENDING_MARK_JUMP.clear()
+    assert ws._mark_jump_check("d4", None, -28.5) == "accept"
+
+
+def test_refresh_holds_single_tick_spike_without_writing_mark(ge, monkeypatch):
+    import config
+    import web_server as ws
+
+    ws._PENDING_MARK_JUMP.clear()
+    decision = {
+        "contracts": [{"action": "BUY", "opt_type": "CE", "strike": 25500.0, "expiry": ""}],
+    }
+    monkeypatch.setattr(config, "is_market_open", lambda: True)
+    monkeypatch.setattr(ge, "list_open", lambda sym, include_decision=True: [
+        {"decision_id": "dec-J", "decision": decision, "mark_premium": -28.5},
+    ])
+    marks = []
+    monkeypatch.setattr(ge, "mark_open", lambda decision_id, **kw: marks.append(kw["mark_premium"]) or {})
+
+    chain = _chain()
+    chain.loc[(chain["strike"] == 25500.0) & (chain["expiry"] == "2026-11-17"), "mid"] = 143.3
+
+    class _Dash:
+        contracts = chain
+        levels = type("L", (), {"spot": 25413.0})()
+
+    assert asyncio.run(ws._go_refresh_open_marks("NIFTY", _Dash())) == 0
+    assert marks == []  # the spike never reached go_open
+
+    conn = ge._conn()
+    src = [r[0] for r in conn.execute(
+        "SELECT source FROM go_mark_audit WHERE decision_id='dec-J'"
+    ).fetchall()]
+    conn.close()
+    assert src == ["held_jump"]  # held and visible in the audit trail
