@@ -214,8 +214,70 @@ CREATE INDEX idx_ci_agent_runs_week ON ci_agent_runs (role, provider, started_at
 CREATE INDEX idx_ci_agent_runs_item ON ci_agent_runs (item_id, run_id);
 """
 
+_WEEKLY_OPS_V5 = """
+-- Promotions and rollbacks seen in logs/releases.log (change management, DORA).
+CREATE TABLE ci_changes (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    tag              TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('PROMOTED','ROLLBACK')),
+    at               TEXT NOT NULL,
+    commit_sha       TEXT,
+    backlog_ids_json TEXT NOT NULL DEFAULT '[]',
+    tests_json       TEXT NOT NULL DEFAULT '{}',
+    rolled_back      INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (tag, kind, at)
+);
+
+-- One postmortem per ISO week. The narrative is always a DRAFT until an operator reviews it.
+CREATE TABLE ci_weekly_reports (
+    week             TEXT PRIMARY KEY,
+    window_start     TEXT NOT NULL,
+    window_end       TEXT NOT NULL,
+    generated_at     TEXT NOT NULL,
+    facts_json       TEXT NOT NULL,
+    narrative        TEXT,
+    narrative_source TEXT,
+    status           TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','REVIEWED')),
+    reviewed_by      TEXT,
+    reviewed_at      TEXT,
+    report_path      TEXT
+);
+
+-- A lesson needs a prevention that names a test id, a gate, or a runbook step.
+CREATE TABLE ci_lessons (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id        TEXT NOT NULL UNIQUE,
+    week           TEXT,
+    fingerprint    TEXT,
+    root_cause     TEXT NOT NULL,
+    prevention     TEXT,
+    prevention_ref TEXT,
+    status         TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','DRAFT','ACTIVE','STALE')),
+    created_at     TEXT NOT NULL,
+    checked_at     TEXT,
+    check_detail   TEXT
+);
+
+CREATE TABLE ci_ops_reports (
+    period         TEXT PRIMARY KEY,
+    generated_at   TEXT NOT NULL,
+    scorecard_json TEXT NOT NULL,
+    report_path    TEXT
+);
+
+-- Canary: a detector that no longer fires on its known-fault fixture is BROKEN.
+CREATE TABLE ci_detector_status (
+    detector   TEXT PRIMARY KEY,
+    status     TEXT NOT NULL CHECK (status IN ('OK','BROKEN')),
+    checked_at TEXT NOT NULL,
+    detail     TEXT
+);
+
+ALTER TABLE ci_session_evals ADD COLUMN source TEXT NOT NULL DEFAULT 'live';
+"""
+
 # Index i is applied when user_version == i; user_version becomes i + 1.
-MIGRATIONS: tuple[str, ...] = (_BACKLOG_V1, _MONITOR_V2, _EVALUATOR_V3, _RUNS_V4)
+MIGRATIONS: tuple[str, ...] = (_BACKLOG_V1, _MONITOR_V2, _EVALUATOR_V3, _RUNS_V4, _WEEKLY_OPS_V5)
 
 
 def now_ist_iso() -> str:

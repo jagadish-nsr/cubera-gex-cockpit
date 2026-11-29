@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from app.ci_agent import backlog, config, guards, notify
+from app.ci_agent import backlog, config, control, guards, notify
+from app.ci_agent import lessons as lessons_store
 from app.ci_agent.llm import ledger, outbound, registry
 from app.ci_agent.llm.base import NotConfigured, ProviderError, ProviderUnavailable
 from app.ci_agent.llm.settings import Settings, load_settings
@@ -220,12 +221,16 @@ def _git_status(dev_dir: Path) -> str:
 
 def plan_item(item_id: str, *, settings: Optional[Settings] = None, build=registry.build,
               dev_dir: Optional[Path] = None, dry_run: bool = False, lessons: Optional[list] = None) -> PlanOutcome:
+    if control.is_paused():
+        return PlanOutcome(False, item_id, error="the CI agent is paused (kill switch); planning is stopped")
     settings = settings or load_settings()
     dev_dir = Path(dev_dir or config.DEV_DIR)
     item = backlog.get_item(item_id)
     if item["status"] not in config.PLANNABLE:
         return PlanOutcome(False, item_id, error=f"cannot plan while {item['status']}")
     role = settings.roles["planner"]
+    if lessons is None:
+        lessons = lessons_store.for_planner(item)          # ACTIVE (operator-reviewed) lessons only
     ev_ids, ev_text = _evidence_block(item_id)
     files = [f for f in json.loads(item["implicated_files_json"] or "[]")]
     source_text, used = _source_block(dev_dir, files)

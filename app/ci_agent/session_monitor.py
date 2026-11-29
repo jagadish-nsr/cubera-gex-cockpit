@@ -17,6 +17,7 @@ health when the server is down) never counts toward clearing an open incident.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import time
@@ -27,6 +28,8 @@ from typing import Any, Optional
 
 from app.admin.db import safe_json_dumps
 from app.ci_agent import config, notify, store
+
+log = logging.getLogger("ci_agent.monitor")
 
 # --- thresholds (named; the SLO values come from docs/sli-slo.md) --------------------------
 HEALTH_FAIL_TICKS = 3  # consecutive failed health probes before "unreachable" is a P0
@@ -585,8 +588,20 @@ def write_heartbeat(now: datetime, tick: int, session_date: str, status: str) ->
     os.replace(tmp, path)
 
 
-def _body(sig: Signal, since: str) -> str:
-    return f"{sig.description} Since {since[11:16]} IST. Next: {sig.action} ({ADMIN_HINT})"
+def _body(sig: Signal, since: str, session_date: Optional[str] = None) -> str:
+    text = f"{sig.description} Since {since[11:16]} IST. Next: {sig.action} ({ADMIN_HINT})"
+    from app.ci_agent import ops
+
+    book = ops.runbook_link(sig.fingerprint)
+    if book:
+        text += f" Runbook: {book}."
+    if session_date and sig.severity in ("P0", "P1"):
+        from app.ci_agent import release_watch
+
+        note = release_watch.watch_note(session_date)
+        if note:
+            text += f" {note}"
+    return text
 
 
 def apply_signals(detection: Detection, session_date: str, now: datetime) -> dict:
@@ -652,7 +667,7 @@ def apply_signals(detection: Detection, session_date: str, now: datetime) -> dic
     # Notifications go out after the DB transaction so a slow channel never holds the lock.
     for event, sig, since in to_notify:
         title = sig.title if event != "incident.flapping" else f"Flapping: {sig.title}"
-        body = _body(sig, since) if event != "incident.flapping" else (
+        body = _body(sig, since, session_date) if event != "incident.flapping" else (
             f"This alert reopened {FLAP_NOTICE_AT} times today; further reopens are not notified. "
             f"Latest: {sig.description}")
         notify.notify(event, sig.severity, sig.fingerprint, title, body, now=now)
@@ -664,6 +679,15 @@ def apply_signals(detection: Detection, session_date: str, now: datetime) -> dic
                           f"Cleared at {stamp_closed[11:16]} IST after opening at {row['first_seen_at'][11:16]} IST.",
                           now=now, cooldown_s=60)
     return summary
+
+
+def _quota_util(ops: Optional[dict]) -> Optional[float]:
+    """Chain calls in the last minute over the per-minute ceiling (None when either is unknown)."""
+    calls = _g(ops or {}, "external", "rate_gate", "chain", "calls")
+    limit = _g(ops or {}, "external", "rate_gate", "chain", "limit_per_min")
+    if isinstance(calls, (int, float)) and isinstance(limit, (int, float)) and limit > 0:
+        return round(calls / limit, 3)
+    return None
 
 
 def snapshot_payload(obs: Observation) -> dict:
@@ -684,6 +708,7 @@ def snapshot_payload(obs: Observation) -> dict:
         "open_circuits": [k for k, v in (probes.get("circuits") or {}).items()
                           if str(v.get("state", "CLOSED")).upper() == "OPEN"],
         "gate_wait_p95_ms": _g(ops, "external", "rate_gate", "chain", "wait_p95_ms"),
+        "chain_quota_util": _quota_util(ops),
         "http_rpm": _g(ops, "http", "rpm"),
         "http_p95_ms": _g(ops, "http", "p95_ms"),
         "loop_lag_p95_ms": _g(ops, "http", "loop_lag_p95_ms"),
@@ -760,8 +785,21 @@ def run_tick(
                      (now.astimezone(store.IST).isoformat(timespec="seconds"), sdate,
                       safe_json_dumps(payload, max_chars=6000)))
     result.summary = apply_signals(detection, sdate, now)
+    try:
+        from app.ci_agent import ops
+
+        ops.check_error_budget(sdate, now)
+        ops.check_quota(sdate, now)
+    except Exception:  # noqa: BLE001 - an ops-check bug must not stop the monitor tick
+        log.exception("ops checks failed")
     notify.due_repeats(now)
     notify.release_held(now)
+    try:
+        from app.ci_agent import release_watch
+
+        release_watch.scan(now=now)
+    except Exception:  # noqa: BLE001 - release-log trouble must not stop the monitor tick
+        log.exception("release watch failed")
     save_state(state)
     write_heartbeat(now, state["tick"], sdate, "ok")
     return result

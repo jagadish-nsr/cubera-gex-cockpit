@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from app.ci_agent import backlog, config, guards, notify
+from app.ci_agent import backlog, config, control, guards, notify
 from app.ci_agent.llm import ledger, outbound, registry
 from app.ci_agent.llm.base import NotConfigured, ProviderError, ProviderUnavailable
 from app.ci_agent.llm.settings import Settings, load_settings
@@ -137,6 +137,10 @@ def apply(item_id: str, plan_hash: str, *, settings: Optional[Settings] = None, 
     _check_dev_dir(dev_dir)
 
     name, model = row["fixer_provider"], row["fixer_model"]
+    if control.is_paused() and name != "manual":      # manual work is never blocked by the kill switch
+        return FixOutcome(False, config.APPROVED,
+                          "the CI agent is paused (kill switch); the item stays APPROVED. Resume it, or use the "
+                          "manual provider", guidance=row["cursor_prompt"])
     provider, why = _resolve_fixer(settings, name, model, build)
     if provider is None:                                            # no silent fallback: stay APPROVED
         notify.notify("fix.provider_unavailable", "P1", f"FIXPROV|{item_id}",

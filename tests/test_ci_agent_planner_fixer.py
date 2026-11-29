@@ -476,3 +476,33 @@ def test_failed_fix_can_be_cleaned_and_replanned_with_a_fresh_approval(dev_repo)
     new_hash = planner.plan_item(item, settings=make_settings(), dev_dir=dev_repo).plan_hash
     row = backlog.get_item(item)
     assert row["status"] == config.PLANNED and row["approved_by"] is None and new_hash
+
+
+# ---------------------------------------------------------------------------
+# Kill switch
+# ---------------------------------------------------------------------------
+
+def test_kill_switch_stops_the_planner_and_the_remote_fixer_but_not_manual_work(dev_repo):
+    from app.ci_agent import control
+
+    item, h = approved_item(dev_repo)
+    control.pause("jag", "freeze")
+    out = planner.plan_item(seed_item(severity="P2"), settings=make_settings(), dev_dir=dev_repo)
+    assert not out.ok and "paused" in out.error
+    fx = fixer.apply(item, h, settings=make_settings(), dev_dir=dev_repo)
+    assert not fx.ok and fx.status == config.APPROVED and "paused" in fx.message
+    assert backlog.get_item(item)["status"] == config.APPROVED and "ci-fix" not in git(dev_repo, "branch")
+    assert STATE.get("implement_prompt") is None                      # the provider was never called
+
+    control.resume("jag")
+    STATE["edit"] = good_edit
+    assert fixer.apply(item, h, settings=make_settings(), dev_dir=dev_repo).status == config.READY_FOR_PROMOTE
+
+
+def test_kill_switch_never_blocks_the_manual_provider(dev_repo):
+    from app.ci_agent import control
+
+    item, h = approved_item(dev_repo, provider="manual")
+    control.pause("jag")
+    out = fixer.apply(item, h, settings=make_settings(fixer_provider="manual"), dev_dir=dev_repo)
+    assert out.ok and out.awaiting_manual

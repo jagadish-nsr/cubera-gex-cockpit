@@ -38,3 +38,18 @@ providers:
 
 # Candidate planners run on the same findings read-only; results are never written to the backlog.
 shadow_providers: []
+
+# Operational-excellence thresholds. Changed here, never in code. Any key left out uses the code default.
+ops:
+  slo_target: 0.99            # readiness >= 99% of the 360 minutes in 09:20-15:20 (docs/sli-slo.md)
+  budget_warn_frac: 0.5       # warn at 50% of the 3.6-minute session budget
+  budget_critical_frac: 1.0
+  backup_max_age_h: 26
+  quota_util: 0.8             # Dhan chain calls over the per-minute ceiling ...
+  quota_minutes: 10           # ... for this many consecutive minutes
+  disk_days_min: 14
+  heartbeat_green: 0.95
+  heartbeat_amber: 0.80
+  cfr_green: 0.15
+  cfr_amber: 0.30
+  drill_max_age_days: 35

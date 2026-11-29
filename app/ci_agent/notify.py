@@ -108,6 +108,11 @@ class Channels:
 _channels: Any = Channels()
 
 
+def direct_macos(title: str, body: str, *, sound: bool = True) -> None:
+    """macOS notification that skips the router and its database. For the dead-man switch only."""
+    _channels.macos(redact(title)[:200], redact(body)[:400], sound=sound)
+
+
 def set_channels(channels: Any) -> Any:
     """Install a channel implementation (tests). Returns the previous one."""
     global _channels
