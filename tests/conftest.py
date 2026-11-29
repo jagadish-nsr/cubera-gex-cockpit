@@ -44,6 +44,14 @@ def guard_live_sentinel_db(tmp_path, monkeypatch):
     yield db_path
 
 
+@pytest.fixture(autouse=True)
+def guard_live_ci_agent_db(tmp_path, monkeypatch):
+    """No unit test may touch ~/.cubera/ci_agent.db, the shared approval ledger."""
+    path = tmp_path / "ci_agent_guard" / "ci_agent.db"
+    monkeypatch.setenv("CUBERA_CI_DB", str(path))
+    yield path
+
+
 @pytest.fixture(scope="session")
 def _market_snapshot_copy(tmp_path_factory):
     import shutil
