@@ -214,6 +214,8 @@ ws_manager = ConnectionManager()
 
 from app.admin.routes import register_admin_routes
 register_admin_routes(app)
+from app.admin.ci_routes import register_ci_routes
+register_ci_routes(app)
 
 
 def _run_lane(name: str, fn) -> None:

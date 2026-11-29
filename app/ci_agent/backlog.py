@@ -459,6 +459,8 @@ def transition(
     bad = set(extra or {}) - allowed_cols
     if bad:
         raise BacklogError(f"transition may not set columns {sorted(bad)}")
+    if actor == config.OPERATOR and (actor_name or "").strip().lower() in (*config.RESERVED_ACTOR_NAMES, ""):
+        raise BacklogError(f"an operator move must come from a named operator, not {actor_name!r}")
     now = now or store.now_ist_iso()
     with store.write_tx() as conn:
         _move(conn, _get_row(conn, item_id), to_status, actor, actor_name, note, now, extra)

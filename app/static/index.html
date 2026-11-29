@@ -3175,6 +3175,28 @@
 
           <div id="admin-alert-list" class="ladder-card" style="margin:14px 0"></div>
 
+          <div class="ladder-card" style="margin:14px 0" id="ci-panel">
+            <div class="admin-obs-head">
+              <h3 style="margin:0">Continuous Improvement</h3>
+              <span id="ci-state" style="font-family:var(--mono);font-size:0.74rem">—</span>
+              <button type="button" id="ci-pause" class="btn btn-secondary">Pause agent</button>
+            </div>
+            <p id="ci-summary" style="margin:6px 0;color:var(--ink-mute);font-family:var(--mono);font-size:0.74rem"></p>
+            <div id="ci-banner"></div>
+            <p id="ci-note" style="margin:6px 0;min-height:1.2em;font-size:0.76rem"></p>
+            <div class="admin-obs-toggle" id="ci-tabs" style="margin-bottom:8px">
+              <button type="button" data-view="backlog" class="admin-chip is-active">Backlog</button>
+              <button type="button" data-view="evals" class="admin-chip">Evaluations</button>
+              <button type="button" data-view="weekly" class="admin-chip">Weekly</button>
+              <button type="button" data-view="notifications" class="admin-chip">Notifications</button>
+              <button type="button" data-view="ops" class="admin-chip">Ops excellence</button>
+              <button type="button" data-view="providers" class="admin-chip">Providers</button>
+            </div>
+            <div id="ci-body"></div>
+            <div id="ci-detail" style="margin-top:12px"></div>
+          </div>
+
+
           <div class="ladder-card" style="margin-bottom:14px">
             <h3 style="margin:0 0 10px">Date-range audit</h3>
             <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-bottom:10px">
@@ -3338,6 +3360,7 @@
 
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
+  <script src="/static/js/ci_admin.js?v=2"></script>
   <script src="/static/js/cockpit.js?v=6.72"></script>
 </body>
 
