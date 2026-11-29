@@ -190,8 +190,32 @@ CREATE TABLE ci_session_evals (
 CREATE INDEX idx_ci_session_evals ON ci_session_evals (session_date);
 """
 
+_RUNS_V4 = """
+-- Every provider call the planner, fixer or narrator makes. Prompts are hashed, never stored.
+CREATE TABLE ci_agent_runs (
+    run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id       TEXT,
+    role          TEXT NOT NULL CHECK (role IN ('planner','fixer','narrator')),
+    provider      TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    prompt_hash   TEXT,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    status        TEXT NOT NULL,
+    error         TEXT,
+    tokens_in     INTEGER,
+    tokens_out    INTEGER,
+    cost_usd      REAL,
+    fallback_from TEXT,
+    redactions    INTEGER NOT NULL DEFAULT 0,
+    external_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX idx_ci_agent_runs_week ON ci_agent_runs (role, provider, started_at);
+CREATE INDEX idx_ci_agent_runs_item ON ci_agent_runs (item_id, run_id);
+"""
+
 # Index i is applied when user_version == i; user_version becomes i + 1.
-MIGRATIONS: tuple[str, ...] = (_BACKLOG_V1, _MONITOR_V2, _EVALUATOR_V3)
+MIGRATIONS: tuple[str, ...] = (_BACKLOG_V1, _MONITOR_V2, _EVALUATOR_V3, _RUNS_V4)
 
 
 def now_ist_iso() -> str:

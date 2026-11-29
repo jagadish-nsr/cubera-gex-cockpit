@@ -1,0 +1,40 @@
+# Continuous-improvement agent: which model does which job.
+# Override locally in ~/.cubera/ci_agent.local.yaml or with CUBERA_CI_* env vars.
+# Contains no secrets: keys are read from the env var named in api_key_env.
+
+allow_remote: true        # false = every role must use a local provider (ollama, manual)
+
+roles:
+  planner:                # read-only: drafts root cause, fix plan, test plan, success metric
+    provider: cursor_sdk
+    model: composer-2.5
+    timeout_s: 600
+    max_calls_per_week: 60
+    fallback: [ollama]    # allowed because the planner never writes
+  fixer:                  # writes inside the isolated fix worktree only
+    provider: cursor_sdk
+    model: composer-2.5
+    timeout_s: 1800
+    max_calls_per_week: 15
+    fallback: []          # must stay empty: approval binds the provider and model
+  narrator:               # weekly narrative and drafts
+    provider: ollama
+    model: gemma4:12b
+    timeout_s: 180
+    max_calls_per_week: 30
+    fallback: []
+
+providers:
+  cursor_sdk:
+    api_key_env: CURSOR_API_KEY
+  ollama:
+    base_url: http://localhost:11434
+    model: gemma4:12b     # used when ollama is a fallback for a role whose model is another provider's
+  manual: {}
+  claude_cli:             # registered, adapter not built yet
+    command: claude
+  gemini:                 # registered, adapter not built yet
+    api_key_env: GEMINI_API_KEY
+
+# Candidate planners run on the same findings read-only; results are never written to the backlog.
+shadow_providers: []
