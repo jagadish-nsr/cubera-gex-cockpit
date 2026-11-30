@@ -3,7 +3,78 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: DEFERRED 2, PROMOTED 14
+Status counts: REGRESSION 2, READY_FOR_PROMOTE 1, PLANNED 2, DEFERRED 2, PROMOTED 1, VERIFIED 11
+
+## REGRESSION
+
+### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
+
+- Workflow: order_flow; category: reliability
+- Seen 3 time(s), first 2026-11-26, last 2026-11-30
+- Fingerprint: `89562c25104b18c5`
+- Root cause: The silence poll treated an older hole inside the window as a live gap while ticks were fresh, so SENSEX-FUT was resynced over and over.
+- Fix plan: Resync only when the latest 1-minute bar is stale, or when ticks themselves go quiet. Already on dev; this promote ships it.
+- Test plan: sentinel/feed/live.py trailing_1m_gap_minutes; a fresh tick with an older hole does not schedule a resync.
+- Target files: `sentinel/feed/live.py`
+- Success metric: SENSEX-FUT silence resyncs in one session (baseline 20, expect down, min sample 1)
+- Plan hash: `f0227f680476`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
+
+- Workflow: market_data; category: data-quality
+- Seen 2 time(s), first 2026-11-27, last 2026-11-30
+- Fingerprint: `0d8ffd4625bb2349`
+- Root cause: A degraded chain was written with stale left false, so one bad row was not flagged.
+- Fix plan: A degraded chain marks the tape row stale. Already on dev; this promote ships it.
+- Test plan: tests/test_timeseries.py::test_degraded_chain_marks_the_row_stale
+- Target files: `app/timeseries.py`
+- Success metric: degraded tape rows stored with stale false (baseline 1, expect down, min sample 1)
+- Plan hash: `abcb1c9d8129`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+## READY_FOR_PROMOTE
+
+### CI-0019 [P2] Burst of slow HTTP responses
+
+- Workflow: topology; category: live-PERFORMANCE
+- Seen 1 time(s), first 2026-11-30, last 2026-11-30
+- Fingerprint: `211ae4683a799215`
+- Root cause: The root cause is not established yet. E1 shows one burst of slow responses (LIVE|ops.http-slow). It spans 09:03:03 to 11:18:45 IST, lasts 11 ticks with 1 flap, and was RESOLVED by eval time. Three routes with unrelated code paths were slow together: /api/cockpit-data (p95 2712.1 ms), /api/go/decision (p95 1601.4 ms) and /api/admin/status (p95 1375.3 ms). The first two do their work on asyncio.to_thread workers in web_server.py (_aload_active_dashboard, then _build_cockpit_data_sync or _finalize_decision_sync). /api/admin/status is a plain sync route in app/admin/routes.py that runs on the Starlette threadpool and reads SQLite plus WAL file sizes. Because unrelated handlers slowed down at the same moment, the likely cause is contention on a shared resource: the GIL, worker-thread saturation, or SQLite/WAL. A single slow handler would not explain it. E1 cannot tell these apart, and nothing records which stage of a request used the time. So any code change aimed at a guessed cause would be speculation. The first gap to close is that a slow request leaves no per-stage timing.
+- Fix plan: Diagnose first, and do not tune guessed code paths. In web_server.py, time the two stages of get_cockpit_data and get_go_decision: (a) the dashboard load from _aload_active_dashboard, including time spent waiting for a worker thread, and (b) the sync build or finalize step. Return them as a standard Server-Timing response header, for example 'load;dur=..., build;dur=...'. Also log them on the existing slow-request log line so the post-session audit can group slow requests by stage. Do not change business logic, response bodies, caching, the GEX sign convention or the stale-data handling. The 503 dashboard_unavailable path must keep failing loudly, and it gets the header too. When the next burst happens, its stage breakdown names the real cause, and the actual fix goes in a follow-up item backed by that evidence. Before merging, cross-check E1 against the post-session topology audit for 2026-11-30, as the backlog item's suggested check says.
+- Test plan: Add a test to tests/test_web_server_endpoints.py. Monkeypatch _aload_active_dashboard so it returns a fixture DashboardData after a short deterministic delay, and monkeypatch _build_cockpit_data_sync with its own short delay. Call GET /api/cockpit-data?symbol=NIFTY through the TestClient. Assert that the response has a Server-Timing header with both 'load' and 'build' entries, each dur at least the injected delay. Assert the same for GET /api/go/decision with its load and finalize stages. Add a second case where the patched loader returns None: assert status 503 with error=dashboard_unavailable, and that the header still carries the load stage. Before the fix there is no Server-Timing header, so both tests fail. After the fix they pass. Run the existing cockpit-data and GO tests unchanged to show the response bodies did not change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: p95_ms of /api/cockpit-data in top_slow_routes during LIVE|ops.http-slow incidents (baseline 2712.1, expect down, min sample 5)
+- Plan hash: `b9bb4f6d6c0a`
+- Approved by admin at 2026-11-30T23:02:07+05:30 (fixer manual/dev-session)
+
+## PLANNED
+
+### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
+
+- Workflow: market_data; category: data-quality
+- Seen 1 time(s), first 2026-11-30, last 2026-11-30
+- Fingerprint: `aa6907e4c79ac70d`
+- Root cause: E1 shows one stale row on the BANKNIFTY tape. The session has 46 of 76 expected rows, and the largest gap between rows is 17 minutes. In scripts/log_timeseries.py, capture_once() sets row['stale'] from three sources: OI staleness, a degraded chain, and the spot-vs-parity check in annotate_spot_check(). It then writes the row and returns a log line. That line does not say the row is stale or why. _note_capture() emits the same 'timeseries.appended' event for a stale row as for a clean one. The only visible tag is '[published book]', which does not mean stale. So the flag lands in the CSV, but the operator and obs stream get no warning and no cause (stale chain, degraded feed, or stuck spot). The cause of this particular row cannot be determined from E1 alone. The flag itself is correct and should not be suppressed. The problem is that it is silent at capture time, and that silence is the defect I can fix from this file. The 17-minute gap and the 46/76 row count are a separate coverage problem. E1 does not show that they are related to the stale row.
+- Fix plan: In capture_once() in scripts/log_timeseries.py, when row['stale'] is truthy, add a '  [STALE: <reasons>]' tag to the returned log line. Build the reasons from what the function already has in hand: the spot_stale flag on strike_rows[0], getattr(data, 'is_degraded', False), getattr(levels, 'oi_stale', False), and from_published. In _note_capture(), when the message contains '[STALE', emit a WARNING 'timeseries.stale' event with ok=False and workflow='timeseries', next to the existing event. Keep writing the row with stale=1 exactly as now. Do not drop, repair, or relabel it, and do not change the GEX convention or any lot size.
+- Test plan: Add tests/test_log_timeseries_stale_visibility.py. It monkeypatches published_book/load_dashboard to return a fake bundle with a symbol of BANKNIFTY, is_degraded=True and a minimal levels object. It stubs the app.timeseries writers so they write to tmp_path. (1) Call capture_once() and assert the returned line contains '[STALE' and 'degraded'. This fails before the fix because no tag exists. (2) Repeat with strike rows whose spot_stale=1 and assert the reason is 'spot'. (3) Repeat with a clean bundle and assert there is no '[STALE' tag. (4) Capture app.obs.event calls, call _note_capture() with a '[STALE' message, and assert a WARNING 'timeseries.stale' event with ok=False is emitted. Assert that a clean message emits none. (5) Assert the written row still has stale=True, so the flag is not lost or hidden. Use BANKNIFTY and SENSEX fixtures, with exact symbol equality and no substring checks.
+- Target files: `scripts/log_timeseries.py`
+- Success metric: stale_rows per BANKNIFTY session in the session evaluation, with each stale row also carrying a logged cause (the 'timeseries.stale' event) (baseline 1, expect down, min sample 5)
+- Plan hash: `e1161bb01322`
+
+### CI-0018 [P3] SENSEX tape carries 1 rows flagged stale
+
+- Workflow: market_data; category: data-quality
+- Seen 1 time(s), first 2026-11-30, last 2026-11-30
+- Fingerprint: `1e5529fb58663605`
+- Root cause: E1 shows 1 stale row out of 45 captured on SENSEX. The flag itself is correct. It comes from build_row, where stale is oi_stale or is_degraded, and from the strike-level spot_stale check that capture_once ORs into row['stale']. The problem is that the capture path never says why the row is stale. The log line printed by capture_once, the 'timeseries.appended' event from _note_capture, and the published-book fallback all carry the same text for a stale row as for a clean one. The only trace is the stale CSV column. So the cause of the one stale row (OI staleness, degraded chain, stuck chain spot, or a reused published pickle up to 180s old) cannot be told from the evidence. E1 gives no reason and no per-row detail. E1 also shows a coverage gap: 45 rows against 76 expected, a max gap of 14 min, and a last row at 15:27. That gap is a separate issue and is not explained by the stale flag. This item is a visibility defect in the capture path, not wrong data. Stale data is already flagged in the CSV, but it is not announced loudly or attributed to a cause when it is captured.
+- Fix plan: Change only scripts/log_timeseries.py, and leave the flag logic untouched. Do not suppress, drop, or relabel any stale row. In capture_once, work out the reasons for a stale row from existing fields: levels.oi_stale, data.is_degraded, strike_rows[0].get('spot_stale'), and from_published. Then (1) add a visible 'STALE(<reasons>)' tag to the returned log line, in the same place as the existing published_tag, so a stale row is never printed like a live one. (2) Have _note_capture emit a WARNING 'timeseries.stale' event with the symbol and the reason list when the returned row or line is stale. Keep the 'skipped' and 'appended' events as they are. Reasons are plain strings, with no substring matching on symbol names. No change to the lot sizes, the GEX sign model, or the CSV schema.
+- Test plan: Add a regression test, for example tests/test_log_timeseries_stale.py. Monkeypatch published_book and load_dashboard to return a fake dashboard bundle with levels.oi_stale=True. Do the same for is_degraded=True, and for a strike snapshot that trips spot_stale. Monkeypatch append_if_due, append_strike_rows and the obs event sink. Call capture_once and _note_capture. Assert that the returned line contains 'STALE' with the matching reason, and that a 'timeseries.stale' WARNING event is emitted with that reason. Add a control case with a clean bundle: the line has no 'STALE' and no stale event is emitted. Before the fix the stale case fails, because the line carries no tag and no event is emitted. After the fix all cases pass. Also assert that the stale CSV column value is unchanged from today, so the flag is not weakened.
+- Target files: `scripts/log_timeseries.py`
+- Success metric: stale_rows per SENSEX session, as in the E1 tape evaluation; the fix adds attribution, so a drop depends on the next fix targeting the attributed reason (baseline 1, expect down, min sample 5)
+- Plan hash: `1d54986df7fc`
 
 ## DEFERRED
 
@@ -34,6 +105,8 @@ Status counts: DEFERRED 2, PROMOTED 14
 - Plan hash: `b6a6ecc5f855`
 - Approved by admin at 2026-11-30T06:19:23+05:30 (fixer cursor_sdk/composer-2.5)
 - Promoted as admin at 2026-11-30T06:23:33+05:30
+
+## VERIFIED
 
 ### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
 
@@ -147,20 +220,6 @@ Status counts: DEFERRED 2, PROMOTED 14
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
-### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
-
-- Workflow: order_flow; category: reliability
-- Seen 2 time(s), first 2026-11-26, last 2026-11-27
-- Fingerprint: `89562c25104b18c5`
-- Root cause: The silence poll treated an older hole inside the window as a live gap while ticks were fresh, so SENSEX-FUT was resynced over and over.
-- Fix plan: Resync only when the latest 1-minute bar is stale, or when ticks themselves go quiet. Already on dev; this promote ships it.
-- Test plan: sentinel/feed/live.py trailing_1m_gap_minutes; a fresh tick with an older hole does not schedule a resync.
-- Target files: `sentinel/feed/live.py`
-- Success metric: SENSEX-FUT silence resyncs in one session (baseline 20, expect down, min sample 1)
-- Plan hash: `f0227f680476`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
 ### CI-0011 [P2] 4 paper entries were opened at or after 15:30
 
 - Workflow: go_paper; category: rules
@@ -200,19 +259,5 @@ Status counts: DEFERRED 2, PROMOTED 14
 - Target files: `analytics/watch_episode.py`, `data/pre_post_market.py`
 - Success metric: watch episodes still ACTIVE after the session (baseline 1, expect down, min sample 1)
 - Plan hash: `c80bf78004b8`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
-
-- Workflow: market_data; category: data-quality
-- Seen 1 time(s), first 2026-11-27, last 2026-11-27
-- Fingerprint: `0d8ffd4625bb2349`
-- Root cause: A degraded chain was written with stale left false, so one bad row was not flagged.
-- Fix plan: A degraded chain marks the tape row stale. Already on dev; this promote ships it.
-- Test plan: tests/test_timeseries.py::test_degraded_chain_marks_the_row_stale
-- Target files: `app/timeseries.py`
-- Success metric: degraded tape rows stored with stale false (baseline 1, expect down, min sample 1)
-- Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30

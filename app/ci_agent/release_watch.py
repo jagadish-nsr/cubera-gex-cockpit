@@ -118,6 +118,16 @@ def _record(ev: dict, when: datetime, *, announce: bool = True) -> None:
                       "monitor closely.", now=when, cooldown_s=3600)
 
 
+def session_ran_promoted_code(session_date: str, promoted_at: str) -> bool:
+    """True when this session date is one that ran the promoted code.
+
+    A promote before the F&O close is live for that same session. A promote after
+    the close is not, so a rerun of that day's evidence must not count as a recurrence.
+    """
+    first = first_session_after((promoted_at or "").replace(" ", "T"))
+    return bool(first) and session_date >= first
+
+
 def first_session_after(at_iso: str) -> Optional[str]:
     """The first live session that runs with the promoted code: the same day if it went live before the
     F&O close, otherwise the next live session day."""

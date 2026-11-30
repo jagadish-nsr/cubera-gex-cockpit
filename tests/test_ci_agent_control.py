@@ -363,6 +363,18 @@ def test_a_promoted_fix_needs_min_sample_clean_sessions_after_promotion(ch):
     assert effectiveness.check_promoted() == []               # no longer PROMOTED
 
 
+def test_evidence_on_the_promotion_session_is_not_a_clean_sample(ch):
+    item = _promoted_item("2026-11-30T08:27:00+05:30", min_sample=1)
+    _eval_run("2026-11-30")
+    with store.write_tx() as conn:
+        conn.execute(
+            "INSERT INTO ci_backlog_evidence (item_id, session_date, evidence_json, recorded_at) "
+            "VALUES (?,?,?,?)",
+            (item, "2026-11-30", "{}", "2026-11-30T16:05:00+05:30"),
+        )
+    assert effectiveness.check_promoted() == [(item, "waiting: 0/1 sessions since promotion")]
+
+
 def test_a_recurrence_after_promotion_is_a_regression_not_a_verification(ch):
     item = _promoted_item("2026-11-26T17:00:00+05:30", min_sample=1)
     f = backlog.Finding.create(workflow="topology", category="reliability", key="k-2026-11-24-P1", severity="P1",

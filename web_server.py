@@ -2768,6 +2768,24 @@ def resolve_pinned_card_fields(record: dict, active_idea, ws_ltp: float | None =
     }
 
 
+def _timing_header(stages: dict[str, float]) -> str:
+    """Server-Timing value. ``dur`` is milliseconds, per the header spec."""
+    return ", ".join(f"{name};dur={ms:.1f}" for name, ms in stages.items())
+
+
+def _with_stage_timing(payload, stages: dict[str, float], status_code: int = 200) -> JSONResponse:
+    """Return the payload unchanged and publish the stage split for the slow-request log."""
+    from fastapi.encoders import jsonable_encoder
+    from app.obs.http import note_stage_timings
+
+    note_stage_timings(stages)
+    return JSONResponse(
+        content=jsonable_encoder(payload),
+        status_code=status_code,
+        headers={"Server-Timing": _timing_header(stages)},
+    )
+
+
 @app.get("/api/cockpit-data")
 @app.get("/api/market/dashboard")
 async def get_cockpit_data(
@@ -2778,13 +2796,19 @@ async def get_cockpit_data(
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     win = window or _ACTIVE_STATE["window"]
     idx = config.get_index(sym)
+    started = time.perf_counter()
     dash = await _aload_active_dashboard(sym, win)
+    load_ms = (time.perf_counter() - started) * 1000.0
     if dash is None or getattr(dash, "levels", None) is None:
-        return JSONResponse(
+        return _with_stage_timing(
+            {"symbol": sym, "spot": 0, "kpis": {}, "error": "dashboard_unavailable"},
+            {"load": load_ms},
             status_code=503,
-            content={"symbol": sym, "spot": 0, "kpis": {}, "error": "dashboard_unavailable"},
         )
-    return await asyncio.to_thread(_build_cockpit_data_sync, sym, win, idx, dash)
+    started = time.perf_counter()
+    payload = await asyncio.to_thread(_build_cockpit_data_sync, sym, win, idx, dash)
+    build_ms = (time.perf_counter() - started) * 1000.0
+    return _with_stage_timing(payload, {"load": load_ms, "build": build_ms})
 
 
 def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) -> dict:
@@ -6058,45 +6082,50 @@ async def get_go_decision(
     win = window or _ACTIVE_STATE["window"]
     md = (mode or _GO_PREFS.get("mode") or "directional").lower()
     dp = float(delta_pref if delta_pref is not None else _GO_PREFS.get("delta_pref") or 0.50)
+    started = time.perf_counter()
     decision = await _compose_go_decision(sym, win, md, dp)
+    load_ms = (time.perf_counter() - started) * 1000.0
+    started = time.perf_counter()
+    payload = await asyncio.to_thread(_finalize_go_decision_sync, sym, win, decision)
+    finalize_ms = (time.perf_counter() - started) * 1000.0
+    return _with_stage_timing(payload, {"load": load_ms, "finalize": finalize_ms})
 
-    def _finalize_decision_sync() -> dict:
-        payload = decision.to_dict()
-        notify = None
-        auto_stage = None
-        if payload.get("state") in ("FIRE", "SCOUT"):
-            try:
-                from data.journal import go_efficiency as go_eff
-                go_eff.record_event("EMIT", payload)
-            except Exception as exc:
-                log.debug("go EMIT ledger: %s", exc)
-            if payload.get("state") == "FIRE":
-                notify = _go_maybe_notify_fire(payload)
-                auto_stage = _go_maybe_auto_stage_fire(payload)
-        working = None
+
+def _finalize_go_decision_sync(sym: str, win: str, decision) -> dict:
+    payload = decision.to_dict()
+    notify = None
+    auto_stage = None
+    if payload.get("state") in ("FIRE", "SCOUT"):
         try:
             from data.journal import go_efficiency as go_eff
-            from analytics.go_desk import working_fire_advisory
-
-            opens = go_eff.list_open(sym, include_decision=True)
-            working = working_fire_advisory(strip_decision=payload, open_rows=opens)
+            go_eff.record_event("EMIT", payload)
         except Exception as exc:
-            log.debug("go working advisory: %s", exc)
-        prefs_out = dict(_GO_PREFS)
-        wu = str(prefs_out.get("webhook_url") or "")
-        if wu:
-            prefs_out["webhook_url"] = wu[:24] + "…" if len(wu) > 24 else wu
-        return {
-            "symbol": sym,
-            "window": win,
-            "prefs": prefs_out,
-            "decision": payload,
-            "notify": notify,
-            "auto_stage": auto_stage,
-            "working": working,
-        }
+            log.debug("go EMIT ledger: %s", exc)
+        if payload.get("state") == "FIRE":
+            notify = _go_maybe_notify_fire(payload)
+            auto_stage = _go_maybe_auto_stage_fire(payload)
+    working = None
+    try:
+        from data.journal import go_efficiency as go_eff
+        from analytics.go_desk import working_fire_advisory
 
-    return await asyncio.to_thread(_finalize_decision_sync)
+        opens = go_eff.list_open(sym, include_decision=True)
+        working = working_fire_advisory(strip_decision=payload, open_rows=opens)
+    except Exception as exc:
+        log.debug("go working advisory: %s", exc)
+    prefs_out = dict(_GO_PREFS)
+    wu = str(prefs_out.get("webhook_url") or "")
+    if wu:
+        prefs_out["webhook_url"] = wu[:24] + "…" if len(wu) > 24 else wu
+    return {
+        "symbol": sym,
+        "window": win,
+        "prefs": prefs_out,
+        "decision": payload,
+        "notify": notify,
+        "auto_stage": auto_stage,
+        "working": working,
+    }
 
 
 @app.get("/api/go/feed")
