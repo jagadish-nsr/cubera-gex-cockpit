@@ -21,9 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from datetime import datetime  # noqa: E402
-
-from app.ci_agent import config, jobs, session_monitor, store  # noqa: E402
+from app.ci_agent import config, notify, session_monitor  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -44,15 +42,18 @@ def main(argv=None) -> int:
     if args.loop:
         if args.dry_run or args.force:
             ap.error("--loop cannot be combined with --dry-run or --force")
-        # Through the job wrapper: the dead-man switch looks for a `ci-monitor` row by 09:05, and a
-        # crashed loop must raise a P1 instead of just stopping.
-        code, result = jobs.run_job(
-            "ci-monitor",
-            lambda: session_monitor.run_loop(interval_s=args.interval, prod_dir=prod_dir,
-                                             base_url=args.base_url, port=args.port),
-            scheduled_for=datetime.now(store.IST).date().isoformat())
-        print(f"monitor finished after {result} tick(s)" if code == 0 else f"monitor crashed: {result['error']}")
-        return code
+        # run_loop writes its own `ci-monitor` job row (the dead-man switch reads it). A crash outside
+        # its per-tick handling must still raise a P1 and exit non-zero so launchd restarts it.
+        try:
+            ticks = session_monitor.run_loop(interval_s=args.interval, prod_dir=prod_dir,
+                                             base_url=args.base_url, port=args.port)
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+            notify.notify("job.failed", "P1", "JOB|ci-monitor", "CI monitor crashed", err[:300], cooldown_s=900)
+            print(f"monitor crashed: {err}")
+            return 1
+        print(f"monitor finished after {ticks} tick(s)")
+        return 0
 
     result = session_monitor.run_tick(
         probe=session_monitor.ProdProbe(args.base_url), prod_dir=prod_dir, force=args.force,

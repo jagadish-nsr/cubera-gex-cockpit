@@ -564,17 +564,13 @@ def test_every_scheduled_job_name_matches_a_dead_man_deadline():
     assert watched <= set(schedule.JOBS) | {"ci-monitor"}
 
 
-def test_the_monitor_loop_writes_the_ci_monitor_job_row_the_dead_man_looks_for(monkeypatch):
+def test_the_monitor_loop_exits_zero_and_leaves_job_rows_to_run_loop(monkeypatch):
     from scripts import run_ci_monitor
 
     monkeypatch.setattr(run_ci_monitor.session_monitor, "run_loop", lambda **kw: 360)
     assert run_ci_monitor.main(["--loop"]) == 0
     with store.connection() as conn:
-        row = conn.execute("SELECT job, status FROM ci_job_runs").fetchone()
-    assert (row["job"], row["status"]) == ("ci-monitor", "OK")
-    from app.ci_agent import deadman
-    with store.connection() as conn:
-        assert deadman._job_ran_today(conn, "ci-monitor", datetime.now(store.IST).date()) is not None
+        assert conn.execute("SELECT COUNT(*) FROM ci_job_runs").fetchone()[0] == 0     # no duplicate row
 
 
 def test_a_crashed_monitor_loop_exits_nonzero_with_a_p1(monkeypatch):
