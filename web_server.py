@@ -214,6 +214,8 @@ ws_manager = ConnectionManager()
 
 from app.admin.routes import register_admin_routes
 register_admin_routes(app)
+from app.admin.ci_routes import register_ci_routes
+register_ci_routes(app)
 
 
 def _run_lane(name: str, fn) -> None:
@@ -5250,6 +5252,34 @@ def _go_position_alerts(sym: str, dash=None) -> list[dict]:
     return out
 
 
+# 28-Nov: a refresh that moves an open GO's mark by more than this fraction of the last
+# valid mark is held back once. It is accepted only if the next refresh confirms it.
+# Limit: a feed that stays wrong for two refreshes is accepted. This catches single-tick
+# spikes only. Stops booked at a stale or inflated peak need the settlement change.
+MARK_MAX_JUMP_FRAC = 0.5
+MARK_CONFIRM_TOL_FRAC = 0.1
+_PENDING_MARK_JUMP: dict[str, float] = {}
+
+
+def _mark_jump_check(decision_id, prev_mark, new_mark) -> str:
+    """'accept' or 'hold'. Pure except for the pending-confirmation table."""
+    if prev_mark is None or float(prev_mark) == 0:
+        _PENDING_MARK_JUMP.pop(str(decision_id), None)
+        return "accept"
+    prev_abs = abs(float(prev_mark))
+    new_abs = abs(float(new_mark))
+    jump = abs(new_abs - prev_abs) / max(prev_abs, 1.0)
+    if jump <= MARK_MAX_JUMP_FRAC:
+        _PENDING_MARK_JUMP.pop(str(decision_id), None)
+        return "accept"
+    pending = _PENDING_MARK_JUMP.get(str(decision_id))
+    if pending is not None and abs(new_abs - pending) <= MARK_CONFIRM_TOL_FRAC * max(pending, 1.0):
+        _PENDING_MARK_JUMP.pop(str(decision_id), None)
+        return "accept"
+    _PENDING_MARK_JUMP[str(decision_id)] = new_abs
+    return "hold"
+
+
 def _record_mark_audit_safe(decision_id, source, mark_premium, mark_spot, legs) -> None:
     """Write the mark audit row. Logging only: a failure here must never block a mark."""
     try:
@@ -5306,6 +5336,13 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
             else:
                 net -= float(px)
         if priced == 0:
+            continue
+        if _mark_jump_check(row["decision_id"], row.get("mark_premium"), round(net, 2)) == "hold":
+            _record_mark_audit_safe(row["decision_id"], "held_jump", round(net, 2), spot, audit_legs)
+            log.warning(
+                "GO mark held: %s moved from %s to %s in one refresh; accepted only if confirmed",
+                row["decision_id"], row.get("mark_premium"), round(net, 2),
+            )
             continue
         if go_eff.mark_open(
             row["decision_id"],
@@ -6440,7 +6477,8 @@ async def post_go_action(payload: dict = Body(...)):
             "ltp": ltp,
         })
     ctx = decision.get("context") or {}
-    trade = journal_store.open_trade(
+    try:
+        trade = journal_store.open_trade(
         symbol=sym,
         strategy_name=f"GO_{action.upper()}",
         legs=jlegs,
@@ -6463,7 +6501,9 @@ async def post_go_action(payload: dict = Body(...)):
         notes=f"Manage {action} from GO {decision.get('id')} · confirm at broker",
         strategy_type=str(decision.get("strategy_type") or "CUSTOM"),
         go_decision={**decision, "manage_action": action, "manage_legs": legs},
-    )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     settled = None
     if action == "flatten" and open_row:
         exit_px = float(
@@ -7143,7 +7183,8 @@ async def execute_trade(payload: dict = Body(...)):
         "expiry": str(expiry),
     }
 
-    trade = journal_store.open_trade(
+    try:
+        trade = journal_store.open_trade(
         symbol=sym,
         strategy_name=strat_name,
         legs=[leg],
@@ -7154,7 +7195,9 @@ async def execute_trade(payload: dict = Body(...)):
         lot_size=total_qty,
         notes=payload.get("notes", "1-Click Web Recommendation Sizer Execution"),
         exit_by="Day before 15:15 IST",
-    )
+        )
+    except ValueError as exc:
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=400)
 
     return {
         "status": "success",
@@ -8173,17 +8216,20 @@ async def manual_trade(payload: dict = Body(...)):
     entry_prem = float(payload.get("entry_net_premium", 0.0))
     notes = payload.get("notes", "Manual web journal entry")
 
-    t = journal_store.open_trade(
-        symbol=sym,
-        strategy_name=strat,
-        legs=[],
-        entry_spot=float(payload.get("entry_spot") or 0.0),
-        entry_levels={"symbol": sym},
-        entry_regime={"symbol": sym},
-        entry_net_premium=entry_prem,
-        lot_size=qty,
-        notes=notes,
-    )
+    try:
+        t = journal_store.open_trade(
+            symbol=sym,
+            strategy_name=strat,
+            legs=[],
+            entry_spot=float(payload.get("entry_spot") or 0.0),
+            entry_levels={"symbol": sym},
+            entry_regime={"symbol": sym},
+            entry_net_premium=entry_prem,
+            lot_size=qty,
+            notes=notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "opened", "trade_id": t.trade_id}
 
 
@@ -8231,7 +8277,8 @@ async def paper_trade_structure(payload: dict = Body(...)):
     spot = float(getattr(getattr(dash, "levels", None), "spot", 0) or 0)
     levels = getattr(dash, "levels", None)
     view = getattr(dash, "view", None)
-    trade = journal_store.open_trade(
+    try:
+        trade = journal_store.open_trade(
         symbol=sym,
         strategy_name=cand.get("name") or "Structure",
         legs=legs,
@@ -8251,7 +8298,9 @@ async def paper_trade_structure(payload: dict = Body(...)):
         lot_size=int(idx.lot_size),
         notes="Paper structure from the cockpit book-balance card.",
         exit_by=cand.get("exit_by") or "",
-    )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "status": "opened",
         "trade_id": trade.trade_id,

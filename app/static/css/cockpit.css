@@ -3887,3 +3887,11 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 }
 
 
+
+/* Admin: Continuous Improvement panel */
+#ci-panel .admin-table tbody tr:hover { background: rgba(127, 127, 127, 0.08); }
+.ci-modal { position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, 0.55);
+  display: flex; align-items: center; justify-content: center; }
+.ci-modal-box { background: var(--surface-2); color: var(--ink); max-width: 760px; width: 92vw;
+  max-height: 88vh; overflow: auto; padding: 18px; border-radius: 10px; border: 1px solid var(--line-strong); }
+.ci-modal-box .form-control { display: block; width: 100%; margin: 4px 0; }

@@ -7,6 +7,18 @@ import sentinel.storage.db as sentinel_db
 
 
 @pytest.fixture(autouse=True)
+def freeze_paper_entry_clock(monkeypatch):
+    """open_trade refuses a weekday entry at or after 15:30. Pin the gate clock
+    so a suite run after the close still books the fixtures. A test that wants
+    the refusal overrides entry_now itself."""
+    from datetime import datetime, timedelta, timezone
+    import data.journal.store as store_mod
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    monkeypatch.setattr(store_mod, "entry_now", lambda: datetime(2026, 11, 26, 11, 0, tzinfo=ist))
+
+
+@pytest.fixture(autouse=True)
 def disable_live_llm(monkeypatch):
     """Keep unit tests off live Ollama/Gemini unless a test re-enables CUBERA_LLM."""
     monkeypatch.setenv("CUBERA_LLM", "0")
@@ -42,6 +54,16 @@ def guard_live_sentinel_db(tmp_path, monkeypatch):
     monkeypatch.setattr(sentinel_db, "_DB_PATH", db_path)
     sentinel_db.ensure_sentinel_schema()
     yield db_path
+
+
+@pytest.fixture(autouse=True)
+def guard_live_ci_agent_db(tmp_path, monkeypatch):
+    """No unit test may touch ~/.cubera/ci_agent.db, the shared approval ledger."""
+    path = tmp_path / "ci_agent_guard" / "ci_agent.db"
+    monkeypatch.setenv("CUBERA_CI_DB", str(path))
+    monkeypatch.setenv("CUBERA_RELEASE_LOG", str(path.parent / "releases.log"))   # never the real logs/releases.log
+    monkeypatch.setenv("CUBERA_CI_DOCS_DIR", str(path.parent / "docs"))            # generated reports, never docs/
+    yield path
 
 
 @pytest.fixture(scope="session")

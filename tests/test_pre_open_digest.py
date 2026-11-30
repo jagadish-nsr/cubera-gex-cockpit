@@ -131,7 +131,9 @@ def test_late_build_keeps_only_headlines_from_before_the_open(tmp_path, monkeypa
     got = resolve_pre_open_digest(news, None, now_ist=now, session_phase="REGULAR_SESSION")
     titles = [e["title"] for e in got["top_events"]]
     assert titles == ["Nasdaq plunges as tariff fears hit tech stocks"]
-    assert got["sealed"] is True and got["sealed_late"] is True
+    assert got["sealed"] is False
+    assert load_sealed_digest(date(2026, 11, 26)) is None
+    assert "before 09:15" in got["not_sealed_reason"]
     assert got["as_of_ist"] == "09:15 IST"
 
 

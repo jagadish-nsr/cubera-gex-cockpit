@@ -1584,6 +1584,11 @@ def _post_market_loop(symbol: str) -> None:
             except Exception as exc:
                 log.debug("rec session-end expire: %s", exc)
             try:
+                from analytics.watch_episode import expire_active_at_session_end as expire_watches
+                expire_watches(now=now)
+            except Exception as exc:
+                log.debug("watch session-end expire: %s", exc)
+            try:
                 from data.journal import paper_settlement
                 paper_settlement.settle_open_paper(now=now)
             except Exception as exc:
