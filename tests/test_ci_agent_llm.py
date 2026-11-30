@@ -1,6 +1,7 @@
 """Provider layer: registry, settings validation, adapters, outbound scanner, guards, ledger."""
 from __future__ import annotations
 
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -84,7 +85,7 @@ def test_manual_provider_hands_the_worktree_to_the_operator(tmp_path):
 
 def test_cursor_sdk_reports_missing_package_and_missing_key(monkeypatch):
     monkeypatch.setitem(sys.modules, "cursor_sdk", None)   # import raises ImportError
-    assert "not installed" in CursorSdkProvider("m").healthcheck().detail
+    assert "no sidecar" in CursorSdkProvider("m").healthcheck().detail
     with pytest.raises(ProviderUnavailable):
         CursorSdkProvider("m").generate("hi")
 
@@ -261,3 +262,89 @@ def test_weekly_cap_counts_only_calls_that_reached_the_provider():
     assert ledger.calls_this_week("fixer", "p") == 0
     runs = ledger.runs_for_item("CI-1")
     assert runs[0]["prompt_hash"] and len(runs[0]["prompt_hash"]) == 16 and runs[0]["tokens_in"] == 10
+
+
+# --- key file and the Python >= 3.10 sidecar ---------------------------------
+
+
+def test_cursor_sdk_reads_the_key_from_the_file_beside_the_store_when_env_is_empty(monkeypatch, tmp_path):
+    from app.ci_agent import config
+    calls = _fake_sdk(monkeypatch)
+    monkeypatch.delenv("CURSOR_API_KEY")
+    config.ci_db_path().parent.mkdir(parents=True, exist_ok=True)
+    (config.ci_db_path().parent / "cursor_api_key").write_text("cursor_filekey_not_real\nsecond line ignored\n")
+    CursorSdkProvider("m").generate("x", cwd=tmp_path)
+    assert calls["kw"]["api_key"] == "cursor_filekey_not_real"
+
+
+FAKE_SDK = """
+import os, types
+class CursorAgentError(Exception):
+    message = "401 unauthorized"
+    is_retryable = False
+class LocalAgentOptions:
+    def __init__(self, cwd): self.cwd = cwd
+class _Run:
+    id = "run-9"
+    def wait(self):
+        return types.SimpleNamespace(status=os.environ.get("FAKE_STATUS", "finished"), result="sidecar says hi")
+class Agent:
+    agent_id = "agent-9"
+    @classmethod
+    def create(cls, **kw):
+        if os.environ.get("FAKE_AUTH_FAIL"): raise CursorAgentError()
+        assert kw["api_key"] == "cursor_sidecar_key_not_real", kw["api_key"]
+        return cls()
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def send(self, prompt): return _Run()
+class _Models:
+    @staticmethod
+    def list(api_key=None):
+        if os.environ.get("FAKE_AUTH_FAIL"): raise CursorAgentError()
+        return [types.SimpleNamespace(id=i) for i in os.environ.get("FAKE_MODELS", "composer-2.5,auto").split(",")]
+class Cursor: models = _Models
+"""
+
+
+@pytest.fixture
+def sidecar(monkeypatch, tmp_path):
+    """The sidecar is just another interpreter on PYTHONPATH here; the parent cannot import cursor_sdk."""
+    pkg = tmp_path / "fakesdk"
+    pkg.mkdir()
+    (pkg / "cursor_sdk.py").write_text(FAKE_SDK)
+    monkeypatch.setenv("PYTHONPATH", str(pkg))
+    monkeypatch.setitem(sys.modules, "cursor_sdk", None)
+    monkeypatch.setenv("CURSOR_API_KEY", "cursor_sidecar_key_not_real")
+    return {"python": sys.executable}
+
+
+def test_sidecar_run_returns_text_and_ids_without_putting_the_key_in_argv(sidecar, tmp_path, monkeypatch):
+    seen = {}
+    real = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.update(cmd=cmd) or real(cmd, **kw))
+    res = CursorSdkProvider("composer-2.5", sidecar).generate("plan it", cwd=tmp_path)
+    assert res.text == "sidecar says hi" and res.external_ids == {"agent_id": "agent-9", "run_id": "run-9"}
+    assert "cursor_sidecar_key_not_real" not in " ".join(seen["cmd"])
+
+
+def test_sidecar_keeps_startup_failure_apart_from_run_failure(sidecar, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_STATUS", "error")
+    with pytest.raises(ProviderError, match="status 'error'") as exc:
+        CursorSdkProvider("m", sidecar).implement("x", tmp_path)
+    assert not isinstance(exc.value, ProviderUnavailable)
+    monkeypatch.setenv("FAKE_AUTH_FAIL", "1")
+    with pytest.raises(ProviderUnavailable, match="startup failed: 401 unauthorized"):
+        CursorSdkProvider("m", sidecar).implement("x", tmp_path)
+
+
+def test_sidecar_healthcheck_validates_the_key_and_the_model(sidecar, monkeypatch):
+    ok = CursorSdkProvider("composer-2.5", sidecar).healthcheck()
+    assert ok.ok and "key accepted" in ok.detail
+    bad_model = CursorSdkProvider("gpt-nine", sidecar).healthcheck()
+    assert not bad_model.ok and "not visible to this key" in bad_model.detail and "composer-2.5" in bad_model.detail
+    monkeypatch.setenv("FAKE_AUTH_FAIL", "1")
+    rejected = CursorSdkProvider("composer-2.5", sidecar).healthcheck()
+    assert not rejected.ok and "rejected the key" in rejected.detail
+    monkeypatch.delenv("CURSOR_API_KEY")
+    assert "does not exist" in CursorSdkProvider("composer-2.5", sidecar).healthcheck().detail
