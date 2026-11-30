@@ -9,9 +9,10 @@ from typing import Tuple
 
 MAX_FILE_BYTES = 60_000
 ALLOWED_SUFFIXES = (".py", ".js", ".html", ".css", ".sh", ".md", ".yaml", ".yml")
-# Directory prefixes and file names that never go into a prompt.
-BLOCKED_PREFIXES = ("data/", "logs/", ".git/", ".venv/", "node_modules/", "crypto/", ".cursor/")
-BLOCKED_NAMES = (".env", ".dhan_token", "dhan_token", "id_rsa", "credentials.json")
+# Directory prefixes and file names that never go into a prompt. `data/` is also a Python source
+# package (`data/dhan.py`, `data/dhan_live.py`, etc.), so we block runtime subdirs and dotfiles under `data/`.
+BLOCKED_PREFIXES = ("data/journal/", "data/.cache/", "data/fixtures/", "logs/", ".git/", ".venv/", "node_modules/", "crypto/", ".cursor/")
+BLOCKED_NAMES = (".env", ".dhan_token", "dhan_token", ".dhan_client_id", "dhan_client_id", "id_rsa", "credentials.json")
 
 _SECRETS = (
     re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*"),                # JWT
@@ -47,7 +48,9 @@ def is_blocked_path(rel: str) -> bool:
     if p.startswith("/") or ".." in p.split("/"):
         return True
     name = p.rsplit("/", 1)[-1]
-    return p.startswith(BLOCKED_PREFIXES) or name in BLOCKED_NAMES or name.endswith((".db", ".db-wal", ".db-shm", ".pem", ".key"))
+    if p.startswith("data/") and name.startswith("."):
+        return True
+    return p.startswith(BLOCKED_PREFIXES) or name in BLOCKED_NAMES or name.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".pem", ".key"))
 
 
 def read_source(root: Path, rel: str) -> str:

@@ -28,6 +28,8 @@ _JSON_COLS = ("target_files_json", "success_metric_json", "approved_target_files
 _APPLY_WAIT_S = 2.5
 _apply_lock = threading.Lock()
 _apply_state: dict = {}                      # item_id -> {"running": bool, "outcome": dict | None}
+_plan_lock = threading.Lock()
+_planning: set = set()                       # item_ids currently running a planner call
 
 
 def _guard(fn, *args, **kw):
@@ -198,7 +200,15 @@ def decide(item_id: str, action: str, *, operator: Optional[str], plan_hash: Opt
 def plan(item_id: str, *, dry_run: bool = False) -> dict:
     from app.ci_agent import planner
     _guard(backlog.get_item, item_id)
-    o = planner.plan_item(item_id, dry_run=dry_run)
+    with _plan_lock:
+        if item_id in _planning:
+            raise ApiError(409, f"{item_id}: already drafting a plan")
+        _planning.add(item_id)
+    try:
+        o = planner.plan_item(item_id, dry_run=dry_run)
+    finally:
+        with _plan_lock:
+            _planning.discard(item_id)
     return {"ok": o.ok, "provider": o.provider, "model": o.model, "fallbacks": o.fallbacks, "error": o.error,
             "plan_hash": o.plan_hash, "plan": o.plan if dry_run else None}
 

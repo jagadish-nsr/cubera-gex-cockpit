@@ -189,12 +189,15 @@ def test_scan_redacts_secrets_and_counts_them():
 
 
 def test_blocked_paths_and_types(tmp_path):
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "x.py").write_text("x = 1")
+    (tmp_path / "data" / "journal").mkdir(parents=True)
+    (tmp_path / "data" / "dhan_live.py").write_text("x = 1")
+    (tmp_path / "data" / "journal" / "x.py").write_text("x = 1")
+    (tmp_path / "data" / ".dhan_token").write_text("secret")
     (tmp_path / "ok.py").write_text("x = 1")
     (tmp_path / "journal.db").write_text("x")
     assert outbound.read_source(tmp_path, "ok.py") == "x = 1"
-    for rel in ("data/x.py", "journal.db", ".env", "../etc/passwd", "/abs/path.py", "crypto/a.py"):
+    assert outbound.read_source(tmp_path, "data/dhan_live.py") == "x = 1"
+    for rel in ("data/journal/x.py", "data/.dhan_token", "data/.cache/x.py", "journal.db", ".env", "../etc/passwd", "/abs/path.py", "crypto/a.py"):
         with pytest.raises(outbound.Blocked):
             outbound.read_source(tmp_path, rel)
 
@@ -204,9 +207,11 @@ def test_blocked_paths_and_types(tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path,protected", [
-    ("scripts/promote.sh", True), ("data/journal/x.csv", True), (".env", True), ("app/ci_agent/backlog.py", True),
+    ("scripts/promote.sh", True), ("data/journal/x.csv", True), ("data/.dhan_token", True),
+    ("data/.cache/x.py", True), ("data/sentinel.db", True), ("data/sentinel.db-wal", True),
+    (".env", True), ("app/ci_agent/backlog.py", True),
     ("config/ci_agent.yaml", True), ("crypto/feed.py", True), ("../x.py", True), ("/abs.py", True),
-    ("app/slo_monitor.py", False), ("tests/test_x.py", False), ("scripts/log_timeseries.py", False),
+    ("data/dhan_live.py", False), ("app/slo_monitor.py", False), ("tests/test_x.py", False), ("scripts/log_timeseries.py", False),
 ])
 def test_protected_paths(path, protected):
     assert guards.is_protected(path) is protected

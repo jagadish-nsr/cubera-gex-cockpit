@@ -10,9 +10,12 @@ import re
 from typing import Iterable, Optional
 
 # Prefixes (directories end with "/") and exact paths a fix may never change. The CI agent
-# protects its own approval gates and this lint.
+# protects its own approval gates and this lint. Note: `data/` is also a Python source package
+# (`data/dhan.py`, `data/dhan_live.py`, etc.), so we protect runtime data dirs and dotfiles under
+# `data/`, not the Python modules themselves.
 PROTECTED = (
-    ".env", ".git/", "data/", "logs/", "crypto/", "config/crypto.yaml",
+    ".env", ".git/", "data/journal/", "data/.cache/", "data/fixtures/",
+    "logs/", "crypto/", "config/crypto.yaml",
     "scripts/promote.sh", "scripts/rollback.sh", "scripts/sync_prod_to_dev.py",
     "app/ci_agent/", "config/ci_agent.yaml",
 )
@@ -34,7 +37,11 @@ def is_protected(path: str, prod_dir: Optional[str] = None) -> bool:
     if prod_dir and p.startswith(str(prod_dir).rstrip("/") + "/"):
         return True
     name = p.rsplit("/", 1)[-1]
-    if name == ".env" or name.startswith(".env.") or name.endswith((".db", ".pem", ".key")) or "dhan_token" in name:
+    if (name == ".env" or name.startswith(".env.")
+            or name.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".pem", ".key"))
+            or "dhan_token" in name or "dhan_client_id" in name):
+        return True
+    if p.startswith("data/") and name.startswith("."):
         return True
     return any(p == pre.rstrip("/") or p.startswith(pre) for pre in PROTECTED)
 

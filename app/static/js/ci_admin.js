@@ -198,16 +198,35 @@
       };
     };
     const s = it.status;
+    const inlineNote = el("span", { style: "margin-left:8px;font-size:0.76rem;color:var(--ink-mute)" }, "");
     if (s === "PROPOSED" || s === "FIX_FAILED" || s === "NOT_EFFECTIVE" || s === "REGRESSION" || s === "PLANNED") {
-      bar.appendChild(btn(s === "PLANNED" ? "Re-plan" : "Draft plan", async function () {
-        note("Planning (this can take minutes with a local model)...");
+      const label = s === "PLANNED" ? "Re-plan" : "Draft plan";
+      const planBtn = btn(label, async function () {
+        if (planBtn.disabled) return;
+        planBtn.disabled = true;
+        planBtn.textContent = "Drafting plan…";
+        const msg = "Drafting plan for " + it.id + " (this takes ~30-90s with Cursor, longer with Ollama)…";
+        inlineNote.style.color = "var(--ink-mute)";
+        inlineNote.textContent = msg;
+        note(msg);
         try {
           const r = await call("/backlog/" + it.id + "/plan", "POST", {});
-          note(r.ok ? "Plan stored via " + r.provider + "/" + r.model : "Planner failed: " + r.error, !r.ok);
-        } catch (e) { note(e.message, true); }
+          const done = r.ok ? "Plan stored via " + r.provider + "/" + r.model : "Planner failed: " + r.error;
+          inlineNote.style.color = r.ok ? "var(--go)" : "var(--stop)";
+          inlineNote.textContent = done;
+          note(done, !r.ok);
+        } catch (e) {
+          inlineNote.style.color = "var(--stop)";
+          inlineNote.textContent = e.message;
+          note(e.message, true);
+        } finally {
+          planBtn.disabled = false;
+          planBtn.textContent = label;
+        }
         refresh();
         openItem(it.id);
-      }));
+      });
+      bar.appendChild(planBtn);
     }
     if (s === "PLANNED" && it.approvable) bar.appendChild(btn("Review and approve…", function () { approveDialog(it); }, true));
     if (s === "APPROVED") {
@@ -242,6 +261,7 @@
     if (s === "FIX_FAILED" || s === "READY_FOR_PROMOTE") bar.appendChild(btn("Clean up worktree", async function () {
       try { const r = await call("/backlog/" + it.id + "/cleanup", "POST", {}); note(r.message); } catch (e) { note(e.message, true); }
     }));
+    bar.appendChild(inlineNote);
     return bar;
   }
 
