@@ -30,6 +30,12 @@ def ci_db_path() -> Path:
     return Path.home() / ".cubera" / "ci_agent.db"
 
 
+def docs_dir() -> Path:
+    """Where generated reports land. ``CUBERA_CI_DOCS_DIR`` lets a test keep them out of the repo."""
+    override = os.environ.get("CUBERA_CI_DOCS_DIR")
+    return Path(override) if override else ROOT / "docs"
+
+
 def eval_json_dir() -> Path:
     """Machine-readable evaluation JSON, beside the CI store so git never sees it."""
     return ci_db_path().parent / "ci_evals"

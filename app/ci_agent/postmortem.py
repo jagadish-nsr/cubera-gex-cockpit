@@ -26,7 +26,7 @@ _NUM_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
 
 
 def report_dir() -> Path:
-    return config.ROOT / "docs"
+    return config.docs_dir()
 
 
 def json_dir() -> Path:

@@ -50,6 +50,7 @@ def guard_live_ci_agent_db(tmp_path, monkeypatch):
     path = tmp_path / "ci_agent_guard" / "ci_agent.db"
     monkeypatch.setenv("CUBERA_CI_DB", str(path))
     monkeypatch.setenv("CUBERA_RELEASE_LOG", str(path.parent / "releases.log"))   # never the real logs/releases.log
+    monkeypatch.setenv("CUBERA_CI_DOCS_DIR", str(path.parent / "docs"))            # generated reports, never docs/
     yield path
 
 

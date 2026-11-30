@@ -175,7 +175,7 @@ def generate(period: str, *, write: bool = True, out_dir: Optional[Path] = None,
     card = compute(period, now=now, run_audit=run_audit)
     path = None
     if write:
-        out = Path(out_dir or config.ROOT / "docs")
+        out = Path(out_dir or config.docs_dir())
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"ops-excellence-{period}.md"
         path.write_text(render_markdown(card), encoding="utf-8")
@@ -209,7 +209,7 @@ def export_decisions(period: str, *, out_dir: Optional[Path] = None, write: bool
                  f"{(r['note'] or '').replace('|', '/')[:120]} |")
     text = "\n".join(L) + "\n"
     if write:
-        out = Path(out_dir or config.ROOT / "docs")
+        out = Path(out_dir or config.docs_dir())
         out.mkdir(parents=True, exist_ok=True)
         (out / f"ops-decisions-{period}.md").write_text(text, encoding="utf-8")
     return text
