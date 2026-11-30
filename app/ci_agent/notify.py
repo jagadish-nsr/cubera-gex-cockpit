@@ -74,6 +74,22 @@ def redact(text: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+def webhook_url() -> str:
+    """``CUBERA_CI_WEBHOOK_URL``, else the first line of ``~/.cubera/ci_webhook_url`` (mode 0600).
+
+    launchd jobs do not inherit a shell environment, and a secret URL does not belong in a plist or a
+    YAML file, so the file beside the CI store is the one place every process can read it.
+    """
+    url = (os.environ.get("CUBERA_CI_WEBHOOK_URL") or "").strip()
+    if not url:
+        try:
+            lines = (config.ci_db_path().parent / "ci_webhook_url").read_text(encoding="utf-8").splitlines()
+            url = lines[0].strip() if lines else ""
+        except OSError:
+            url = ""
+    return url if url.startswith("http") else ""
+
+
 class Channels:
     """Real delivery. Tests swap in a fake with the same two methods."""
 
@@ -92,8 +108,8 @@ class Channels:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def webhook(self, text: str, meta: dict) -> None:
-        url = (os.environ.get("CUBERA_CI_WEBHOOK_URL") or "").strip()
-        if not url.startswith("http"):
+        url = webhook_url()
+        if not url:
             return
         import requests
 

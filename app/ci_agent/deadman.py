@@ -47,7 +47,7 @@ def _is_session_day(day: date) -> bool:
     return is_live_session_day(day)
 
 
-def _is_first_trading_day_of_month(day: date) -> bool:
+def is_first_trading_day_of_month(day: date) -> bool:
     from data.holidays import is_trading_day
     if not is_trading_day(day):
         return False
@@ -124,7 +124,7 @@ def _check_jobs(now: datetime, alerts: Alerts) -> None:
                 continue
             if kind == "saturday" and today.weekday() != 5:
                 continue
-            if kind == "first_trading_day" and not _is_first_trading_day_of_month(today):
+            if kind == "first_trading_day" and not is_first_trading_day_of_month(today):
                 continue
             if minute < _minutes(deadline):
                 continue

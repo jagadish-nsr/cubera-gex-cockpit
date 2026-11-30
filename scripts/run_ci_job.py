@@ -30,8 +30,16 @@ def main(argv=None) -> int:
     ap.add_argument("job", choices=sorted(schedule.JOBS))
     ap.add_argument("--date", help="session date YYYY-MM-DD (default today)")
     ap.add_argument("--today", help="pretend today is this date (weekly and monthly jobs)")
+    ap.add_argument("--if-first-trading-day", action="store_true",
+                    help="exit 0 without running unless today is the first NSE trading day of the month "
+                         "(launchd cannot express that, so the monthly plist fires on weekdays and asks here)")
     args = ap.parse_args(argv)
     today = date.fromisoformat(args.today) if args.today else None
+    if args.if_first_trading_day:
+        from app.ci_agent import deadman
+        if not deadman.is_first_trading_day_of_month(today or date.today()):
+            print(json.dumps({"skipped": "not the first trading day of the month"}))
+            return 0
     code, result = schedule.run(args.job, day=args.date, today=today)
     print(json.dumps(result, indent=2, default=str))
     return code

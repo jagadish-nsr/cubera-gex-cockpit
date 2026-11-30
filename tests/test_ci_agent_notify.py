@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.ci_agent import notify, store
+from app.ci_agent import config, notify, store
 
 IST = store.IST
 T0 = datetime(2026, 11, 26, 10, 0, tzinfo=IST)  # a Thursday morning, outside quiet hours
@@ -191,3 +191,28 @@ def test_default_channels_never_notify_under_pytest(monkeypatch):
     monkeypatch.setattr("subprocess.run", lambda *a, **k: called.append(a))
     notify.Channels().macos("t", "b", sound=True)
     assert called == []
+
+
+# --- webhook URL source: launchd jobs have no shell environment ------------
+
+
+def test_webhook_url_comes_from_the_env_then_the_file_beside_the_store(tmp_path, monkeypatch):
+    monkeypatch.delenv("CUBERA_CI_WEBHOOK_URL", raising=False)
+    assert notify.webhook_url() == ""
+    config.ci_db_path().parent.mkdir(parents=True, exist_ok=True)
+    (config.ci_db_path().parent / "ci_webhook_url").write_text("https://hooks.example/abc\nignored second line\n")
+    assert notify.webhook_url() == "https://hooks.example/abc"
+    monkeypatch.setenv("CUBERA_CI_WEBHOOK_URL", "https://env.example/x")
+    assert notify.webhook_url() == "https://env.example/x"
+    monkeypatch.setenv("CUBERA_CI_WEBHOOK_URL", "not-a-url")             # a set-but-wrong env is not papered over
+    assert notify.webhook_url() == ""
+
+
+def test_a_garbage_or_empty_webhook_file_means_no_webhook(monkeypatch):
+    monkeypatch.delenv("CUBERA_CI_WEBHOOK_URL", raising=False)
+    config.ci_db_path().parent.mkdir(parents=True, exist_ok=True)
+    f = config.ci_db_path().parent / "ci_webhook_url"
+    f.write_text("")
+    assert notify.webhook_url() == ""
+    f.write_text("token-without-scheme")
+    assert notify.webhook_url() == ""

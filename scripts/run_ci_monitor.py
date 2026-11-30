@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.ci_agent import config, session_monitor  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+from app.ci_agent import config, jobs, session_monitor, store  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -42,10 +44,15 @@ def main(argv=None) -> int:
     if args.loop:
         if args.dry_run or args.force:
             ap.error("--loop cannot be combined with --dry-run or --force")
-        ticks = session_monitor.run_loop(interval_s=args.interval, prod_dir=prod_dir,
-                                         base_url=args.base_url, port=args.port)
-        print(f"monitor finished after {ticks} tick(s)")
-        return 0
+        # Through the job wrapper: the dead-man switch looks for a `ci-monitor` row by 09:05, and a
+        # crashed loop must raise a P1 instead of just stopping.
+        code, result = jobs.run_job(
+            "ci-monitor",
+            lambda: session_monitor.run_loop(interval_s=args.interval, prod_dir=prod_dir,
+                                             base_url=args.base_url, port=args.port),
+            scheduled_for=datetime.now(store.IST).date().isoformat())
+        print(f"monitor finished after {result} tick(s)" if code == 0 else f"monitor crashed: {result['error']}")
+        return code
 
     result = session_monitor.run_tick(
         probe=session_monitor.ProdProbe(args.base_url), prod_dir=prod_dir, force=args.force,
