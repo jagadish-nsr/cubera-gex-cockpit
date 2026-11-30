@@ -297,6 +297,22 @@ def test_unresolved_watch_expires_at_the_close_not_when_next_evaluated(tmp_path,
     assert out.facts["expired_reason"] == "session close"
 
 
+def test_session_end_sweep_expires_a_watch_nobody_evaluated(tmp_path, monkeypatch):
+    """27 Nov: an ACTIVE Sensex watch was still open after the session."""
+    import analytics.watch_episode as we
+    monkeypatch.setattr(we, "_WATCH_SESSION_END_DATE", None)
+    now = datetime(2026, 11, 27, 12, 51, tzinfo=IST)
+    ep = _open_call(tmp_path, monkeypatch, now)
+    assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 20, tzinfo=IST)) == 0
+    on_disk = json.loads((tmp_path / f"{ep.episode_id}.json").read_text())
+    assert on_disk["status"] == "ACTIVE"
+    assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 41, tzinfo=IST)) == 1
+    on_disk = json.loads((tmp_path / f"{ep.episode_id}.json").read_text())
+    assert on_disk["status"] == "EXPIRED"
+    assert on_disk["resolved_at"] == "2026-11-27 15:30:00 IST"
+    assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 50, tzinfo=IST)) == 0
+
+
 def test_unresolved_watch_expires_three_hours_after_trigger(tmp_path, monkeypatch):
     now = datetime(2026, 11, 26, 10, 0, tzinfo=IST)
     ep = _open_call(tmp_path, monkeypatch, now)

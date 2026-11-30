@@ -90,11 +90,49 @@ class PaperTrade:
     go_decision_json: str = ""
 
 
+def _ist():
+    from datetime import timedelta
+    return timezone(timedelta(hours=5, minutes=30))
+
+
 def _now_ist() -> str:
     """Current time as ISO-8601 string in IST (UTC+5:30)."""
-    from datetime import timedelta
-    ist = timezone(timedelta(hours=5, minutes=30))
-    return datetime.now(ist).isoformat(timespec="seconds")
+    return datetime.now(_ist()).isoformat(timespec="seconds")
+
+
+# 26 Nov: paper buys at 15:30–15:36, and three Sensex buys under Rs 1.
+_ENTRY_CUTOFF_MIN = 15 * 60 + 30
+_MIN_BUY_PREMIUM = 1.0
+
+
+def entry_now() -> datetime:
+    """Clock for the entry gate. Tests pin this; the stamp on the row stays wall time."""
+    return datetime.now(_ist())
+
+
+def paper_entry_block(legs: list[dict], now: datetime | None = None) -> str:
+    """Why this open must be refused, or "" when it may be written.
+
+    A short wing under Rs 1 is a real credit-spread leg. Only a BUY that cheap
+    is a quote artefact. The cutoff is the cash close, on a weekday.
+    """
+    ts = now or entry_now()
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=_ist())
+    else:
+        ts = ts.astimezone(_ist())
+    if ts.weekday() < 5 and (ts.hour * 60 + ts.minute) >= _ENTRY_CUTOFF_MIN:
+        return "at or after 15:30 IST"
+    for leg in legs or []:
+        if str(leg.get("action") or "").upper() != "BUY":
+            continue
+        try:
+            ltp = float(leg.get("ltp"))
+        except (TypeError, ValueError):
+            continue
+        if ltp < _MIN_BUY_PREMIUM:
+            return "BUY premium below Rs 1"
+    return ""
 
 
 def _slippage(legs: list[dict], lot_size: int, pts_per_leg: float) -> float:
@@ -257,6 +295,9 @@ def open_trade(
     entry_levels / entry_regime: pass dataclass.__dict__ or asdict() — stored immutably.
     go_decision: optional Decisive GO snapshot; frozen at stage (never rewritten).
     """
+    blocked = paper_entry_block(legs)
+    if blocked:
+        raise ValueError(f"paper entry refused: {blocked}")
     uid = uuid.uuid4().hex[:4].upper()
     ts = _now_ist()
     trade_id = f"pt_{ts[:10].replace('-', '')}_{ts[11:19].replace(':', '')}_{uid}"

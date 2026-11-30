@@ -410,6 +410,42 @@ def list_active_episodes(symbol: str | None = None) -> list[WatchEpisode]:
     return out
 
 
+_WATCH_SESSION_END_DATE: str | None = None
+_FNO_CLOSE_MIN = 15 * 60 + 40
+
+
+def expire_active_at_session_end(*, now: datetime | None = None, force: bool = False) -> int:
+    """Expire leftover ACTIVE watches after the F&O close, once per IST day.
+
+    evaluate_watch_episode only runs when a later spot arrives. 27 Nov left
+    watch-sensex ACTIVE because nothing evaluated it after the close.
+    """
+    global _WATCH_SESSION_END_DATE
+    ts = now or datetime.now(IST)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=IST)
+    else:
+        ts = ts.astimezone(IST)
+    if not force:
+        if ts.weekday() >= 5:
+            return 0
+        if (ts.hour * 60 + ts.minute) < _FNO_CLOSE_MIN:
+            return 0
+    day = ts.strftime("%Y-%m-%d")
+    if not force and _WATCH_SESSION_END_DATE == day:
+        return 0
+    expired = 0
+    for ep in list(list_active_episodes("")):
+        if ep.status != "ACTIVE":
+            continue
+        evaluate_watch_episode(ep, spot=float(ep.spot or 0), now_ts=ts.timestamp())
+        saved = load_episode(ep.episode_id)
+        if saved is not None and saved.status != "ACTIVE":
+            expired += 1
+    _WATCH_SESSION_END_DATE = day
+    return expired
+
+
 def load_episode(episode_id: str) -> WatchEpisode | None:
     path = _journal_path() / f"{episode_id}.json"
     if not path.exists():

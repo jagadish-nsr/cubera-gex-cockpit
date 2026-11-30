@@ -522,9 +522,13 @@ def resolve_pre_open_digest(
     if digest.get("status") == "OK" and digest.get("event_count", 0) > 0:
         if phase in seal_phases:
             return seal_digest(digest, sess)
+        # 26 Nov sealed at 13:13 and the auditor treats any seal after 09:15 as not pre-open.
+        # A late rebuild may still filter headlines for the screen. It must not become the seal.
         if post_open and load_sealed_digest(sess) is None:
-            digest["sealed_late"] = True
-            return seal_digest(digest, sess)
+            digest["sealed"] = False
+            digest["sealed_late"] = False
+            digest["not_sealed_reason"] = "after the open; a pre-open seal has to land before 09:15 IST"
+            return digest
     return digest
 
 

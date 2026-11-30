@@ -7,6 +7,18 @@ import sentinel.storage.db as sentinel_db
 
 
 @pytest.fixture(autouse=True)
+def freeze_paper_entry_clock(monkeypatch):
+    """open_trade refuses a weekday entry at or after 15:30. Pin the gate clock
+    so a suite run after the close still books the fixtures. A test that wants
+    the refusal overrides entry_now itself."""
+    from datetime import datetime, timedelta, timezone
+    import data.journal.store as store_mod
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    monkeypatch.setattr(store_mod, "entry_now", lambda: datetime(2026, 11, 26, 11, 0, tzinfo=ist))
+
+
+@pytest.fixture(autouse=True)
 def disable_live_llm(monkeypatch):
     """Keep unit tests off live Ollama/Gemini unless a test re-enables CUBERA_LLM."""
     monkeypatch.setenv("CUBERA_LLM", "0")

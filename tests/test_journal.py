@@ -55,6 +55,34 @@ LOT = 65
 # store.py — open_trade
 # ---------------------------------------------------------------------------
 
+def test_open_trade_refuses_a_late_entry_and_a_sub_rupee_buy(monkeypatch):
+    """26 Nov: Sensex buys at 15:30–15:32 with ltp 0.12 / 0.08 / 0.05."""
+    from datetime import datetime, timedelta, timezone
+    from data.journal.store import open_trade, list_open_trades
+    import data.journal.store as store_mod
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    monkeypatch.setattr(store_mod, "entry_now", lambda: datetime(2026, 11, 26, 15, 31, tzinfo=ist))
+    with pytest.raises(ValueError, match="15:30"):
+        open_trade("SENSEX", "late", _LEGS_DEBIT, 84000, _LEVELS_SNAP, _REGIME_SNAP, -35.0, 20)
+
+    monkeypatch.setattr(store_mod, "entry_now", lambda: datetime(2026, 11, 26, 14, 0, tzinfo=ist))
+    cheap = [{"action": "BUY", "type": "C", "strike": 84300.0, "ltp": 0.12, "expiry": "2026-11-26"}]
+    with pytest.raises(ValueError, match="Rs 1"):
+        open_trade("SENSEX", "cheap", cheap, 84000, _LEVELS_SNAP, _REGIME_SNAP, -0.12, 20)
+    # The cheap leg is the BUY. A short wing alone under Rs 1 still opens.
+    wing = [
+        {"action": "SELL", "type": "C", "strike": 84300.0, "ltp": 0.40, "expiry": "2026-11-26"},
+        {"action": "BUY", "type": "C", "strike": 84400.0, "ltp": 0.05, "expiry": "2026-11-26"},
+    ]
+    with pytest.raises(ValueError, match="Rs 1"):
+        open_trade("SENSEX", "wing-buy", wing, 84000, _LEVELS_SNAP, _REGIME_SNAP, 0.35, 20)
+    sell_only = [{"action": "SELL", "type": "C", "strike": 84300.0, "ltp": 0.40, "expiry": "2026-11-26"}]
+    opened = open_trade("SENSEX", "short wing", sell_only, 84000, _LEVELS_SNAP, _REGIME_SNAP, 0.40, 20)
+    assert opened.status == "OPEN"
+    assert len(list_open_trades()) == 1
+
+
 def test_open_trade_creates_open_row():
     from data.journal.store import open_trade, list_open_trades
 

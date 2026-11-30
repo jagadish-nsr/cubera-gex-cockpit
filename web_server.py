@@ -6477,7 +6477,8 @@ async def post_go_action(payload: dict = Body(...)):
             "ltp": ltp,
         })
     ctx = decision.get("context") or {}
-    trade = journal_store.open_trade(
+    try:
+        trade = journal_store.open_trade(
         symbol=sym,
         strategy_name=f"GO_{action.upper()}",
         legs=jlegs,
@@ -6500,7 +6501,9 @@ async def post_go_action(payload: dict = Body(...)):
         notes=f"Manage {action} from GO {decision.get('id')} · confirm at broker",
         strategy_type=str(decision.get("strategy_type") or "CUSTOM"),
         go_decision={**decision, "manage_action": action, "manage_legs": legs},
-    )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     settled = None
     if action == "flatten" and open_row:
         exit_px = float(
@@ -7180,7 +7183,8 @@ async def execute_trade(payload: dict = Body(...)):
         "expiry": str(expiry),
     }
 
-    trade = journal_store.open_trade(
+    try:
+        trade = journal_store.open_trade(
         symbol=sym,
         strategy_name=strat_name,
         legs=[leg],
@@ -7191,7 +7195,9 @@ async def execute_trade(payload: dict = Body(...)):
         lot_size=total_qty,
         notes=payload.get("notes", "1-Click Web Recommendation Sizer Execution"),
         exit_by="Day before 15:15 IST",
-    )
+        )
+    except ValueError as exc:
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=400)
 
     return {
         "status": "success",
@@ -8210,17 +8216,20 @@ async def manual_trade(payload: dict = Body(...)):
     entry_prem = float(payload.get("entry_net_premium", 0.0))
     notes = payload.get("notes", "Manual web journal entry")
 
-    t = journal_store.open_trade(
-        symbol=sym,
-        strategy_name=strat,
-        legs=[],
-        entry_spot=float(payload.get("entry_spot") or 0.0),
-        entry_levels={"symbol": sym},
-        entry_regime={"symbol": sym},
-        entry_net_premium=entry_prem,
-        lot_size=qty,
-        notes=notes,
-    )
+    try:
+        t = journal_store.open_trade(
+            symbol=sym,
+            strategy_name=strat,
+            legs=[],
+            entry_spot=float(payload.get("entry_spot") or 0.0),
+            entry_levels={"symbol": sym},
+            entry_regime={"symbol": sym},
+            entry_net_premium=entry_prem,
+            lot_size=qty,
+            notes=notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "opened", "trade_id": t.trade_id}
 
 
@@ -8268,7 +8277,8 @@ async def paper_trade_structure(payload: dict = Body(...)):
     spot = float(getattr(getattr(dash, "levels", None), "spot", 0) or 0)
     levels = getattr(dash, "levels", None)
     view = getattr(dash, "view", None)
-    trade = journal_store.open_trade(
+    try:
+        trade = journal_store.open_trade(
         symbol=sym,
         strategy_name=cand.get("name") or "Structure",
         legs=legs,
@@ -8288,7 +8298,9 @@ async def paper_trade_structure(payload: dict = Body(...)):
         lot_size=int(idx.lot_size),
         notes="Paper structure from the cockpit book-balance card.",
         exit_by=cand.get("exit_by") or "",
-    )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "status": "opened",
         "trade_id": trade.trade_id,
