@@ -9,8 +9,7 @@ Decision support for Nifty, Bank Nifty, and Sensex index options.
 > **Handoff:** See **[docs/HANDOFF.md](docs/HANDOFF.md)**.
 > NSE web cockpit: **http://localhost:8640** (`./run_prod.sh`, or `python3 web_server.py --port 8640`).
 > Dev is **http://localhost:8650** (`./run_dev.sh`).
-> Automatic background data collection is Windows-only for now (`setup_data_collection.ps1`);
-> on macOS use cron/launchd, or leave the server open (it self-captures while running).
+> Install, including the IST capture schedule: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
 > Read `CLAUDE.md` first. The engine has one convention: call-gamma magnitude
 > minus put-gamma magnitude. Walls are concentration strikes. That is not a
@@ -61,6 +60,19 @@ DATA_SOURCE=nse
 No credentials needed. Runs from a home/Indian IP connection (NSE blocks datacenter IPs).
 Supports NIFTY and BANKNIFTY only — not SENSEX.
 
+## Install
+Python 3.11 or newer, with the computer set to India Standard Time. The full steps, the job table, and how to remove the schedule are in **[docs/INSTALL.md](docs/INSTALL.md)**.
+
+```bash
+./install_macos.sh                 # macOS: .venv, .env, and the IST cron
+```
+
+```bat
+install_windows.bat                # Windows: .venv, .env, and the IST scheduled tasks
+```
+
+`--no-schedule` / `-NoSchedule` stops after the virtualenv. Fill in `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in `.env` before a live session. Launchers use `.venv` when that directory is present.
+
 ## Run
 ```
 python3 cli.py --demo            # offline SYNTHETIC chain (no network) — sanity check
@@ -101,8 +113,9 @@ python -m pytest -q
 - `scripts/` — session/time-series logging, EOD captures, the headless collectors
   (`run_blast_ticks.py`, `run_big_money_collector.py`), and the point-in-time studies
   (`analyze_*`, `blast_study.py`, `preempt_study.py`).
-- Launchers — `run_prod.sh` (port 8640) and `run_dev.sh` (port 8650);
-  `setup_*scheduler*.bat` + `scripts/install_*.ps1` for Windows scheduled capture.
+- Launchers — `run_prod.sh` (port 8640) and `run_dev.sh` (port 8650).
+  `install_macos.sh` / `install_windows.bat` build the `.venv` and register the
+  IST capture schedule in `scripts/data_schedule.py`. `docs/INSTALL.md` is the guide.
 - `docs/` — user guide, the lessons register, and the research notes below.
 
 

@@ -2,9 +2,11 @@
 # Expiry-afternoon option-tick capture. Cron fires at 12:55 IST; the script waits for
 # the 13:00 freeze and runs through the F&O close. Each index is skipped unless it expires today.
 cd "$(dirname "$0")" || exit
+# shellcheck disable=SC1091
+source scripts/use_venv.sh
 mkdir -p data/journal
 LOCK="${TMPDIR:-/tmp}/cubera_blast_ticks.lock"
-python3 - "$LOCK" <<'PY' >> data/journal/blast_ticks_run.log 2>&1
+"${PYTHON}" - "$LOCK" <<'PY' >> data/journal/blast_ticks_run.log 2>&1
 import fcntl, subprocess, sys, time
 from pathlib import Path
 

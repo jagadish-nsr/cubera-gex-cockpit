@@ -8,7 +8,8 @@ rem days; if today is already captured it's a no-op. Runs once per weekday eveni
 rem (participant OI is EOD, published after the 15:30 IST close).
 rem Console output + any errors append to data\journal\participant_oi_run.log.
 cd /d "%~dp0"
+call "%~dp0scripts\use_venv.bat"
 if not exist "data\journal" mkdir "data\journal"
 rem brief settle so Wi-Fi reconnects if we just woke from sleep (~5s).
 ping -n 6 127.0.0.1 >nul 2>&1
-python scripts\log_participant_oi.py >> "data\journal\participant_oi_run.log" 2>&1
+"%PY%" scripts\log_participant_oi.py >> "data\journal\participant_oi_run.log" 2>&1
