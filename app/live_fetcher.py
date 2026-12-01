@@ -58,7 +58,7 @@ _SPOT_HELD: dict[str, tuple[float, float]] = {}  # symbol -> (spot, since_epoch)
 _THREADS: dict = {}     # key -> Thread
 _CFG: dict = {}         # key -> config dict
 _FORCE: dict = {}       # key -> Event
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 
 
 def _key(symbol: str, window: str | None = None):
@@ -85,12 +85,25 @@ def _fetched_epoch(fetched) -> float | None:
         return None
 
 
+def _copy_store_rec(rec: dict | None) -> dict | None:
+    """Shallow-copy a store wrapper so callers cannot mutate the published slot.
+
+    ``data`` remains the published DashboardData reference — HTTP/WS paths that
+    mutate must still ``_clone_dash_for_read`` before overlay/refresh.
+    """
+    if not isinstance(rec, dict):
+        return None
+    return dict(rec)
+
+
 def latest_any_window(symbol: str):
     """Freshest in-memory snap for ``symbol`` across bare and windowed keys."""
     sym = (symbol or "").upper().strip()
     best = None
     best_ts: float | None = None
-    for key, rec in list(_STORE.items()):
+    with _LOCK:
+        items = list(_STORE.items())
+    for key, rec in items:
         if key == sym or (isinstance(key, tuple) and len(key) >= 1 and key[0] == sym):
             if not isinstance(rec, dict) or rec.get("data") is None:
                 continue
@@ -98,7 +111,7 @@ def latest_any_window(symbol: str):
             if best is None or (ts is not None and (best_ts is None or ts > best_ts)):
                 best = rec
                 best_ts = ts
-    return best
+    return _copy_store_rec(best)
 
 
 _WINDOW_ALIASES = {
@@ -114,15 +127,19 @@ def latest(symbol: str, window: str | None = None):
     ``"weekly"`` hit ``adopt_disk_snap`` / publisher entries stored under
     ``"current_week"``. With ``window=None``, returns the freshest snap across
     the bare symbol and any ``(symbol, window)`` keys.
+
+    Returns a shallow copy of the store wrapper under ``_LOCK`` so concurrent
+    publish cannot tear the dict; callers that mutate ``data`` must still clone.
     """
-    if window:
-        hit = _STORE.get(_key(symbol, window))
-        if hit is not None:
-            return hit
-        alias = _WINDOW_ALIASES.get(str(window).strip().lower())
-        if alias:
-            return _STORE.get(_key(symbol, alias))
-        return None
+    with _LOCK:
+        if window:
+            hit = _STORE.get(_key(symbol, window))
+            if hit is not None:
+                return _copy_store_rec(hit)
+            alias = _WINDOW_ALIASES.get(str(window).strip().lower())
+            if alias:
+                return _copy_store_rec(_STORE.get(_key(symbol, alias)))
+            return None
     return latest_any_window(symbol)
 
 
@@ -288,13 +305,14 @@ def publish_snapshot(symbol: str, window: str | None, data):
         fetched = fetched.replace(tzinfo=timezone.utc)
     sym = (symbol or "").upper().strip()
     store_key = _key(sym, window)
-    _STORE[store_key] = {
-        "data": data,
-        "as_of": fetched.astimezone(timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None),
-        "fetched": fetched,
-        "err": None,
-        "window": window,
-    }
+    with _LOCK:
+        _STORE[store_key] = {
+            "data": data,
+            "as_of": fetched.astimezone(timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None),
+            "fetched": fetched,
+            "err": None,
+            "window": window,
+        }
     _persist_pickle(sym, window, data)
     return fetched
 
@@ -468,13 +486,14 @@ def _loop(store_key) -> None:
                 if book_px > 0:
                     data.chain_spot = book_px
                     data.spot_source = "chain"
-                _STORE[store_key] = {
-                    "data": data,
-                    "as_of": as_of.replace(tzinfo=None),
-                    "fetched": datetime.now(timezone.utc),
-                    "err": None,
-                    "window": window,
-                }
+                with _LOCK:
+                    _STORE[store_key] = {
+                        "data": data,
+                        "as_of": as_of.replace(tzinfo=None),
+                        "fetched": datetime.now(timezone.utc),
+                        "err": None,
+                        "window": window,
+                    }
                 _persist_pickle(symbol, window, data)
                 fields = book_fields(data)
                 fields["symbol"] = fields.get("symbol") or symbol
@@ -500,9 +519,10 @@ def _loop(store_key) -> None:
                     **fields,
                 )
             except Exception as e:  # noqa: BLE001 - keep the loop alive
-                prev = dict(_STORE.get(store_key) or {})
-                prev["err"] = str(e)
-                _STORE[store_key] = prev
+                with _LOCK:
+                    prev = dict(_STORE.get(store_key) or {})
+                    prev["err"] = str(e)
+                    _STORE[store_key] = prev
                 event(
                     "chain.failed",
                     level="WARNING",
