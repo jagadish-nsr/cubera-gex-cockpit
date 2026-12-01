@@ -148,6 +148,10 @@ class DashboardData:
     circuit_state: str = "CLOSED"      # IOAS §2.2 circuit breaker state
     network_ms: float = 0.0            # gate+HTTP+chain parse wall (live path)
     compute_ms: float = 0.0            # GEX/levels/greeks wall after chain ready
+    # Spot SoT: chain_spot is the print the GEX book was computed at. levels.spot may
+    # later be overlaid with the quote-lane LTP for display; never lose the book spot.
+    chain_spot: float | None = None
+    spot_source: str | None = None     # "chain" | "quote" | "snapshot"
 
     @property
     def raw_agg(self) -> dict:
@@ -625,6 +629,7 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
             s["put_oi_near"] = c.get("put_oi_near")
     gk = _live_greeks(snap.contracts, float(levels.spot), idx.lot_size)
     compute_ms = (time.perf_counter() - t_compute0) * 1000.0
+    book_spot = float(getattr(levels, "spot", 0) or 0)
     bundle = DashboardData(
         levels=levels, view=view, fetched_at=fetched_at,
         contracts=snap.contracts,
@@ -642,6 +647,8 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
         circuit_state=cb.state.value if not use_demo else "CLOSED",
         network_ms=round(float(network_ms), 1),
         compute_ms=round(float(compute_ms), 1),
+        chain_spot=book_spot if book_spot > 0 else None,
+        spot_source="chain" if book_spot > 0 else None,
     )
     get_lkgs_manager().store(idx.symbol, bundle, fetched_at=fetched_at)
     return bundle

@@ -249,7 +249,8 @@ def _vp_levels(volume_profile: dict | None, session_vpoc: dict | None) -> list[d
     vp_day = vp.get("day")
     vpoc = _f(vp.get("vpoc"))
     if vpoc is not None:
-        levels.append(_point("vpoc", "VPOC", "vp", vpoc, source="VP", date=vp_day))
+        # volume_profile is the sealed/prior profile — not today's session VPOC.
+        levels.append(_point("vpoc", "Prior VPOC", "vp", vpoc, source="VP·prior", date=vp_day))
     for i, node in enumerate(vp.get("hvns") or []):
         levels.append(
             _point(f"hvn_{i}", f"HVN {i + 1}", "vp", _f(node.get("price")), source="VP", date=vp_day)

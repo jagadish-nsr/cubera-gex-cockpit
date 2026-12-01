@@ -43,7 +43,11 @@ def holdings_for(on_or_before: str | None = None) -> dict:
 
 
 def value_area_line(prior: dict | None, spot: float, prior_day: str | None) -> dict:
-    """One sentence: prior POC, value high, value low, and whether spot is inside."""
+    """One sentence: prior POC, value high, value low, and whether spot is inside.
+
+    Source is always the prior-session market profile — not today's session VPOC
+    from the structural tape (that lives under ``session_vpoc``).
+    """
     if not prior or prior.get("poc") is None or prior.get("vah") is None or prior.get("val") is None:
         return {
             "date": prior_day,
@@ -51,6 +55,7 @@ def value_area_line(prior: dict | None, spot: float, prior_day: str | None) -> d
             "vah": None,
             "val": None,
             "inside": None,
+            "source": "prior_session_profile",
             "text": "No prior value area.",
         }
     poc = float(prior["poc"])
@@ -65,6 +70,7 @@ def value_area_line(prior: dict | None, spot: float, prior_day: str | None) -> d
         "vah": round(vah, 1),
         "val": round(val, 1),
         "inside": inside,
+        "source": "prior_session_profile",
         "text": (
             f"Prior value {day}: POC ₹{poc:,.0f}, VAH ₹{vah:,.0f}, VAL ₹{val:,.0f}. "
             f"Spot is {place}."

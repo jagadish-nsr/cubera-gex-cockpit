@@ -460,6 +460,14 @@ def _loop(store_key) -> None:
                     served = stamp
                     continue
                 as_of = datetime.fromtimestamp(stamp, tz=timezone.utc) + timedelta(hours=5, minutes=30)
+                # Stamp chain_spot at publish so quote overlay never erases book geometry.
+                try:
+                    book_px = float(getattr(getattr(data, "levels", None), "spot", 0) or 0)
+                except (TypeError, ValueError):
+                    book_px = 0.0
+                if book_px > 0:
+                    data.chain_spot = book_px
+                    data.spot_source = "chain"
                 _STORE[store_key] = {
                     "data": data,
                     "as_of": as_of.replace(tzinfo=None),
