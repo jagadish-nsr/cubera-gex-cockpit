@@ -117,7 +117,12 @@ def _default_restart() -> None:
         stack,
         timeout_s=1.5,
     )
-    os.execv(sys.executable, [sys.executable, *sys.argv])
+    argv = [sys.executable, *sys.argv]
+    if getattr(sys, "frozen", False):
+        # argv[0] is already this executable. Repeating it makes the restarted
+        # process treat the path as a command-line argument.
+        argv = [sys.executable, *sys.argv[1:]]
+    os.execv(sys.executable, argv)
 
 
 def _soft_alert() -> None:

@@ -73,6 +73,8 @@ install_windows.bat                # Windows: .venv, .env, and the IST scheduled
 
 `--no-schedule` / `-NoSchedule` stops after the virtualenv. Fill in `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in `.env` before a live session. Launchers use `.venv` when that directory is present.
 
+A one-file cockpit is `scripts/build_executable.sh` (macOS, `dist/CuberaGEX`) or `scripts/build_executable.ps1` (Windows, `dist\CuberaGEX.exe`). See **[docs/INSTALL.md](docs/INSTALL.md)**.
+
 ## Run
 ```
 python3 cli.py --demo            # offline SYNTHETIC chain (no network) — sanity check
