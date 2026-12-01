@@ -29,7 +29,7 @@ import time
 
 _STORE: dict = {}   # symbol -> tick record (see module docstring)
 _THREADS: dict = {}
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()  # re-entrant: readers may call _ws_is_live_for under lock
 
 DEFAULT_INTERVAL_S = 3.0            # 3s fast beat during market hours (REST fallback)
 WS_BACKOFF_S = 30.0                 # REST poll cadence when WebSocket is active
@@ -38,22 +38,30 @@ STALE_AFTER_S = 45.0               # older than this and we stop trusting the ti
 
 def latest(symbol: str) -> dict | None:
     """The most recent published tick for ``symbol``, or None. Never blocks."""
-    rec = _STORE.get(symbol)
-    if not rec or not rec.get("ohlc"):
+    with _LOCK:
+        rec = _STORE.get(symbol)
+        if not rec or not rec.get("ohlc"):
+            return None
+        at = float(rec.get("at") or 0)
+        ohlc = dict(rec["ohlc"]) if isinstance(rec.get("ohlc"), dict) else None
+    if ohlc is None:
         return None
-    if (time.time() - rec["at"]) > STALE_AFTER_S:
+    if (time.time() - at) > STALE_AFTER_S:
         return None                # gone quiet (429 storm / network) → let the caller fall back
-    return rec["ohlc"]
+    return ohlc
 
 
 def latest_quote(symbol: str) -> dict | None:
     """Compiled spot/futures/VIX quote, or None. Memory read only — never blocks."""
-    rec = _STORE.get(symbol)
-    if not rec:
+    with _LOCK:
+        rec = _STORE.get(symbol)
+        if not rec:
+            return None
+        at = float(rec.get("at") or 0)
+        quote = dict(rec["quote"]) if isinstance(rec.get("quote"), dict) else None
+    if (time.time() - at) > STALE_AFTER_S:
         return None
-    if (time.time() - rec.get("at", 0)) > STALE_AFTER_S:
-        return None
-    return rec.get("quote")
+    return quote
 
 
 def _compile_quote(symbol: str, ohlc: dict | None, fut: dict | None) -> dict:
@@ -158,12 +166,20 @@ def get_instant_quote(symbol: str = "NIFTY") -> dict:
     """Return an instant Dhan live quote bundle with 0ms in-memory response.
     Never blocks on the network or rate gate; background pollers maintain fresh state."""
     ensure(symbol)
-    rec = _STORE.get(symbol)
     now = time.time()
     import config
     market_open = config.is_market_open()
     spot_ingest = config.is_spot_ingest_open()
     live_window = market_open or spot_ingest
+    with _LOCK:
+        rec_raw = _STORE.get(symbol)
+        rec = dict(rec_raw) if rec_raw else None
+        if rec and isinstance(rec.get("ohlc"), dict):
+            rec["ohlc"] = dict(rec["ohlc"])
+        if rec and isinstance(rec.get("fut"), dict):
+            rec["fut"] = dict(rec["fut"])
+        if rec and isinstance(rec.get("quote"), dict):
+            rec["quote"] = dict(rec["quote"])
     snap = None
     if not live_window:
         from data.market_snapshot import resolve_offmarket_snapshot
@@ -216,25 +232,27 @@ def get_instant_quote(symbol: str = "NIFTY") -> dict:
             }
     fut = rec.get("fut") if rec else None
     quote = _compile_quote(symbol, ohlc, fut)
-    if rec:
-        rec["quote"] = quote
-        if ohlc:
-            rec["ohlc"] = ohlc
-            if not _ws_is_live_for(symbol):
-                if market_open:
-                    rec["source"] = "rest"
-                elif spot_ingest:
-                    rec["source"] = rec.get("source") or "rest"
-                else:
-                    rec["source"] = rec.get("source") or "snapshot"
-    else:
-        src = "rest" if market_open else ("rest" if spot_ingest and ohlc else "snapshot")
-        _STORE[symbol] = {
-            "ohlc": ohlc, "fut": fut, "quote": quote, "at": now,
-            "ws_at": None,
-            "source": src,
-            "err": None,
-        }
+    with _LOCK:
+        live_rec = _STORE.get(symbol)
+        if live_rec is not None:
+            live_rec["quote"] = quote
+            if ohlc:
+                live_rec["ohlc"] = ohlc
+                if not _ws_is_live_for(symbol):
+                    if market_open:
+                        live_rec["source"] = "rest"
+                    elif spot_ingest:
+                        live_rec["source"] = live_rec.get("source") or "rest"
+                    else:
+                        live_rec["source"] = live_rec.get("source") or "snapshot"
+        else:
+            src = "rest" if market_open else ("rest" if spot_ingest and ohlc else "snapshot")
+            _STORE[symbol] = {
+                "ohlc": ohlc, "fut": fut, "quote": quote, "at": now,
+                "ws_at": None,
+                "source": src,
+                "err": None,
+            }
     return quote
 
 
@@ -306,15 +324,16 @@ def note_synced_book(symbol: str, ohlc: dict | None) -> None:
         return
     if _ws_is_live_for(sym):
         return
-    rec = _STORE.setdefault(sym, {
-        "ohlc": None, "fut": None, "quote": None, "at": 0,
-        "ws_at": None, "source": None, "err": None,
-    })
-    rec["ohlc"] = dict(ohlc)
-    rec["quote"] = _compile_quote(sym, rec["ohlc"], rec.get("fut"))
-    rec["at"] = time.time()
-    rec["source"] = "rest"
-    rec["err"] = None
+    with _LOCK:
+        rec = _STORE.setdefault(sym, {
+            "ohlc": None, "fut": None, "quote": None, "at": 0,
+            "ws_at": None, "source": None, "err": None,
+        })
+        rec["ohlc"] = dict(ohlc)
+        rec["quote"] = _compile_quote(sym, rec["ohlc"], rec.get("fut"))
+        rec["at"] = time.time()
+        rec["source"] = "rest"
+        rec["err"] = None
 
 
 def push_ws_tick(symbol: str, ohlc: dict | None = None, fut: dict | None = None) -> None:
@@ -323,41 +342,49 @@ def push_ws_tick(symbol: str, ohlc: dict | None = None, fut: dict | None = None)
     Either ``ohlc`` (from an IDX_I spot tick) or ``fut`` (from an FNO futures tick), or both.
     Merges into the existing record so the two streams don't clobber each other."""
     now = time.time()
-    rec = _STORE.setdefault(symbol, {
-        "ohlc": None, "fut": None, "quote": None, "at": 0,
-        "ws_at": None, "source": None, "err": None,
-    })
-    changed = False
-    if ohlc is not None:
-        # Merge: preserve keys the WS packet doesn't carry (e.g. vix from a VIX tick)
-        existing = rec.get("ohlc") or {}
-        merged = {**existing, **ohlc}       # WS values take precedence
-        rec["ohlc"] = merged
-        changed = True
-    if fut is not None:
-        rec["fut"] = fut
-        changed = True
-    if changed:
-        rec["ws_at"] = now
-        rec["at"] = now
-        rec["source"] = "ws"
-        rec["quote"] = _compile_quote(symbol, rec.get("ohlc"), rec.get("fut"))
+    snap_quote = None
+    with _LOCK:
+        rec = _STORE.setdefault(symbol, {
+            "ohlc": None, "fut": None, "quote": None, "at": 0,
+            "ws_at": None, "source": None, "err": None,
+        })
+        changed = False
+        if ohlc is not None:
+            # Merge: preserve keys the WS packet doesn't carry (e.g. vix from a VIX tick)
+            existing = rec.get("ohlc") or {}
+            merged = {**existing, **ohlc}       # WS values take precedence
+            rec["ohlc"] = merged
+            changed = True
+        if fut is not None:
+            rec["fut"] = fut
+            changed = True
+        if changed:
+            rec["ws_at"] = now
+            rec["at"] = now
+            rec["source"] = "ws"
+            rec["quote"] = _compile_quote(symbol, rec.get("ohlc"), rec.get("fut"))
+            snap_quote = dict(rec["quote"]) if isinstance(rec.get("quote"), dict) else None
 
-        # Throttle SQLite snapshot persistence: at most once per 15s in background.
-        # Persist in the spot-ingest window too so EXTERNAL serve can read pre-open LTP.
-        import config
-        if (
-            (config.is_market_open() or config.is_spot_ingest_open())
-            and now - _LAST_SNAPSHOT_SAVE.get(symbol, 0.0) >= _SNAPSHOT_SAVE_INTERVAL_S
-        ):
-            _LAST_SNAPSHOT_SAVE[symbol] = now
-            q = rec["quote"]
-            threading.Thread(target=_bg_save_snapshot, args=(symbol, q), daemon=True, name=f"snap-{symbol}").start()
+    if snap_quote is None:
+        return
+    # Throttle SQLite snapshot persistence: at most once per 15s in background.
+    # Persist in the spot-ingest window too so EXTERNAL serve can read pre-open LTP.
+    import config
+    if (
+        (config.is_market_open() or config.is_spot_ingest_open())
+        and now - _LAST_SNAPSHOT_SAVE.get(symbol, 0.0) >= _SNAPSHOT_SAVE_INTERVAL_S
+    ):
+        _LAST_SNAPSHOT_SAVE[symbol] = now
+        threading.Thread(
+            target=_bg_save_snapshot, args=(symbol, snap_quote),
+            daemon=True, name=f"snap-{symbol}",
+        ).start()
 
 
 def _ws_is_live_for(symbol: str, max_silence_s: float = 10.0) -> bool:
     """True when the last WebSocket tick for this symbol arrived within ``max_silence_s``."""
-    ws_at = (_STORE.get(symbol) or {}).get("ws_at")
+    with _LOCK:
+        ws_at = (_STORE.get(symbol) or {}).get("ws_at")
     return ws_at is not None and (time.time() - ws_at) < max_silence_s
 
 

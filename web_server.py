@@ -182,13 +182,39 @@ async def add_no_cache_headers(request, call_next):
 
 install(app)
 
+class _ActiveStateStore:
+    """Thread-safe session settings for concurrent tab/WS/publisher access."""
+
+    __slots__ = ("_data", "_lock")
+
+    def __init__(self, **initial: Any):
+        self._data = dict(initial)
+        self._lock = threading.RLock()
+
+    def __getitem__(self, key: str) -> Any:
+        with self._lock:
+            return self._data[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._data[key] = value
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._data.get(key, default)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._data)
+
+
 # Active session settings (defaults)
-_ACTIVE_STATE = {
-    "symbol": "NIFTY",
-    "window": "current_week",
-    "account_capital": 500000.0,
-    "risk_pct": 1.5,
-}
+_ACTIVE_STATE = _ActiveStateStore(
+    symbol="NIFTY",
+    window="current_week",
+    account_capital=500000.0,
+    risk_pct=1.5,
+)
 
 # WebSocket Connection Manager
 class ConnectionManager:
@@ -619,13 +645,15 @@ def _resolve_expiry_scope(symbol: str, window: str):
 
 
 _DASH_MEM_CACHE: Dict[tuple, tuple] = {}
+_DASH_MEM_CACHE_LOCK = threading.RLock()
 
 
 def _drop_dash_cache(symbol: str) -> None:
     """Drop off-market dashboard copies so the next read uses the synced book."""
     sym = (symbol or "").upper()
-    for key in [k for k in _DASH_MEM_CACHE if isinstance(k, tuple) and k and k[0] == sym]:
-        _DASH_MEM_CACHE.pop(key, None)
+    with _DASH_MEM_CACHE_LOCK:
+        for key in [k for k in _DASH_MEM_CACHE if isinstance(k, tuple) and k and k[0] == sym]:
+            _DASH_MEM_CACHE.pop(key, None)
 
 
 def _push_sentinel_gex(symbol: str) -> None:
@@ -644,7 +672,7 @@ _WS_HEARTBEAT_S = 1.0
 _REC_BATCH: Dict[tuple, Any] = {}
 _REC_BATCH_MTIME: Dict[tuple, float] = {}
 _REC_BATCH_CHECK_AT: Dict[tuple, float] = {}
-_REC_LOCK = __import__("threading").Lock()
+_REC_LOCK = __import__("threading").RLock()
 _REC_THREAD = None
 _CHAIN_ARM_THREAD = None
 _COMMENTARY_LOCKS: dict[str, __import__("threading").Lock] = {}
@@ -809,108 +837,113 @@ def _rec_publisher_loop() -> None:
                 continue
             from app.live_fetcher import latest as chain_latest
             from app.spot_ticker import latest_quote
-            win = _ACTIVE_STATE.get("window") or "current_week"
+            active_win = _norm_window_key(_ACTIVE_STATE.get("window") or "current_week")
+            refresh_wins = _rec_windows_to_refresh(active_win)
             now = time.time()
             do_gen = (now - last_gen) >= 20.0
             ran_life = False
             for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
-                # Rec loops every index; arm ingest even if UI never selected BN.
-                _ensure_chain_ingest(sym, win)
-                dash = (chain_latest(sym, win) or {}).get("data")
-                quote = latest_quote(sym) or {}
-                quote_spot = float(quote.get("spot") or 0.0)
-                levels = getattr(dash, "levels", None) if dash is not None else None
-                chain_spot = float(getattr(levels, "spot", 0.0) or 0.0) if levels is not None else 0.0
-                spot = quote_spot if quote_spot > 0 else chain_spot
-                withhold = levels is not None and config.withhold_placeholder_ideas(sym, chain_spot, quote_spot)
-                if withhold:
-                    with _REC_LOCK:
-                        _REC_BATCH.pop((sym, win), None)
-                    try:
-                        from app.latest_rec import clear_latest_rec
-                        clear_latest_rec(sym)
-                    except Exception:
-                        pass
-                    if do_gen:
-                        event(
-                            "rec.withheld",
-                            workflow="rec.generate",
-                            symbol=sym,
-                            chain_spot=chain_spot,
-                            quote_spot=quote_spot,
-                            reason="placeholder chain",
-                        )
-                elif do_gen and levels is not None:
-                    _kick_commentary_eval(sym, dash)
-                    bias = _compute_active_directional_bias(dash, sym)
-                    # Harden requires live session VWAP/sigma from Sentinel bars —
-                    # without this the publisher refused every cycle on 2026-11-12.
-                    latest_bar, sentinel_bars, sentinel_sigs = _load_rec_sentinel_context(sym)
-                    try:
-                        from app.hard_gates import require_context
-                        missing_ctx = require_context(
-                            "ideas_session_vwap",
-                            {
-                                "latest_bar": latest_bar,
-                                "sentinel_bars": sentinel_bars or [],
-                            },
-                        )
-                        if missing_ctx:
+                for win in refresh_wins:
+                    # Rec loops every index; arm ingest even if UI never selected BN.
+                    _ensure_chain_ingest(sym, win)
+                    raw = (chain_latest(sym, win) or {}).get("data")
+                    # Clone before commentary/bias/generate — never mutate the published store.
+                    dash = _clone_dash_for_read(raw) if raw is not None else None
+                    quote = latest_quote(sym) or {}
+                    quote_spot = float(quote.get("spot") or 0.0)
+                    levels = getattr(dash, "levels", None) if dash is not None else None
+                    chain_spot = float(getattr(levels, "spot", 0.0) or 0.0) if levels is not None else 0.0
+                    spot = quote_spot if quote_spot > 0 else chain_spot
+                    withhold = levels is not None and config.withhold_placeholder_ideas(sym, chain_spot, quote_spot)
+                    gen_this = do_gen and win == active_win
+                    if withhold:
+                        with _REC_LOCK:
+                            _REC_BATCH.pop((sym, win), None)
+                        if gen_this:
+                            try:
+                                from app.latest_rec import clear_latest_rec
+                                clear_latest_rec(sym)
+                            except Exception:
+                                pass
                             event(
-                                "rec.gate_context_missing",
+                                "rec.withheld",
                                 workflow="rec.generate",
                                 symbol=sym,
-                                missing=",".join(missing_ctx),
-                                reason="ideas_session_vwap",
+                                chain_spot=chain_spot,
+                                quote_spot=quote_spot,
+                                reason="placeholder chain",
                             )
-                    except Exception:
-                        pass
-                    batch = generate_trade_recommendations(
-                        dash,
-                        bias_result=bias,
-                        latest_bar=latest_bar,
-                        sentinel_bars=sentinel_bars,
-                        sentinel_signals=sentinel_sigs,
-                    )
-                    batch_spot = float(getattr(batch, "spot", 0.0) or 0.0)
-                    n_ideas = len(_iter_cached_ideas(batch))
-                    with _REC_LOCK:
-                        # Always publish: empty refuse clears stale scored cards and
-                        # surfaces executive_summary to the UI (never leave yesterday's ideas).
-                        _REC_BATCH[(sym, win)] = batch
-                    try:
-                        from app.latest_rec import write_latest_rec
-                        write_latest_rec(sym, batch, window=win)
-                    except Exception as exc:
-                        log.warning("latest_rec persist %s: %s", sym, exc)
-                    if batch_spot <= 0 or n_ideas == 0:
-                        reason = str(getattr(batch, "executive_summary", "") or "no ideas")
-                        log.warning("rec.refused %s: %s", sym, reason)
+                    elif gen_this and levels is not None:
+                        _kick_commentary_eval(sym, dash)
+                        bias = _compute_active_directional_bias(dash, sym)
+                        # Harden requires live session VWAP/sigma from Sentinel bars —
+                        # without this the publisher refused every cycle on 2026-11-12.
+                        latest_bar, sentinel_bars, sentinel_sigs = _load_rec_sentinel_context(sym)
+                        try:
+                            from app.hard_gates import require_context
+                            missing_ctx = require_context(
+                                "ideas_session_vwap",
+                                {
+                                    "latest_bar": latest_bar,
+                                    "sentinel_bars": sentinel_bars or [],
+                                },
+                            )
+                            if missing_ctx:
+                                event(
+                                    "rec.gate_context_missing",
+                                    workflow="rec.generate",
+                                    symbol=sym,
+                                    missing=",".join(missing_ctx),
+                                    reason="ideas_session_vwap",
+                                )
+                        except Exception:
+                            pass
+                        batch = generate_trade_recommendations(
+                            dash,
+                            bias_result=bias,
+                            latest_bar=latest_bar,
+                            sentinel_bars=sentinel_bars,
+                            sentinel_signals=sentinel_sigs,
+                        )
+                        batch_spot = float(getattr(batch, "spot", 0.0) or 0.0)
+                        n_ideas = len(_iter_cached_ideas(batch))
+                        with _REC_LOCK:
+                            # Always publish: empty refuse clears stale scored cards and
+                            # surfaces executive_summary to the UI (never leave yesterday's ideas).
+                            _REC_BATCH[(sym, win)] = batch
+                        try:
+                            from app.latest_rec import write_latest_rec
+                            write_latest_rec(sym, batch, window=win)
+                        except Exception as exc:
+                            log.warning("latest_rec persist %s: %s", sym, exc)
+                        if batch_spot <= 0 or n_ideas == 0:
+                            reason = str(getattr(batch, "executive_summary", "") or "no ideas")
+                            log.warning("rec.refused %s: %s", sym, reason)
+                            event(
+                                "rec.refused",
+                                workflow="rec.generate",
+                                symbol=sym,
+                                reason=reason[:200],
+                                count=0,
+                            )
                         event(
-                            "rec.refused",
+                            "rec.generated",
                             workflow="rec.generate",
                             symbol=sym,
-                            reason=reason[:200],
-                            count=0,
+                            count=n_ideas,
                         )
-                    event(
-                        "rec.generated",
-                        workflow="rec.generate",
-                        symbol=sym,
-                        count=n_ideas,
-                    )
-                if spot > 0 and _latest_rec_batch(sym, win) is not None:
-                    _refresh_cached_rec_quotes(sym, spot)
-                if spot > 0 and (now - last_life) >= 5.0:
-                    _run_recommendation_lifecycle(sym, spot)
-                    ran_life = True
-                    held = _latest_rec_batch(sym, win)
-                    event(
-                        "rec.lifecycle",
-                        workflow="rec.lifecycle",
-                        symbol=sym,
-                        count=len(_iter_cached_ideas(held)) if held is not None else 0,
-                    )
+                    if spot > 0 and _latest_rec_batch(sym, win) is not None:
+                        _refresh_cached_rec_quotes(sym, spot, window=win)
+                    if spot > 0 and win == active_win and (now - last_life) >= 5.0:
+                        _run_recommendation_lifecycle(sym, spot)
+                        ran_life = True
+                        held = _latest_rec_batch(sym, win)
+                        event(
+                            "rec.lifecycle",
+                            workflow="rec.lifecycle",
+                            symbol=sym,
+                            count=len(_iter_cached_ideas(held)) if held is not None else 0,
+                        )
             if do_gen:
                 last_gen = now
             if ran_life:
@@ -921,26 +954,42 @@ def _rec_publisher_loop() -> None:
             time.sleep(10.0)
 
 
-def _refresh_cached_rec_quotes(sym: str, spot: float) -> None:
-    """Reprice the cached batch. Runs on the publisher thread, not the event loop."""
-    batch = _latest_rec_batch(sym, _ACTIVE_STATE.get("window") or "current_week")
+def _rec_windows_to_refresh(active_win: str) -> list[str]:
+    """Windows the publisher must keep fresh for HTTP/WS subscribers."""
+    wins = {_norm_window_key(active_win or "current_week"), "current_week"}
+    with _REC_LOCK:
+        for key in list(_REC_BATCH.keys()):
+            if isinstance(key, tuple) and len(key) >= 2 and key[1]:
+                wins.add(_norm_window_key(str(key[1])))
+    return sorted(wins)
+
+
+def _refresh_cached_rec_quotes(sym: str, spot: float, window: Optional[str] = None) -> None:
+    """Reprice the cached batch. Runs on the publisher thread, not the event loop.
+
+    Holds ``_REC_LOCK`` for the whole reprice so HTTP serializers never observe
+    half-updated idea premiums / targets.
+    """
+    win = _norm_window_key(window or _ACTIVE_STATE.get("window") or "current_week")
+    batch = _latest_rec_batch(sym, win)
     if batch is None:
         return
     now = time.time()
     seen = set()
-    for idea in _iter_cached_ideas(batch):
-        rid = getattr(idea, "rec_id", "") or ""
-        if not rid or rid in seen:
-            continue
-        seen.add(rid)
-        last = float(getattr(idea, "_mtm_reprice_at", 0.0) or 0.0)
-        do_reprice = (now - last) >= 1.0
-        try:
-            refresh_trade_idea_live_mtm(idea, sym, float(spot or 0.0), reprice_targets=do_reprice)
-            if do_reprice:
-                idea._mtm_reprice_at = now
-        except Exception:
-            continue
+    with _REC_LOCK:
+        for idea in _iter_cached_ideas(batch):
+            rid = getattr(idea, "rec_id", "") or ""
+            if not rid or rid in seen:
+                continue
+            seen.add(rid)
+            last = float(getattr(idea, "_mtm_reprice_at", 0.0) or 0.0)
+            do_reprice = (now - last) >= 1.0
+            try:
+                refresh_trade_idea_live_mtm(idea, sym, float(spot or 0.0), reprice_targets=do_reprice)
+                if do_reprice:
+                    idea._mtm_reprice_at = now
+            except Exception:
+                continue
 
 
 def _run_recommendation_lifecycle(sym: str, spot: float) -> None:
@@ -948,54 +997,74 @@ def _run_recommendation_lifecycle(sym: str, spot: float) -> None:
     batch = _latest_rec_batch(sym, _ACTIVE_STATE.get("window") or "current_week")
     ltp_map: dict[str, float] = {}
     if batch is not None:
-        for idea in _iter_cached_ideas(batch):
-            if not getattr(idea, "is_ws_live", False):
-                continue
-            try:
-                ltp = float(getattr(idea, "current_ltp", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                continue
-            if ltp <= 0:
-                continue
-            opt = str(getattr(idea, "option_symbol", "") or "")
-            if opt:
-                ltp_map[opt] = ltp
-            ltp_map[f"{float(idea.strike)}_{idea.side}"] = ltp
+        with _REC_LOCK:
+            for idea in _iter_cached_ideas(batch):
+                if not getattr(idea, "is_ws_live", False):
+                    continue
+                try:
+                    ltp = float(getattr(idea, "current_ltp", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if ltp <= 0:
+                    continue
+                opt = str(getattr(idea, "option_symbol", "") or "")
+                if opt:
+                    ltp_map[opt] = ltp
+                ltp_map[f"{float(idea.strike)}_{idea.side}"] = ltp
     try:
         evaluate_recommendation_lifecycle(sym, float(spot), ltp_map)
     except Exception as exc:
         log.warning("recommendation lifecycle %s: %s", sym, exc)
 
 
-def _live_rec_quotes(sym: str, spot: float) -> list:
-    """Read precomputed option quotes. The tick loop does not reprice."""
+def _live_rec_quotes(sym: str, spot: float, window: Optional[str] = None) -> list:
+    """Read precomputed option quotes. The tick loop does not reprice.
+
+    Looks up the latched batch and serializes under one ``_REC_LOCK`` hold so a
+    concurrent withhold/clear cannot hand WS a detached stale batch, and so
+    publisher reprice cannot tear MTM fields mid-read.
+    """
     del spot  # refresh happens on the publisher thread; the tick only reads
-    win = _ACTIVE_STATE.get("window") or "current_week"
-    batch = _latest_rec_batch(sym, win)
-    if batch is None:
-        return []
-    ideas = _iter_cached_ideas(batch)
-    out = []
-    seen = set()
-    for idea in ideas:
-        rid = getattr(idea, "rec_id", "") or ""
-        if not rid or rid in seen:
-            continue
-        seen.add(rid)
-        out.append({
-            "rec_id": rid,
-            "ltp": round(float(idea.current_ltp or 0.0), 1),
-            "target_1": round(float(idea.target_1 or 0.0), 1),
-            "target_2": round(float(idea.target_2 or 0.0), 1),
-            "stop_loss": round(float(idea.stop_loss or 0.0), 1),
-            "pnl_pts": round(float(getattr(idea, "live_pnl_pts", 0.0) or 0.0), 1),
-            "pnl_pct": round(float(getattr(idea, "live_pnl_pct", 0.0) or 0.0), 1),
-            "is_ws_live": bool(getattr(idea, "is_ws_live", False)),
-            "p_touch_target_1": round(float(getattr(idea, "p_touch_target_1", 0.0) or 0.0), 3),
-            "p_touch_sl": round(float(getattr(idea, "p_touch_sl", 0.0) or 0.0), 3),
-            "net_ev_pts": round(float(getattr(idea, "net_ev_pts", 0.0) or 0.0), 1),
-            "risk_reward_ratio": str(getattr(idea, "risk_reward_ratio", "") or ""),
-        })
+    win = _norm_window_key(window or _ACTIVE_STATE.get("window") or "current_week")
+    key = ((sym or "").upper().strip(), win)
+    out: list = []
+    seen: set = set()
+
+    def _serialize_batch(batch) -> None:
+        for idea in _iter_cached_ideas(batch):
+            rid = getattr(idea, "rec_id", "") or ""
+            if not rid or rid in seen:
+                continue
+            seen.add(rid)
+            out.append({
+                "rec_id": rid,
+                "ltp": round(float(idea.current_ltp or 0.0), 1),
+                "target_1": round(float(idea.target_1 or 0.0), 1),
+                "target_2": round(float(idea.target_2 or 0.0), 1),
+                "stop_loss": round(float(idea.stop_loss or 0.0), 1),
+                "pnl_pts": round(float(getattr(idea, "live_pnl_pts", 0.0) or 0.0), 1),
+                "pnl_pct": round(float(getattr(idea, "live_pnl_pct", 0.0) or 0.0), 1),
+                "is_ws_live": bool(getattr(idea, "is_ws_live", False)),
+                "p_touch_target_1": round(float(getattr(idea, "p_touch_target_1", 0.0) or 0.0), 3),
+                "p_touch_sl": round(float(getattr(idea, "p_touch_sl", 0.0) or 0.0), 3),
+                "net_ev_pts": round(float(getattr(idea, "net_ev_pts", 0.0) or 0.0), 1),
+                "risk_reward_ratio": str(getattr(idea, "risk_reward_ratio", "") or ""),
+            })
+
+    with _REC_LOCK:
+        batch = _REC_BATCH.get(key)
+        if batch is not None:
+            _serialize_batch(batch)
+            return out
+
+    # Cold path (disk / external): latch, then re-read under lock so a concurrent
+    # clear wins over a detached object.
+    _latest_rec_batch(sym, win)
+    with _REC_LOCK:
+        batch = _REC_BATCH.get(key)
+        if batch is None:
+            return []
+        _serialize_batch(batch)
     return out
 
 
@@ -1259,22 +1328,50 @@ def _overlay_live_spot(dash, sym: str):
     dash.levels.spot = float(ltp)
     dash.spot_source = overlay_src
     try:
-        from app import spot_ticker as _st
-        rec = _st._STORE.get(sym) or {}
-        fut = rec.get("fut") or {}
-        quote = rec.get("quote") or {}
-        fut_px = quote.get("fut_px") or (fut.get("price") if fut else None)
+        # Use locked quote helpers — never read spot_ticker._STORE unlocked.
+        from app.spot_ticker import latest_quote
+        quote = latest_quote(sym) or {}
+        fut_px = quote.get("fut_px")
         if fut_px:
             dash.levels.future_price = float(fut_px)
-        vix = (ohlc.get("vix") or {}) if isinstance(ohlc.get("vix"), dict) else None
-        if vix and vix.get("last") is not None and isinstance(getattr(dash, "india_vix", None), dict):
+        vix_last = quote.get("vix")
+        vix_pct = quote.get("vix_chg")
+        if vix_last is None:
+            vix = (ohlc.get("vix") or {}) if isinstance(ohlc.get("vix"), dict) else {}
+            vix_last = vix.get("last")
+            vix_pct = vix.get("pct_change")
+        if vix_last is not None and isinstance(getattr(dash, "india_vix", None), dict):
             dash.india_vix = dict(dash.india_vix)
-            dash.india_vix["last"] = float(vix["last"])
-            if vix.get("pct_change") is not None:
-                dash.india_vix["pct_change"] = float(vix["pct_change"])
+            dash.india_vix["last"] = float(vix_last)
+            if vix_pct is not None:
+                dash.india_vix["pct_change"] = float(vix_pct)
     except Exception:
         pass
     return dash
+
+
+def _clone_dash_for_read(dash):
+    """Private shallow copy of a published DashboardData for request-local mutation.
+
+    Concurrent tab handlers must never mutate the live_fetcher / mem-cache object
+    in place — that tears view/DEX/spot across readers.
+    """
+    if dash is None:
+        return None
+    out = copy.copy(dash)
+    lv = getattr(out, "levels", None)
+    if lv is not None:
+        try:
+            out.levels = copy.copy(lv)
+        except Exception:
+            pass
+    view = getattr(out, "view", None)
+    if view is not None:
+        try:
+            out.view = copy.copy(view)
+        except Exception:
+            pass
+    return out
 
 
 def _ensure_dash_dex(dash):
@@ -1296,7 +1393,8 @@ def _refresh_book_view(dash, *, cover_known: bool = False, cover_frac=None):
     """Recompute the playbook from levels so a pickled snapshot does not keep the old pin wording.
 
     Optional blast ``cover_frac`` strengthens the gated hedge-pressure note (observed
-    covering), never an unconditional defend claim.
+    covering), never an unconditional defend claim. Callers must pass a private
+    clone (``_clone_dash_for_read``) — never the published store object.
     """
     if dash is None or getattr(dash, "levels", None) is None:
         return dash
@@ -1327,18 +1425,22 @@ def _load_active_dashboard(symbol: str, window: Optional[str] = None) -> Dashboa
     ckey = (sym, win)
     is_open = config.is_market_open()
 
-    if not is_open and ckey in _DASH_MEM_CACHE:
-        from data.market_snapshot import resolve_offmarket_snapshot
-        snap = resolve_offmarket_snapshot(sym)
-        cached = _DASH_MEM_CACHE[ckey][1]
-        snap_asof = (snap or {}).get("as_of")
-        cached_asof = getattr(cached, "snapshot_as_of", None)
-        if (snap_asof and cached_asof == snap_asof) or (snap is None and cached_asof is None):
-            out = _refresh_book_view(cached)
-            # Walls stay on the sealed book; header spot may move in cash auction.
-            if config.is_spot_ingest_open():
-                out = _overlay_live_spot(out, sym)
-            return out
+    if not is_open:
+        with _DASH_MEM_CACHE_LOCK:
+            cached_entry = _DASH_MEM_CACHE.get(ckey)
+        if cached_entry is not None:
+            from data.market_snapshot import resolve_offmarket_snapshot
+            snap = resolve_offmarket_snapshot(sym)
+            cached = cached_entry[1]
+            snap_asof = (snap or {}).get("as_of")
+            cached_asof = getattr(cached, "snapshot_as_of", None)
+            if (snap_asof and cached_asof == snap_asof) or (snap is None and cached_asof is None):
+                # Clone before refresh — never mutate the cached sealed object.
+                out = _refresh_book_view(_clone_dash_for_read(cached))
+                # Walls stay on the sealed book; header spot may move in cash auction.
+                if config.is_spot_ingest_open():
+                    out = _overlay_live_spot(out, sym)
+                return out
 
     dash = None
     from_live_store = False
@@ -1348,10 +1450,12 @@ def _load_active_dashboard(symbol: str, window: Optional[str] = None) -> Dashboa
         _ensure_chain_ingest(sym, win)
         pub = live_fetcher.latest(sym, win)
         if pub and pub.get("data") is not None:
-            dash = pub["data"]
+            # Clone the published store object before any in-place refresh/overlay.
+            dash = _clone_dash_for_read(pub["data"])
             from_live_store = True
         if dash is None:
             dash = _from_lkgs(sym, "Awaiting first live chain publish")
+            dash = _clone_dash_for_read(dash)
         # Never unpickle on the live HTTP/WS event loop — that GIL-stalls ticks.
         if dash is not None:
             if not from_live_store:
@@ -1374,10 +1478,12 @@ def _load_active_dashboard(symbol: str, window: Optional[str] = None) -> Dashboa
     if dash is None:
         log.warning("%s off-market book unavailable (no pickle, no last-good snapshot)", sym)
         return None
+    dash = _clone_dash_for_read(dash)
     dash = _overlay_sqlite_kpis(dash, sym)
     dash = _refresh_book_view(dash)
-    # Cache the sealed book only — live auction LTP overlays on the way out.
-    _DASH_MEM_CACHE[ckey] = (time.time(), dash)
+    # Cache a sealed clone — readers always clone again before mutating.
+    with _DASH_MEM_CACHE_LOCK:
+        _DASH_MEM_CACHE[ckey] = (time.time(), _clone_dash_for_read(dash))
     if config.is_spot_ingest_open():
         dash = _overlay_live_spot(dash, sym)
     return dash
@@ -2506,7 +2612,8 @@ async def get_status(symbol: Optional[str] = None, window: Optional[str] = None)
 
     q = latest_quote(sym) or {}
     pub = chain_latest(sym, win) or {}
-    dash = pub.get("data")
+    # Clone before any attribute read — never share the published store object.
+    dash = _clone_dash_for_read(pub.get("data")) if pub.get("data") is not None else None
     lv = getattr(dash, "levels", None) if dash is not None else None
 
     def _px(val) -> float | None:
@@ -3460,35 +3567,43 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     bm_ids = {r.get("rec_id") for r in pinned_records if r.get("rec_id")}
 
     recs = _latest_rec_batch(sym, win)
-    fresh_ideas = []
     is_open = config.is_market_open()
-    if is_open and recs:
-        try:
-            all_recs = list(getattr(recs, "ce_recommendations", None) or []) + list(
-                getattr(recs, "pe_recommendations", None) or []
-            )
-            if not all_recs:
-                all_recs = (
-                    list(getattr(recs, "higher_ce_recommendations", None) or [])
-                    + list(getattr(recs, "higher_pe_recommendations", None) or [])
-                    + list(getattr(recs, "lower_ce_recommendations", None) or [])
-                    + list(getattr(recs, "lower_pe_recommendations", None) or [])
-                    + list(getattr(recs, "tactical_ce_recommendations", None) or [])
-                    + list(getattr(recs, "tactical_pe_recommendations", None) or [])
+    # Serialize / freeze idea snapshots under lock so publisher reprice cannot
+    # tear MTM mid-read, and nested mutables cannot alias back to the batch.
+    batch_ideas_by_id: dict = {}
+    fresh_serialized: list = []
+    with _REC_LOCK:
+        if is_open and recs:
+            try:
+                all_recs = list(getattr(recs, "ce_recommendations", None) or []) + list(
+                    getattr(recs, "pe_recommendations", None) or []
                 )
-            for idea in all_recs:
-                if getattr(idea, "rec_id", None) not in bm_ids and _is_recently_triggered(getattr(idea, "triggered_at", None), max_age_seconds=600.0):
-                    fresh_ideas.append(idea)
-        except Exception as e:
-            log.warning("Cockpit fresh ideas check: %s", e)
-
+                if not all_recs:
+                    all_recs = (
+                        list(getattr(recs, "higher_ce_recommendations", None) or [])
+                        + list(getattr(recs, "higher_pe_recommendations", None) or [])
+                        + list(getattr(recs, "lower_ce_recommendations", None) or [])
+                        + list(getattr(recs, "lower_pe_recommendations", None) or [])
+                        + list(getattr(recs, "tactical_ce_recommendations", None) or [])
+                        + list(getattr(recs, "tactical_pe_recommendations", None) or [])
+                    )
+                for idea in all_recs:
+                    if getattr(idea, "rec_id", None) not in bm_ids and _is_recently_triggered(getattr(idea, "triggered_at", None), max_age_seconds=600.0):
+                        try:
+                            s_idea = _serialize_trade_idea(idea, spot, 500000.0, 0.015, idx.lot_size)
+                            s_idea["is_pinned"] = False
+                            s_idea["is_fresh"] = True
+                            fresh_serialized.append(s_idea)
+                        except Exception:
+                            pass
+            except Exception as e:
+                log.warning("Cockpit fresh ideas check: %s", e)
+        if recs:
+            for idea in _iter_cached_ideas(recs):
+                rid = getattr(idea, "rec_id", "")
+                if rid:
+                    batch_ideas_by_id[rid] = copy.deepcopy(idea)
     cockpit_cards = []
-    batch_ideas_by_id = {}
-    if recs:
-        for idea in _iter_cached_ideas(recs):
-            rid = getattr(idea, "rec_id", "")
-            if rid:
-                batch_ideas_by_id[rid] = idea
 
     for r in pinned_records:
         rid = r.get("rec_id")
@@ -3545,17 +3660,10 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         })
         cockpit_cards.append(card_dict)
 
-    for f in fresh_ideas:
-        try:
-            s_idea = _serialize_trade_idea(f, spot, 500000.0, 0.015, idx.lot_size)
-            s_idea["is_pinned"] = False
-            s_idea["is_fresh"] = True
-            cockpit_cards.append(s_idea)
-        except Exception:
-            pass
+    cockpit_cards.extend(fresh_serialized)
 
     pinned_count = len(pinned_records)
-    fresh_count = len(fresh_ideas)
+    fresh_count = len(fresh_serialized)
     total_cockpit_cards = pinned_count + fresh_count
 
     # Pre-Market Discovery Summary (09:07:30 Equilibrium & Opening Shock)
@@ -5036,16 +5144,27 @@ def _get_recommendations_sync(
             top_recommended_side="NEUTRAL",
         )
 
-    # Cluster recommendations by strike
-    high_ce_clusters = _cluster_ideas_by_strike(recs.higher_ce_recommendations)
-    high_pe_clusters = _cluster_ideas_by_strike(recs.higher_pe_recommendations)
-    low_ce_clusters = _cluster_ideas_by_strike(recs.lower_ce_recommendations)
-    low_pe_clusters = _cluster_ideas_by_strike(recs.lower_pe_recommendations)
-    tactical_ce_clusters = _cluster_ideas_by_strike(getattr(recs, "tactical_ce_recommendations", []))
-    tactical_pe_clusters = _cluster_ideas_by_strike(getattr(recs, "tactical_pe_recommendations", []))
+    # Cluster + serialize under lock so HTTP never observes mid-reprice MTM.
+    with _REC_LOCK:
+        high_ce_clusters = _cluster_ideas_by_strike(recs.higher_ce_recommendations)
+        high_pe_clusters = _cluster_ideas_by_strike(recs.higher_pe_recommendations)
+        low_ce_clusters = _cluster_ideas_by_strike(recs.lower_ce_recommendations)
+        low_pe_clusters = _cluster_ideas_by_strike(recs.lower_pe_recommendations)
+        tactical_ce_clusters = _cluster_ideas_by_strike(getattr(recs, "tactical_ce_recommendations", []))
+        tactical_pe_clusters = _cluster_ideas_by_strike(getattr(recs, "tactical_pe_recommendations", []))
 
-    ce_tactical_active = getattr(recs, "ce_tactical_active", False) or (len(high_ce_clusters) == 0 and len(low_ce_clusters) == 0 and len(tactical_ce_clusters) > 0)
-    pe_tactical_active = getattr(recs, "pe_tactical_active", False) or (len(high_pe_clusters) == 0 and len(low_pe_clusters) == 0 and len(tactical_pe_clusters) > 0)
+        ce_tactical_active = getattr(recs, "ce_tactical_active", False) or (len(high_ce_clusters) == 0 and len(low_ce_clusters) == 0 and len(tactical_ce_clusters) > 0)
+        pe_tactical_active = getattr(recs, "pe_tactical_active", False) or (len(high_pe_clusters) == 0 and len(low_pe_clusters) == 0 and len(tactical_pe_clusters) > 0)
+        top_side = recs.top_recommended_side
+        exec_summary = recs.executive_summary
+        ce_fallback = getattr(recs, "ce_fallback_active", False) or len(high_ce_clusters) == 0
+        pe_fallback = getattr(recs, "pe_fallback_active", False) or len(high_pe_clusters) == 0
+        higher_ce = [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in high_ce_clusters]
+        higher_pe = [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in high_pe_clusters]
+        fall_ce = [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in low_ce_clusters]
+        fall_pe = [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in low_pe_clusters]
+        tac_ce = [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in tactical_ce_clusters]
+        tac_pe = [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in tactical_pe_clusters]
 
     return {
         "symbol": sym,
@@ -5054,23 +5173,23 @@ def _get_recommendations_sync(
         "spot_source": sot["spot_source"],
         "hud": hud,
         "is_market_closed": not is_open,
-        "top_recommended_side": recs.top_recommended_side,
-        "executive_summary": recs.executive_summary,
-        "ce_fallback_active": getattr(recs, "ce_fallback_active", False) or len(high_ce_clusters) == 0,
-        "pe_fallback_active": getattr(recs, "pe_fallback_active", False) or len(high_pe_clusters) == 0,
+        "top_recommended_side": top_side,
+        "executive_summary": exec_summary,
+        "ce_fallback_active": ce_fallback,
+        "pe_fallback_active": pe_fallback,
         "ce_tactical_active": ce_tactical_active,
         "pe_tactical_active": pe_tactical_active,
         "higher_conviction": {
-            "ce_clusters": [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in high_ce_clusters],
-            "pe_clusters": [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in high_pe_clusters],
+            "ce_clusters": higher_ce,
+            "pe_clusters": higher_pe,
         },
         "fallback_tier": {
-            "ce_clusters": [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in low_ce_clusters],
-            "pe_clusters": [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in low_pe_clusters],
+            "ce_clusters": fall_ce,
+            "pe_clusters": fall_pe,
         },
         "tactical_tier": {
-            "ce_clusters": [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in tactical_ce_clusters],
-            "pe_clusters": [_serialize_cluster(c, spot, acct_cap, r_pct, idx.lot_size) for c in tactical_pe_clusters],
+            "ce_clusters": tac_ce,
+            "pe_clusters": tac_pe,
         },
         "effectiveness": eff_metrics,
         "effectiveness_summary": eff_summary,
@@ -5090,6 +5209,7 @@ _GO_PREFS: dict[str, Any] = {
     # Paper ledger only — study profit efficiency. Not broker execution.
     "auto_stage_fire": True,
 }
+_GO_PREFS_LOCK = threading.RLock()
 _GO_LAST_FIRE_NOTIFY: dict[str, str] = {}  # fingerprint → decision_id
 _GO_LAST_FIRE_STAGE: dict[str, str] = {}  # auto-stage fp → decision_id
 _GO_STAGING_INFLIGHT: set[str] = set()
@@ -5217,19 +5337,22 @@ def _go_format_fire_message(decision: dict) -> str:
 
 def _go_maybe_notify_fire(decision: dict) -> dict | None:
     """POST webhook for FIRE only when prefs enabled; dedupe by fingerprint."""
-    if not _GO_PREFS.get("fire_webhook"):
-        return None
-    url = str(_GO_PREFS.get("webhook_url") or "").strip()
-    if not url or not url.startswith("http"):
-        return None
-    if str(decision.get("state") or "") != "FIRE":
-        return None
-    fp = _go_fire_fingerprint(decision)
-    if _GO_LAST_FIRE_NOTIFY.get(fp) == str(decision.get("id") or ""):
-        return None
-    # Also skip if same fingerprint notified recently (refresh churn)
-    if fp in _GO_LAST_FIRE_NOTIFY:
-        return {"status": "deduped", "fingerprint": fp}
+    with _GO_PREFS_LOCK:
+        if not _GO_PREFS.get("fire_webhook"):
+            return None
+        url = str(_GO_PREFS.get("webhook_url") or "").strip()
+        if not url or not url.startswith("http"):
+            return None
+        if str(decision.get("state") or "") != "FIRE":
+            return None
+        fp = _go_fire_fingerprint(decision)
+        if _GO_LAST_FIRE_NOTIFY.get(fp) == str(decision.get("id") or ""):
+            return None
+        # Also skip if same fingerprint notified recently (refresh churn)
+        if fp in _GO_LAST_FIRE_NOTIFY:
+            return {"status": "deduped", "fingerprint": fp}
+        # Reserve the fingerprint before the network call to avoid duplicate posts.
+        _GO_LAST_FIRE_NOTIFY[fp] = str(decision.get("id") or "")
     text = _go_format_fire_message(decision)
     body: dict[str, Any]
     # Telegram bot API style vs generic JSON webhook
@@ -5247,10 +5370,12 @@ def _go_maybe_notify_fire(decision: dict) -> dict | None:
     try:
         import requests
         resp = requests.post(url, json=body, timeout=4)
-        _GO_LAST_FIRE_NOTIFY[fp] = str(decision.get("id") or "")
         return {"status": "sent", "http": resp.status_code, "fingerprint": fp}
     except Exception as exc:
         log.warning("go FIRE webhook failed: %s", exc)
+        with _GO_PREFS_LOCK:
+            if _GO_LAST_FIRE_NOTIFY.get(fp) == str(decision.get("id") or ""):
+                _GO_LAST_FIRE_NOTIFY.pop(fp, None)
         return {"status": "error", "detail": str(exc)}
 
 
@@ -7069,29 +7194,30 @@ async def get_go_backtest_slice(symbol: Optional[str] = None, limit: int = 300):
 
 @app.post("/api/go/prefs")
 async def post_go_prefs(payload: dict = Body(...)):
-    if "mode" in payload and str(payload["mode"]).lower() in ("directional", "structure", "writer"):
-        _GO_PREFS["mode"] = str(payload["mode"]).lower()
-    if "delta_pref" in payload:
-        try:
-            _GO_PREFS["delta_pref"] = float(payload["delta_pref"])
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="delta_pref must be a number")
-    if "trail_pct" in payload:
-        try:
-            _GO_PREFS["trail_pct"] = float(payload["trail_pct"])
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="trail_pct must be a number")
-    if "fire_webhook" in payload:
-        _GO_PREFS["fire_webhook"] = bool(payload["fire_webhook"])
-    if "auto_stage_fire" in payload:
-        _GO_PREFS["auto_stage_fire"] = bool(payload["auto_stage_fire"])
-    if "webhook_url" in payload:
-        url = str(payload.get("webhook_url") or "").strip()
-        if url and not url.startswith("http"):
-            raise HTTPException(status_code=400, detail="webhook_url must be http(s)")
-        _GO_PREFS["webhook_url"] = url
-    # Never echo full webhook in logs; return masked
-    prefs = dict(_GO_PREFS)
+    with _GO_PREFS_LOCK:
+        if "mode" in payload and str(payload["mode"]).lower() in ("directional", "structure", "writer"):
+            _GO_PREFS["mode"] = str(payload["mode"]).lower()
+        if "delta_pref" in payload:
+            try:
+                _GO_PREFS["delta_pref"] = float(payload["delta_pref"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="delta_pref must be a number")
+        if "trail_pct" in payload:
+            try:
+                _GO_PREFS["trail_pct"] = float(payload["trail_pct"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="trail_pct must be a number")
+        if "fire_webhook" in payload:
+            _GO_PREFS["fire_webhook"] = bool(payload["fire_webhook"])
+        if "auto_stage_fire" in payload:
+            _GO_PREFS["auto_stage_fire"] = bool(payload["auto_stage_fire"])
+        if "webhook_url" in payload:
+            url = str(payload.get("webhook_url") or "").strip()
+            if url and not url.startswith("http"):
+                raise HTTPException(status_code=400, detail="webhook_url must be http(s)")
+            _GO_PREFS["webhook_url"] = url
+        # Never echo full webhook in logs; return masked
+        prefs = dict(_GO_PREFS)
     if prefs.get("webhook_url"):
         prefs["webhook_url"] = prefs["webhook_url"][:24] + "…" if len(prefs["webhook_url"]) > 24 else prefs["webhook_url"]
     return {"status": "ok", "prefs": prefs}
@@ -10514,9 +10640,11 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
     """Real-time streaming WebSocket connection broadcasting 1s live telemetry ticks."""
     await ws_manager.connect(websocket)
     client_sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
-    log.info("WebSocket client connected to /ws/telemetry (symbol: %s)", client_sym)
+    client_win = _norm_window_key(_ACTIVE_STATE.get("window") or "current_week")
+    log.info("WebSocket client connected to /ws/telemetry (symbol: %s window: %s)", client_sym, client_win)
     
     active_sym_box = [client_sym]
+    active_win_box = [client_win]
     sym_changed_event = asyncio.Event()
 
     async def listen_for_client_messages():
@@ -10526,11 +10654,24 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 try:
                     data = json.loads(msg)
                     if isinstance(data, dict):
+                        changed = False
                         new_sym = data.get("symbol")
                         if new_sym and new_sym.upper() in ("NIFTY", "BANKNIFTY", "SENSEX"):
-                            active_sym_box[0] = new_sym.upper()
+                            if active_sym_box[0] != new_sym.upper():
+                                active_sym_box[0] = new_sym.upper()
+                                changed = True
+                        new_win = data.get("window")
+                        if new_win:
+                            norm = _norm_window_key(str(new_win))
+                            if active_win_box[0] != norm:
+                                active_win_box[0] = norm
+                                changed = True
+                        if changed:
                             sym_changed_event.set()
-                            log.info("WebSocket client subscription switched to %s", active_sym_box[0])
+                            log.info(
+                                "WebSocket client subscription → %s / %s",
+                                active_sym_box[0], active_win_box[0],
+                            )
                 except Exception:
                     pass
         except Exception:
@@ -10541,25 +10682,28 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
     try:
         last_sig = None
         last_sym = None
+        last_win = None
         last_send = 0.0
         latest_bar_dict = None
         client_prev_spot: dict[str, float] = {}
         snap_cache: dict[str, tuple[float, Any]] = {}
         while True:
             sym = active_sym_box[0]
-            if sym != last_sym:
+            win = active_win_box[0]
+            if sym != last_sym or win != last_win:
                 last_sig = None
                 last_sym = sym
+                last_win = win
                 last_send = 0.0
 
-            win = _ACTIVE_STATE["window"]
             is_live = config.is_market_open()
 
             from app.spot_ticker import latest_quote
             from app.live_fetcher import latest as chain_latest
             quote = latest_quote(sym)
             pub = chain_latest(sym, win) or {}
-            dash = pub.get("data")
+            # Clone published book — never paint walls from a mutating store object.
+            dash = _clone_dash_for_read(pub.get("data")) if pub.get("data") is not None else None
             lv = getattr(dash, "levels", None) if dash is not None else None
 
             snap = None
@@ -10639,7 +10783,7 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
             now_t = time.time()
 
             if is_live:
-                rec_quotes = _live_rec_quotes(sym, spot)
+                rec_quotes = _live_rec_quotes(sym, spot, win)
                 opt_sig = tuple(
                     (q.get("rec_id"), q.get("ltp"), q.get("target_1"), q.get("stop_loss"))
                     for q in rec_quotes

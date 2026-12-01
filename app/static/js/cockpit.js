@@ -83,16 +83,52 @@
 
   const _inflightPolls = Object.create(null);
   const _lastPollAt = Object.create(null);
+  const _pendingReload = Object.create(null);
 
   async function runSingleFlight(key, fn) {
-    if (_inflightPolls[key]) return;
+    if (_inflightPolls[key]) {
+      // Overlap during index/window switch — reload with fresh context when free.
+      markStaleReload(key);
+      return;
+    }
     _inflightPolls[key] = true;
     _lastPollAt[key] = Date.now();
     try {
       return await fn();
     } finally {
       _inflightPolls[key] = false;
+      if (_pendingReload[key]) {
+        _pendingReload[key] = false;
+        queueMicrotask(() => { runSingleFlight(key, fn); });
+      }
     }
+  }
+
+  /** Capture symbol+window at fetch start for stale-response discard. */
+  function requestContext() {
+    return {
+      symbol: String(state.symbol || "").toUpperCase(),
+      window: String(state.window || "current_week"),
+    };
+  }
+
+  /**
+   * True when the user switched index/window while the fetch was in flight,
+   * or the payload symbol/window no longer matches the active header.
+   */
+  function isStaleRequest(ctx, data) {
+    if (!ctx) return true;
+    const curSym = String(state.symbol || "").toUpperCase();
+    const curWin = String(state.window || "current_week");
+    if (ctx.symbol && ctx.symbol !== curSym) return true;
+    if (ctx.window && ctx.window !== curWin) return true;
+    if (data && data.symbol != null && String(data.symbol).toUpperCase() !== curSym) return true;
+    if (data && data.window != null && String(data.window) !== curWin) return true;
+    return false;
+  }
+
+  function markStaleReload(key) {
+    if (key) _pendingReload[key] = true;
   }
 
   function isLiveOrPreBellSession() {
@@ -103,6 +139,12 @@
   /** Remember spot SoT fields from any tab payload without inventing a print. */
   function rememberSpotSot(data) {
     if (!data || typeof data !== "object") return;
+    // Only accept SoT from the active index — never let a late tab overwrite.
+    if (data.symbol != null) {
+      const sym = String(data.symbol).toUpperCase();
+      const cur = String(state.symbol || "").toUpperCase();
+      if (sym && cur && sym !== cur) return;
+    }
     if (Number(data.chain_spot) > 0) state.chainSpot = Number(data.chain_spot);
     if (data.spot_source) state.spotSource = data.spot_source;
     if (data.spot_stale != null) state.spotStale = Boolean(data.spot_stale);
@@ -140,13 +182,17 @@
     return Date.now() - last < minGap;
   }
 
-  const _goOpenCache = { key: "", ts: 0, promise: null, data: null };
+  const _goOpenCache = { key: "", ts: 0, promise: null, data: null, abort: null };
 
   function invalidateGoOpenCache() {
+    if (_goOpenCache.abort) {
+      try { _goOpenCache.abort.abort(); } catch (e) { /* ignore */ }
+    }
     _goOpenCache.key = "";
     _goOpenCache.ts = 0;
     _goOpenCache.promise = null;
     _goOpenCache.data = null;
+    _goOpenCache.abort = null;
   }
 
   async function fetchGoOpenCached(sym, win) {
@@ -155,23 +201,42 @@
     const key = `${s}|${w}`;
     const now = Date.now();
     if (_goOpenCache.key === key && _goOpenCache.data && now - _goOpenCache.ts < 2500) {
-      return { ok: true, data: _goOpenCache.data };
+      return { ok: true, data: _goOpenCache.data, key };
     }
     if (_goOpenCache.key === key && _goOpenCache.promise) {
       return _goOpenCache.promise;
     }
+    // Abort any prior in-flight open fetch for a different key.
+    if (_goOpenCache.abort) {
+      try { _goOpenCache.abort.abort(); } catch (e) { /* ignore */ }
+    }
+    const ac = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    _goOpenCache.abort = ac;
     _goOpenCache.key = key;
+    const fetchKey = key;
     _goOpenCache.promise = (async () => {
       try {
-        const res = await fetch(`/api/go/open?symbol=${encodeURIComponent(s)}&window=${encodeURIComponent(w)}`);
+        const res = await fetch(
+          `/api/go/open?symbol=${encodeURIComponent(s)}&window=${encodeURIComponent(w)}`,
+          ac ? { signal: ac.signal } : undefined,
+        );
         const data = await res.json().catch(() => ({ open: [] }));
-        if (res.ok) {
+        // Only publish into cache when this fetch still owns the key.
+        if (res.ok && _goOpenCache.key === fetchKey) {
           _goOpenCache.ts = Date.now();
           _goOpenCache.data = data;
         }
-        return { ok: res.ok, data };
+        return { ok: res.ok, data, key: fetchKey };
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return { ok: false, data: { open: [] }, key: fetchKey, aborted: true };
+        }
+        throw err;
       } finally {
-        _goOpenCache.promise = null;
+        if (_goOpenCache.key === fetchKey) {
+          _goOpenCache.promise = null;
+          if (_goOpenCache.abort === ac) _goOpenCache.abort = null;
+        }
       }
     })();
     return _goOpenCache.promise;
@@ -3170,7 +3235,11 @@
         state.wsReconnectAttempt = 0;
         ReliabilityController.noteTick();
         try {
-          state.ws.send(JSON.stringify({ action: "subscribe", symbol: state.symbol }));
+          state.ws.send(JSON.stringify({
+            action: "subscribe",
+            symbol: state.symbol,
+            window: state.window || "current_week",
+          }));
         } catch (e) { }
         const badge = document.getElementById("quote-source-badge");
         if (badge) {
@@ -3517,12 +3586,11 @@
     _inflightPolls.status = true;
     _lastPollAt.status = Date.now();
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
-      const res = await fetch(`/api/status?symbol=${encodeURIComponent(requestedSym)}&window=${state.window}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/status?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json();
-      // Discard stale in-flight response if user has switched index
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) {
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("status");
         return;
       }
       rememberSpotSot(data);
@@ -3736,6 +3804,10 @@
       console.error("Error loading status:", e);
     } finally {
       _inflightPolls.status = false;
+      if (_pendingReload.status) {
+        _pendingReload.status = false;
+        queueMicrotask(() => loadStatus());
+      }
     }
   }
 
@@ -3763,7 +3835,8 @@
     if (!tick) return;
     const tickSym = (tick.symbol || "").toUpperCase();
     const activeSym = (state.symbol || "").toUpperCase();
-    if (tickSym && activeSym && tickSym !== activeSym) return;
+    // Require a concrete tick symbol — empty symbol must not paint every tab.
+    if (!tickSym || !activeSym || tickSym !== activeSym) return;
     const cw = Number(tick.call_wall);
     const pw = Number(tick.put_wall);
     const cwEl = document.getElementById("kpi-call-wall");
@@ -4684,40 +4757,50 @@
   }
 
   async function loadGoDesk() {
-    syncGoToolbar();
-    syncGoRitualChips();
-    syncGoAutoStageToggle();
-    syncGoWebhookToggle();
-    loadGoDigest();
-    loadGoOpenPanel();
-    const sym = (state.symbol || "").toUpperCase();
-    try {
-      const url = `/api/go/decision?symbol=${encodeURIComponent(sym)}&window=${encodeURIComponent(state.window || "current_week")}&mode=${encodeURIComponent(state.goMode)}&delta_pref=${encodeURIComponent(state.goDelta)}`;
-      const res = await fetch(url);
-      const data = await res.json().catch(() => ({}));
-      if (!(await noteFetchResult("GO Desk", res, data))) {
+    return runSingleFlight("goDesk", async () => {
+      syncGoToolbar();
+      syncGoRitualChips();
+      syncGoAutoStageToggle();
+      syncGoWebhookToggle();
+      loadGoDigest();
+      loadGoOpenPanel();
+      const ctx = requestContext();
+      try {
+        const url = `/api/go/decision?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}&mode=${encodeURIComponent(state.goMode)}&delta_pref=${encodeURIComponent(state.goDelta)}`;
+        const res = await fetch(url);
+        const data = await res.json().catch(() => ({}));
+        if (isStaleRequest(ctx, data)) {
+          markStaleReload("goDesk");
+          return;
+        }
+        if (!(await noteFetchResult("GO Desk", res, data))) {
+          const card = document.getElementById("go-primary-card");
+          if (card) card.innerHTML = `<div class="go-muted">${data.detail || "GO desk unavailable"}</div>`;
+          return;
+        }
+        if (isStaleRequest(ctx, data)) {
+          markStaleReload("goDesk");
+          return;
+        }
+        if (data.decision) renderGoLane(data.decision);
+        paintGoWorkingBanner(data.working);
+        if (data.notify && data.notify.status === "sent") {
+          showToast("FIRE webhook sent");
+        }
+        if (data.auto_stage && data.auto_stage.status === "auto_staged") {
+          showToast(`Auto-staged ${data.auto_stage.trade_id} · paper P&L study`);
+          invalidateGoOpenCache();
+          loadGoOpenPanel();
+        } else if (data.auto_stage && data.auto_stage.status === "blocked_conflict") {
+          showToast("Auto-stage blocked — opposite open still LIVE");
+        }
+        loadGoAlerts();
+      } catch (err) {
+        setFetchDegraded("GO Desk", err.message || "network error");
         const card = document.getElementById("go-primary-card");
-        if (card) card.innerHTML = `<div class="go-muted">${data.detail || "GO desk unavailable"}</div>`;
-        return;
+        if (card) card.innerHTML = `<div class="go-muted">GO desk error</div>`;
       }
-      if (data.decision) renderGoLane(data.decision);
-      paintGoWorkingBanner(data.working);
-      if (data.notify && data.notify.status === "sent") {
-        showToast("FIRE webhook sent");
-      }
-      if (data.auto_stage && data.auto_stage.status === "auto_staged") {
-        showToast(`Auto-staged ${data.auto_stage.trade_id} · paper P&L study`);
-        invalidateGoOpenCache();
-        loadGoOpenPanel();
-      } else if (data.auto_stage && data.auto_stage.status === "blocked_conflict") {
-        showToast("Auto-stage blocked — opposite open still LIVE");
-      }
-      loadGoAlerts();
-    } catch (err) {
-      setFetchDegraded("GO Desk", err.message || "network error");
-      const card = document.getElementById("go-primary-card");
-      if (card) card.innerHTML = `<div class="go-muted">GO desk error</div>`;
-    }
+    });
   }
 
   function syncGoAutoStageToggle() {
@@ -4834,8 +4917,12 @@
     const root = document.getElementById("go-open-panel");
     if (!root) return;
     try {
-      const { ok, data } = await fetchGoOpenCached(state.symbol, state.window || "current_week");
-      if (!ok) return;
+      const ctx = requestContext();
+      const cached = await fetchGoOpenCached(ctx.symbol, ctx.window);
+      if (!cached || !cached.ok) return;
+      if (cached.key && cached.key !== `${ctx.symbol}|${ctx.window}`) return;
+      if (isStaleRequest(ctx, cached.data)) return;
+      const data = cached.data || {};
       const opens = data.open || [];
       if (!opens.length) {
         root.innerHTML = "";
@@ -4878,12 +4965,15 @@
     const root = document.getElementById("go-scorecard");
     if (!root) return;
     try {
+      const ctx = requestContext();
       const [effRes, openCached, btRes, wrRes] = await Promise.all([
-        fetch(`/api/go/efficiency?symbol=${encodeURIComponent(state.symbol)}`),
-        fetchGoOpenCached(state.symbol, state.window || "current_week").catch(() => ({ ok: false, data: { open: [] } })),
-        fetch(`/api/go/backtest-slice?symbol=${encodeURIComponent(state.symbol)}`),
-        fetch(`/api/go/writer/risk?portfolio=true&window=${encodeURIComponent(state.window || "current_week")}`),
+        fetch(`/api/go/efficiency?symbol=${encodeURIComponent(ctx.symbol)}`),
+        fetchGoOpenCached(ctx.symbol, ctx.window).catch(() => ({ ok: false, data: { open: [] } })),
+        fetch(`/api/go/backtest-slice?symbol=${encodeURIComponent(ctx.symbol)}`),
+        fetch(`/api/go/writer/risk?portfolio=true&window=${encodeURIComponent(ctx.window)}`),
       ]);
+      if (isStaleRequest(ctx, null)) return;
+      if (openCached && openCached.key && openCached.key !== `${ctx.symbol}|${ctx.window}`) return;
       const eff = await effRes.json();
       const openPayload = (openCached && openCached.data) || { open: [] };
       const bt = await btRes.json().catch(() => ({ templates: [] }));
@@ -5119,13 +5209,17 @@
   });
 
   async function loadCockpit() {
-    if (_inflightPolls.cockpit) return;
+    if (_inflightPolls.cockpit) {
+      markStaleReload("cockpit");
+      return;
+    }
     _inflightPolls.cockpit = true;
     _lastPollAt.cockpit = Date.now();
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
+      const ctx = requestContext();
+      const requestedSym = ctx.symbol;
       refreshLiquidationMap(requestedSym);
-      const res = await fetch(`/api/cockpit-data?symbol=${encodeURIComponent(requestedSym)}&window=${state.window}`);
+      const res = await fetch(`/api/cockpit-data?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Cockpit", res, data))) {
         // Stale-while-revalidate: keep last good book on screen — never invent walls/spot.
@@ -5136,9 +5230,8 @@
         }
         return;
       }
-      // Discard stale in-flight response if index switched
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) {
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("cockpit");
         return;
       }
 
@@ -5921,6 +6014,10 @@
       console.error("Error loading cockpit:", e);
     } finally {
       _inflightPolls.cockpit = false;
+      if (_pendingReload.cockpit) {
+        _pendingReload.cockpit = false;
+        queueMicrotask(() => loadCockpit());
+      }
     }
   }
 
@@ -6578,6 +6675,9 @@
 
   function patchCockpitDashFromTick(tick) {
     if (!state.lastCockpitDash || !tick) return;
+    const tickSym = String(tick.symbol || "").toUpperCase();
+    const dashSym = String(state.lastCockpitDash.symbol || state.symbol || "").toUpperCase();
+    if (!tickSym || !dashSym || tickSym !== dashSym) return;
     const dash = state.lastCockpitDash;
     // Quote lane may refresh display spot. Walls/flip only update when the tick
     // carries a positive chain value (server omits SQLite stand-ins).
@@ -7242,14 +7342,17 @@
   }
 
   async function loadTargetEngine() {
+    return runSingleFlight("targetEngine", async () => {
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
+      const ctx = requestContext();
       const horizon = state.teHorizon || 120;
       const mode = state.teMode || "heuristic";
-      const res = await fetch(`/api/target-engine?symbol=${requestedSym}&window=${state.window}&horizon=${horizon}&mode=${mode}`);
+      const res = await fetch(`/api/target-engine?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}&horizon=${horizon}&mode=${mode}`);
       const data = await res.json();
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) return;
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("targetEngine");
+        return;
+      }
 
       if (data.error || !data.dial) {
         const why = data.message || data.error || "Target Engine needs live spot and ATM IV.";
@@ -7580,6 +7683,7 @@
       console.error("Error loading target engine:", e);
       showToast(e && e.message ? e.message : "Target Engine load failed", "⚠");
     }
+    });
   }
 
   // Target Engine Calculator State & Methods
@@ -8014,22 +8118,35 @@
   async function loadGoDeskFeed() {
     const feed = document.getElementById("go-desk-feed");
     if (!feed) return;
+    return runSingleFlight("goDeskFeed", async () => {
+    const ctx = requestContext();
     try {
-      const url = `/api/go/feed?symbol=${encodeURIComponent(state.symbol)}&window=${encodeURIComponent(state.window || "current_week")}&mode=${encodeURIComponent(state.goMode || "directional")}&delta_pref=${encodeURIComponent(state.goDelta)}`;
+      const url = `/api/go/feed?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}&mode=${encodeURIComponent(state.goMode || "directional")}&delta_pref=${encodeURIComponent(state.goDelta)}`;
       const res = await fetch(url);
       const data = await res.json().catch(() => ({}));
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("goDeskFeed");
+        return;
+      }
       if (!(await noteFetchResult("GO Desk", res, data))) {
         feed.innerHTML = `<div class="go-muted">${data.detail || "GO Desk unavailable"}</div>`;
+        return;
+      }
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("goDeskFeed");
         return;
       }
       rememberSpotSot(data);
       renderGoDeskFeed(data.items || []);
       const effEl = document.getElementById("go-desk-eff-strip");
       if (effEl) {
+        const effSym = ctx.symbol;
+        const effWin = ctx.window;
         Promise.all([
-          fetch(`/api/go/efficiency?symbol=${encodeURIComponent(state.symbol)}`).then((r) => r.json()),
-          fetch(`/api/go/open?symbol=${encodeURIComponent(state.symbol)}`).then((r) => r.json()).catch(() => ({ open: [] })),
+          fetch(`/api/go/efficiency?symbol=${encodeURIComponent(effSym)}`).then((r) => r.json()),
+          fetch(`/api/go/open?symbol=${encodeURIComponent(effSym)}&window=${encodeURIComponent(effWin)}`).then((r) => r.json()).catch(() => ({ open: [] })),
         ]).then(([eff, openPayload]) => {
+          if (isStaleRequest({ symbol: effSym, window: effWin }, null)) return;
           const c = eff.counts || {};
           const openN = eff.open_positions != null ? eff.open_positions : ((openPayload.open || []).length);
           const proc = eff.process || {};
@@ -8066,6 +8183,7 @@
       setFetchDegraded("GO Desk", e.message || "network error");
       feed.innerHTML = `<div class="go-muted">GO Desk error — ${e.message || "unavailable"}</div>`;
     }
+    });
   }
 
   // 26-Nov: show what the book has actually paid for, from RESOLVED setups only.
@@ -8131,14 +8249,22 @@
   }
 
   async function loadRecommendations() {
-    if (_inflightPolls.recommendations) return;
+    if (_inflightPolls.recommendations) {
+      markStaleReload("recommendations");
+      return;
+    }
     _inflightPolls.recommendations = true;
     _lastPollAt.recommendations = Date.now();
     try {
       loadGoDeskFeed();
-      const res = await fetch(`/api/recommendations?symbol=${state.symbol}&window=${state.window}&capital=${state.capital}&risk=${state.riskPct}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/recommendations?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}&capital=${state.capital}&risk=${state.riskPct}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Recommendations", res, data))) return;
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("recommendations");
+        return;
+      }
       rememberSpotSot(data);
       const lotEl = document.getElementById("hud-lot-size");
       const lot = data.hud && data.hud.lot_size;
@@ -8263,6 +8389,10 @@
       console.error("Error loading recommendations:", e);
     } finally {
       _inflightPolls.recommendations = false;
+      if (_pendingReload.recommendations) {
+        _pendingReload.recommendations = false;
+        queueMicrotask(() => loadRecommendations());
+      }
     }
   }
 
@@ -8280,16 +8410,20 @@
 
     const symSel = document.getElementById("sentinel-rec-symbol-select");
     let sym = symSel ? symSel.value : "CURRENT";
-    if (sym === "CURRENT") sym = state.symbol || "NIFTY";
+    const usedCurrent = sym === "CURRENT";
+    if (usedCurrent) sym = state.symbol || "NIFTY";
+    const requestedSym = String(sym || "").toUpperCase();
 
     const statusSel = document.getElementById("sentinel-rec-status-select");
     const statusVal = statusSel ? statusSel.value : "ALL";
 
     try {
-      const url = `/api/recommendations/sentinel?symbol=${encodeURIComponent(sym)}&session=${encodeURIComponent(sessionVal)}&status=${encodeURIComponent(statusVal)}&limit=100`;
+      const url = `/api/recommendations/sentinel?symbol=${encodeURIComponent(requestedSym)}&session=${encodeURIComponent(sessionVal)}&status=${encodeURIComponent(statusVal)}&limit=100`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      // When filter is CURRENT, discard if the header index switched mid-flight.
+      if (usedCurrent && requestedSym !== String(state.symbol || "").toUpperCase()) return;
       renderSentinelRecommendations(data);
     } catch (err) {
       console.warn("Failed to load sentinel recommendations:", err);
@@ -8550,13 +8684,15 @@
 
     const symSel = document.getElementById("rec-history-symbol-select");
     let sym = symSel ? symSel.value : "CURRENT";
-    if (sym === "CURRENT") sym = state.symbol || "NIFTY";
+    const usedCurrent = sym === "CURRENT";
+    if (usedCurrent) sym = state.symbol || "NIFTY";
+    const requestedSym = String(sym || "").toUpperCase();
 
     const statusSel = document.getElementById("rec-history-status-select");
     const statusVal = statusSel ? statusSel.value : "all";
 
     const tierVal = window._currentRecHistoryTierFilter || "all";
-    const historyKey = `${sym}|${sessionDate}|${tierVal}|${statusVal}`;
+    const historyKey = `${requestedSym}|${sessionDate}|${tierVal}|${statusVal}`;
     const isBackground = Boolean(opts && opts.background === true);
     if (
       isBackground &&
@@ -8569,10 +8705,11 @@
 
     _inflightPolls.recHistory = true;
     try {
-      const url = `/api/recommendations/history?symbol=${encodeURIComponent(sym)}&session_date=${encodeURIComponent(sessionDate)}&tier=${encodeURIComponent(tierVal)}&status=${encodeURIComponent(statusVal)}&limit=150`;
+      const url = `/api/recommendations/history?symbol=${encodeURIComponent(requestedSym)}&session_date=${encodeURIComponent(sessionDate)}&tier=${encodeURIComponent(tierVal)}&status=${encodeURIComponent(statusVal)}&limit=150`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (usedCurrent && requestedSym !== String(state.symbol || "").toUpperCase()) return;
       window._cachedRecHistoryData = data;
       window._lastRecHistoryKey = historyKey;
       window._lastRecHistoryAt = Date.now();
@@ -9325,17 +9462,20 @@
   };
 
   async function loadSentinelTape() {
-    if (_inflightPolls.sentinelTape) return;
+    if (_inflightPolls.sentinelTape) {
+      markStaleReload("sentinelTape");
+      return;
+    }
     _inflightPolls.sentinelTape = true;
     _lastPollAt.sentinelTape = Date.now();
     try {
-      const requestedSym = (state.symbol || "NIFTY").toUpperCase();
-      const res = await fetch(`/api/sentinel-tape?symbol=${encodeURIComponent(requestedSym)}&timeframe=${sentinelState.timeframe}`);
+      const ctx = requestContext();
+      const requestedSym = ctx.symbol || "NIFTY";
+      const res = await fetch(`/api/sentinel-tape?symbol=${encodeURIComponent(requestedSym)}&timeframe=${sentinelState.timeframe}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Sentinel", res, data))) return;
-      // Discard stale in-flight response if index switched while fetch was running
-      if (requestedSym !== (state.symbol || "").toUpperCase() ||
-        (data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase())) {
+      if (isStaleRequest(ctx, data)) {
+        markStaleReload("sentinelTape");
         return;
       }
       rememberSpotSot(data);
@@ -9775,6 +9915,10 @@
       console.error("Error loading sentinel tape:", e);
     } finally {
       _inflightPolls.sentinelTape = false;
+      if (_pendingReload.sentinelTape) {
+        _pendingReload.sentinelTape = false;
+        queueMicrotask(() => loadSentinelTape());
+      }
     }
   }
 
@@ -10289,12 +10433,11 @@
 
   async function loadSignalEfficiency() {
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
-      const res = await fetch(`/api/signal-efficiency?symbol=${requestedSym}&period_type=${effState.period}&scope=${effState.scope}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/signal-efficiency?symbol=${encodeURIComponent(ctx.symbol)}&period_type=${effState.period}&scope=${effState.scope}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Signal Efficiency", res, data))) return;
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) return;
+      if (isStaleRequest(ctx, data)) return;
 
       // Top 5-KPI Strip
       const kTotal = document.getElementById("eff-kpi-total");
@@ -10572,12 +10715,11 @@
 
   async function loadMarketIntel() {
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
-      const res = await fetch(`/api/market-intel?symbol=${requestedSym}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/market-intel?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Market Intel", res, data))) return;
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) return;
+      if (isStaleRequest(ctx, data)) return;
       rememberSpotSot(data);
 
       // Macro Verdict & Narrative
@@ -10809,12 +10951,11 @@
 
   async function loadOptionsAnalytics() {
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
-      const res = await fetch(`/api/options-analytics?symbol=${requestedSym}&window=${state.window}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/options-analytics?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Options Analytics", res, data))) return;
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) return;
+      if (isStaleRequest(ctx, data)) return;
       rememberSpotSot(data);
 
       // Top 6-Card KPI Strip
@@ -11051,9 +11192,12 @@
 
   async function loadJournal() {
     try {
-      const res = await fetch(`/api/journal?symbol=${state.symbol}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/journal?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Journal", res, data))) return;
+      if (isStaleRequest(ctx, data)) return;
+      rememberSpotSot(data);
 
       document.getElementById("journal-total-mtm").textContent = `${data.total_unrealized_mtm >= 0 ? "+" : ""}₹${data.total_unrealized_mtm.toLocaleString("en-IN")}`;
       document.getElementById("journal-total-mtm").style.color = data.total_unrealized_mtm >= 0 ? "var(--go)" : "var(--stop)";
@@ -11093,12 +11237,11 @@
 
   async function loadScorecard() {
     try {
-      const requestedSym = (state.symbol || "").toUpperCase();
-      const res = await fetch(`/api/scorecard?symbol=${requestedSym}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/scorecard?symbol=${encodeURIComponent(ctx.symbol)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Scorecard", res, data))) return;
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) return;
+      if (isStaleRequest(ctx, data)) return;
 
       document.getElementById("scorecard-kpi-pnl").textContent = data.kpis.realized_pnl;
       document.getElementById("scorecard-kpi-trades").textContent = `${data.kpis.total_trades} Trades`;
@@ -11177,9 +11320,11 @@
 
   async function loadOps() {
     try {
-      const res = await fetch(`/api/ops-calendar?symbol=${state.symbol}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/ops-calendar?symbol=${encodeURIComponent(ctx.symbol)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Ops", res, data))) return;
+      if (isStaleRequest(ctx, data)) return;
 
       document.getElementById("ops-cb-state").textContent = data.circuit_breaker.state;
       document.getElementById("ops-poller-rtt").textContent = `${data.resilience.adaptive_poller_rtt_ms} ms`;
@@ -11364,12 +11509,11 @@
     try {
       ensureSessionQaFaqs(true);
       renderSessionQaThread();
-      const requestedSym = (state.symbol || "").toUpperCase();
-      const res = await fetch(`/api/session-commentary?symbol=${requestedSym}`);
+      const ctx = requestContext();
+      const res = await fetch(`/api/session-commentary?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Commentary", res, data))) return;
-      if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
-        requestedSym !== (state.symbol || "").toUpperCase()) return;
+      if (isStaleRequest(ctx, data)) return;
       rememberSpotSot(data);
       state.commentaryData = data;
 
@@ -11885,9 +12029,14 @@
         const chlSym = document.getElementById("chl-sym");
         if (chlSym) chlSym.textContent = state.symbol;
 
+        invalidateGoOpenCache();
         if (state.ws && state.ws.readyState === WebSocket.OPEN) {
           try {
-            state.ws.send(JSON.stringify({ action: "subscribe", symbol: state.symbol }));
+            state.ws.send(JSON.stringify({
+              action: "subscribe",
+              symbol: state.symbol,
+              window: state.window || "current_week",
+            }));
           } catch (err) { }
         }
         if (typeof renderCockpitChart === "function") {
@@ -11915,6 +12064,16 @@
     if (winSelect) {
       winSelect.addEventListener("change", async (e) => {
         state.window = e.target.value;
+        invalidateGoOpenCache();
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          try {
+            state.ws.send(JSON.stringify({
+              action: "subscribe",
+              symbol: state.symbol,
+              window: state.window || "current_week",
+            }));
+          } catch (err) { }
+        }
         await fetch("/api/select-index", {
           method: "POST",
           headers: { "Content-Type": "application/json" },

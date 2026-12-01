@@ -811,9 +811,11 @@ def test_sentinel_signals_endpoint_and_alert_audio_controls():
     assert "lastSentinelSoundEventId" in js
     assert "s.ts" in js
 
-    # Empty book initialization & symbol race protection
+    # Empty book initialization & symbol/window race protection
     assert "state.sentinelInitialized" in js
-    assert "requestedSym !== (state.symbol || \"\").toUpperCase()" in js
+    assert "function isStaleRequest(" in js
+    assert "function requestContext(" in js
+    assert "markStaleReload(\"sentinelTape\")" in js
 
     # Lightweight poller carries unix ts so the client can drop stale backlog
     status, _, sig_content = asyncio.run(asgi_request("GET", "/api/sentinel-signals?symbol=NIFTY"))
