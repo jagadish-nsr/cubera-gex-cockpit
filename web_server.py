@@ -131,7 +131,13 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 IST = timezone(timedelta(hours=5, minutes=30))
 
 def _resolve_app_version() -> str:
-    """Prefer the latest git release tag so /api/health matches promote.sh."""
+    """Prefer the latest git release tag so /api/health matches promote.sh.
+
+    The one-file executable has no git checkout. The build stamps CUBERA_VERSION.
+    """
+    baked = os.environ.get("CUBERA_VERSION", "").strip().lstrip("v")
+    if baked:
+        return baked
     try:
         import subprocess
         from pathlib import Path
@@ -10773,14 +10779,18 @@ def main():
         args.port,
         args.reload,
     )
-    uvicorn.run(
-        "web_server:app",
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        reload_excludes=["*.db", "*.db-*", "data/*", "*.log"],
-        log_level="info",
-    )
+    if getattr(sys, "frozen", False):
+        # A string import makes uvicorn look for web_server.py on disk.
+        uvicorn.run(app, host=args.host, port=args.port, reload=False, log_level="info")
+    else:
+        uvicorn.run(
+            "web_server:app",
+            host=args.host,
+            port=args.port,
+            reload=args.reload,
+            reload_excludes=["*.db", "*.db-*", "data/*", "*.log"],
+            log_level="info",
+        )
 
 
 if __name__ == "__main__":

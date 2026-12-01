@@ -51,6 +51,12 @@ data/sentinel.db*
 *.log
 bin/
 
+# PyInstaller single-file build (scripts/build_executable.sh)
+dist/
+build/
+exe_pack/.build-venv/
+exe_pack/build_version.py
+
 data/journal/span/
 data/journal/gamma_blast_oi_tape/
 data/journal/gamma_blast_score/

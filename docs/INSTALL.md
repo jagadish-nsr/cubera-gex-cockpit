@@ -134,6 +134,32 @@ Run logs sit next to the data: `timeseries_run.log`, `logger_run.log`,
   is not part of this install. `plan` shows it; `install` registers it. The
   Mac must already be on IST.
 
+## Single executable
+
+The cockpit can also be built as one file. PyInstaller does not cross-compile, so build the Mac binary on a Mac and the Windows binary on Windows. The build needs Python 3.11 or newer. It creates `exe_pack/.build-venv`, installs `requirements.txt` plus PyInstaller, and writes `dist/`. The binary, the build tree, and that venv are gitignored. Promotion still runs the git worktree. This file is a portable copy of the screen.
+
+macOS, including Apple silicon:
+
+```bash
+scripts/build_executable.sh
+./dist/CuberaGEX
+```
+
+Windows:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_executable.ps1
+dist\CuberaGEX.exe
+```
+
+The page is http://localhost:8640. Pass `--port` to listen elsewhere. The first start unpacks the file into a temporary directory and can take about a minute before http://localhost:8640/api/health answers. Later starts are faster.
+
+On first launch the program creates `.env`, `data/`, and `logs/` in the same folder as the executable. `.env` is copied from `.env.example` when that file is missing. Paste `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` there, or keep the token in `data/.dhan_token` beside the executable. Journals stay in that folder across launches. The code inside the executable is not a place to edit.
+
+This binary is one cockpit process and it owns the Dhan chain. It is not the production pair of ingest plus serve. It does not register the capture schedule. A machine that should collect in the background still uses the installer earlier in this guide.
+
+macOS may refuse a downloaded binary until you allow it in Privacy & Security, or run `xattr -dr com.apple.quarantine dist/CuberaGEX`.
+
 ## After the install
 
 Edit `.env`:
