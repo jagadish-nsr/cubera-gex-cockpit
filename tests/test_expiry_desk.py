@@ -197,6 +197,10 @@ def test_expiry_tab_owns_the_blast_card():
     assert 'id="gamma-blast-card"' in expiry
     assert 'id="crossover-watch"' in expiry
     assert 'id="session-desk"' in cockpit
+    assert 'id="book-structure-card"' in cockpit
+    # No Cockpit redirects to Expiry — the tab button is enough.
+    assert 'id="cockpit-expiry-link"' not in html
+    assert 'id="book-structure-expiry-link"' not in html
     # Session map sits above Decisive GO on the cockpit (preview hierarchy).
     assert cockpit.index('id="session-desk"') < cockpit.index('id="go-firing-lane"')
 
