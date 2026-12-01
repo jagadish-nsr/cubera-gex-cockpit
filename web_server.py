@@ -2817,6 +2817,33 @@ async def get_cockpit_data(
     return _with_stage_timing(payload, {"load": load_ms, "build": build_ms})
 
 
+@app.post("/api/expiry/freeze")
+async def expiry_freeze(symbol: Optional[str] = None):
+    """Lock the expiry anchors now. Paper. Does not journal a score."""
+    sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
+    win = _ACTIVE_STATE["window"]
+    dash = await _aload_active_dashboard(sym, win)
+    if dash is None or getattr(dash, "levels", None) is None:
+        return JSONResponse({"ok": False, "error": "dashboard_unavailable"}, status_code=503)
+    from app.expiry_desk import NotExpiryError, freeze_now
+
+    levels = dash.levels
+    try:
+        frozen = freeze_now(
+            sym,
+            getattr(dash, "oi_strikes", None) or [],
+            float(getattr(levels, "spot", 0.0) or 0.0),
+            float(getattr(levels, "magnet", 0.0) or 0.0),
+            getattr(dash, "fetched_at", None),
+        )
+    except NotExpiryError:
+        return JSONResponse({"ok": False, "error": "not_expiry"}, status_code=409)
+    except Exception as exc:
+        log.warning("expiry freeze failed: %s", exc)
+        return JSONResponse({"ok": False, "error": "freeze_failed"}, status_code=503)
+    return {"ok": True, "freeze": frozen}
+
+
 def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) -> dict:
     spot = _extract_active_spot(dash, sym)
 
@@ -3193,15 +3220,44 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             log.debug("hedge-pressure cover refresh: %s", hp_exc)
     except Exception as exc:
         log.warning("Gamma blast dynamic evaluation fallback: %s", exc)
+        # Fail loud: the expiry flag comes from the calendar, not from the failed read.
+        try:
+            from data.session_flags import is_expiry_day
+
+            fallback_expiry = bool(is_expiry_day(sym, _get_ist_now().strftime("%Y-%m-%d")))
+        except Exception as cal_exc:
+            log.warning("gamma blast fallback expiry check: %s", cal_exc)
+            fallback_expiry = False
         gamma_blast = {
-            "state": "NO_TRIGGER",
-            "badge": "GAMMA BLAST: INACTIVE",
-            "description": "No gamma-blast trigger. Concentration is a map, not a pin.",
+            "state": "UNAVAILABLE" if fallback_expiry else "NO_TRIGGER",
+            "badge": "GAMMA BLAST: UNAVAILABLE" if fallback_expiry else "GAMMA BLAST: INACTIVE",
+            "description": (
+                "Blast evaluation failed on this poll. This is not a read."
+                if fallback_expiry
+                else "No gamma-blast trigger. Concentration is a map, not a pin."
+            ),
             "score": None,
-            "is_expiry": False,
+            "is_expiry": fallback_expiry,
             "in_blast_window": False,
             "primary_strike": None,
+            "blast_error": str(exc),
         }
+
+    session_desk = {}
+    try:
+        from app.expiry_desk import attach_expiry
+        gamma_blast = attach_expiry(sym, dash, gamma_blast)
+    except Exception as exc:
+        log.warning("expiry desk attach failed: %s", exc)
+        gamma_blast = {**gamma_blast, "expiry_desk_error": str(exc)}
+    try:
+        from app.expiry_desk import build_session_desk
+        session_desk = build_session_desk(
+            sym, dash, is_expiry=bool(gamma_blast.get("is_expiry")),
+        )
+    except Exception as exc:
+        log.warning("session desk failed: %s", exc)
+        session_desk = {"error": str(exc)}
 
     # ── Collect Cockpit Recommendations (Pinned + Fresh within 10m) ────
     pinned_records = list_bookmarked_records(sym)
@@ -3429,6 +3485,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         "gamma_flip": flip_val or 0.0,
         "kpis": kpis,
         "gamma_blast": gamma_blast,
+        "session_desk": session_desk,
         "crossover_watch": watch,
         "magnet_path": magnet_path,
         "futures_state": futures_state,
@@ -10771,6 +10828,8 @@ def main():
                 )
                 raise SystemExit(1)
 
+    # Reloader change notices fire on every SQLite WAL and log write; keep them quiet.
+    logging.getLogger("watchfiles.main").setLevel(logging.WARNING)
     log.info(
         "Starting Cubera GEX Cockpit [%s] v%s on http://%s:%d (reload=%s)",
         os.environ["ENV_MODE"].upper(),
@@ -10788,7 +10847,7 @@ def main():
             host=args.host,
             port=args.port,
             reload=args.reload,
-            reload_excludes=["*.db", "*.db-*", "data/*", "*.log"],
+            reload_excludes=["*.db", "*.db-*", "*.db-wal", "*.db-shm", "data/*", "logs/*", "*.log", "*.jsonl"],
             log_level="info",
         )
 

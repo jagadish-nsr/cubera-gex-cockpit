@@ -1,0 +1,955 @@
+"""Expiry-tab read and the every-day session strip.
+
+The location score in ``evaluate_dashboard_gamma_blast`` is unchanged. This
+module adds the crossover grade, the Nifty study gate, and the cockpit strip.
+It does not place an order. Lots and steps come from ``config.INDICES``.
+"""
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import config
+from app.gammablast import grade_blast, pick_anchors
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+class NotExpiryError(ValueError):
+    """Freeze is an expiry-day action. Off expiry nothing is written."""
+
+_LOCK = threading.Lock()
+_STORE: dict[str, dict] = {}
+_HELD: dict[str, tuple[datetime, dict]] = {}
+HOLD_GRACE_S = 90
+_ROOT = Path(__file__).resolve().parents[1] / "data" / "journal" / "expiry_desk"
+
+
+def reset_expiry_desk() -> None:
+    """Tests start from an empty book."""
+    with _LOCK:
+        _STORE.clear()
+        _HELD.clear()
+
+
+def _key(symbol: str) -> str:
+    return config.index_key(symbol)
+
+
+def _ist(now) -> datetime:
+    """Same clock rule as evaluate_dashboard_gamma_blast: a naive stamp is UTC."""
+    if now is None:
+        now = datetime.utcnow()
+    if getattr(now, "tzinfo", None) is None:
+        return now + timedelta(hours=5, minutes=30)
+    return now.astimezone(_IST).replace(tzinfo=None, microsecond=0)
+
+
+def expiry_session(symbol: str, dt: datetime) -> bool:
+    """Calendar truth for the freeze gate (data.session_flags). Fail loud on error."""
+    from data.session_flags import is_expiry_day
+
+    return bool(is_expiry_day(symbol, dt.strftime("%Y-%m-%d")))
+
+
+def _mins(dt: datetime) -> int:
+    return dt.hour * 60 + dt.minute
+
+
+def _hhmm(dt: datetime) -> str:
+    return dt.strftime("%H:%M")
+
+
+def _load(symbol: str, day: str) -> dict:
+    key = _key(symbol)
+    with _LOCK:
+        cur = _STORE.get(key)
+        if cur and cur.get("date") == day:
+            return cur
+        path = _ROOT / f"{key}.json"
+        fresh = {"date": day, "freeze": None, "points": {}}
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if raw.get("date") == day:
+                    fresh = raw
+            except (OSError, json.JSONDecodeError):
+                fresh = {"date": day, "freeze": None, "points": {}}
+        _STORE[key] = fresh
+        return fresh
+
+
+def _save(symbol: str) -> None:
+    key = _key(symbol)
+    book = _STORE.get(key)
+    if not book:
+        return
+    try:
+        _ROOT.mkdir(parents=True, exist_ok=True)
+        path = _ROOT / f"{key}.json"
+        path.write_text(json.dumps(book), encoding="utf-8")
+    except OSError:
+        return
+
+
+def _premiums(oi_strikes, strike):
+    if strike is None:
+        return None, None, None, None
+    for row in oi_strikes or []:
+        try:
+            if float(row.get("strike")) != float(strike):
+                continue
+        except (TypeError, ValueError):
+            continue
+        return row.get("call_ltp"), row.get("put_ltp"), row.get("call_oi"), row.get("put_oi")
+    return None, None, None, None
+
+
+def parity_strike(oi_strikes, spot: float) -> float | None:
+    """Listed strike that minimises |call − put|. Nearest spot when premiums are missing."""
+    best_k = None
+    best_d = None
+    nearest = None
+    nearest_d = None
+    for row in oi_strikes or []:
+        try:
+            k = float(row.get("strike"))
+        except (TypeError, ValueError):
+            continue
+        if spot and spot > 0:
+            dist = abs(k - float(spot))
+            if nearest_d is None or dist < nearest_d:
+                nearest, nearest_d = k, dist
+        call, put = row.get("call_ltp"), row.get("put_ltp")
+        if call is None or put is None:
+            continue
+        try:
+            gap = abs(float(call) - float(put))
+        except (TypeError, ValueError):
+            continue
+        if best_d is None or gap < best_d:
+            best_k, best_d = k, gap
+    return best_k if best_k is not None else nearest
+
+
+def freeze_now(symbol: str, oi_strikes, spot: float, magnet: float, now=None) -> dict:
+    """Lock ATM, magnet, and the parity strike immediately. Manual, before 13:45.
+
+    Expiry days only. Off expiry this raises NotExpiryError and writes nothing.
+    """
+    dt = _ist(now)
+    if not expiry_session(symbol, dt):
+        raise NotExpiryError("not_expiry")
+    day = dt.strftime("%Y-%m-%d")
+    book = _load(symbol, day)
+    anchors = pick_anchors(oi_strikes, float(spot or 0), float(magnet or 0) if magnet else None)
+    book["freeze"] = {
+        "atm": anchors.get("atm"),
+        "magnet": anchors.get("magnet"),
+        "parity": parity_strike(oi_strikes, float(spot or 0)),
+        "manual": True,
+        "hhmm": _hhmm(dt),
+    }
+    _save(symbol)
+    return dict(book["freeze"])
+
+
+def _ensure_freeze(symbol: str, oi_strikes, spot: float, magnet: float, dt: datetime) -> dict | None:
+    day = dt.strftime("%Y-%m-%d")
+    book = _load(symbol, day)
+    if book.get("freeze"):
+        return book["freeze"]
+    if _mins(dt) < 13 * 60 + 45:
+        return None
+    anchors = pick_anchors(oi_strikes, float(spot or 0), float(magnet or 0) if magnet else None)
+    book["freeze"] = {
+        "atm": anchors.get("atm"),
+        "magnet": anchors.get("magnet"),
+        "parity": parity_strike(oi_strikes, float(spot or 0)),
+        "manual": False,
+        "hhmm": "13:45",
+    }
+    _save(symbol)
+    return book["freeze"]
+
+
+def _note_point(symbol: str, day: str, hhmm: str, strike: float, spot: float, oi_strikes) -> None:
+    call, put, coi, poi = _premiums(oi_strikes, strike)
+    if call is None or put is None or not spot:
+        return
+    book = _load(symbol, day)
+    pts = book.setdefault("points", {})
+    pts[hhmm] = {
+        "spot": float(spot),
+        "call_ltp": float(call),
+        "put_ltp": float(put),
+        "call_oi": None if coi is None else float(coi),
+        "put_oi": None if poi is None else float(poi),
+    }
+    _save(symbol)
+
+
+def _disp_series(points: dict, k: float) -> tuple[list[tuple[str, float]], str]:
+    """(hhmm, displacement) per print. Spot − K once two prints carry spot, else call − put
+    (parity: C − P ≈ S − K). The basis is returned so the UI can say which one it used."""
+    timed = sorted(points)
+    spot_prints = [t for t in timed if points[t].get("spot") is not None]
+    if len(spot_prints) >= 2:
+        return [(t, float(points[t]["spot"]) - float(k)) for t in spot_prints], "spot"
+    out = []
+    for t in timed:
+        c, p = points[t].get("call_ltp"), points[t].get("put_ltp")
+        if c is None or p is None:
+            continue
+        out.append((t, float(c) - float(p)))
+    return out, "premium"
+
+
+def _cross(points: dict, k: float) -> dict:
+    """Latest sign change of the displacement. ``state`` is no_cross until that happens."""
+    series, basis = _disp_series(points, k)
+    prev = None
+    found = None
+    for hhmm, disp in series:
+        sign = 1 if disp > 0 else -1 if disp < 0 else 0
+        if sign == 0:
+            continue
+        if prev is not None and sign != prev:
+            found = {"hhmm": hhmm, "direction": "up" if sign > 0 else "down"}
+        prev = sign
+    if not found:
+        return {"state": "no_cross", "basis": basis}
+    return {"state": "crossed", "basis": basis, **found}
+
+
+def _cross_state(points: dict, k: float) -> dict:
+    """A sign flip is not a cross until the study's own break fires (10 pts for 45 s, same
+    function as the Nifty study). Grade only on a confirmed cross in the same direction."""
+    from app.blast_study import persistence_cross, series_from_points
+
+    cross = _cross(points, k)
+    if cross.get("state") != "crossed":
+        return {**cross, "confirmed": False}
+    frame = series_from_points(points, k)
+    brk = persistence_cross(frame) if frame is not None else None
+    confirmed = bool(brk) and brk["direction"] == cross["direction"]
+    return {**cross, "confirmed": confirmed}
+
+
+def _grade_cross(points: dict, cross: dict, k: float, oi_strikes, step: float) -> dict | None:
+    if cross.get("state") != "crossed":
+        return None
+    direction = cross["direction"]
+    side = "call" if direction == "up" else "put"
+    ordered = [points[t] for t in sorted(points) if t >= cross["hhmm"]]
+    if len(ordered) < 1:
+        return None
+    oi_key = f"{side}_oi"
+    px_key = f"{side}_ltp"
+    start, end = ordered[0], ordered[-1]
+    oi0, oi1 = start.get(oi_key), end.get(oi_key)
+    p0, p1 = start.get(px_key), end.get(px_key)
+    if not oi0:
+        return None
+    cover = (float(oi1) - float(oi0)) / float(oi0) if oi1 is not None else 0.0
+    prem = (float(p1) / float(p0) - 1.0) if (p0 and p1) else None
+    ahead = float(k) + step if direction == "up" else float(k) - step
+    _, _, ahead_c, ahead_p = _premiums(oi_strikes, ahead)
+    _, _, here_c, here_p = _premiums(oi_strikes, k)
+    ahead_oi = ahead_c if direction == "up" else ahead_p
+    here_oi = here_c if direction == "up" else here_p
+    wall_ratio = None
+    if ahead_oi and here_oi and float(here_oi) > 0:
+        wall_ratio = float(ahead_oi) / float(here_oi)
+    graded = grade_blast(cover, prem, wall_ratio, None)
+    elapsed = _hhmm_delta(cross["hhmm"], sorted(points)[-1])
+    clock = None
+    notice = False
+    if graded["score"] >= 60 and elapsed is not None and elapsed <= 5:
+        clock = "fast"
+    elif graded["score"] >= 60:
+        clock = "slow"
+    elif elapsed is not None and elapsed <= 5:
+        clock = "watching"
+        notice = graded["score"] >= 45
+    else:
+        clock = "none"
+    return {
+        "grade": graded["grade"],
+        "score": graded["score"],
+        "cover_frac": round(cover, 4),
+        "clock": clock,
+        "notice": notice,
+        "cross_hhmm": cross["hhmm"],
+        "direction": direction,
+        "elapsed_min": elapsed,
+        "weights": {
+            "ignition": round(50.0 * float(graded["ignition"]), 1),
+            "thrust": round(20.0 * float(graded["thrust"]), 1),
+            "path": round(30.0 * float(graded["path"]), 1),
+        },
+    }
+
+
+def _hhmm_delta(a: str, b: str) -> int | None:
+    try:
+        ah, am = str(a)[:5].split(":")
+        bh, bm = str(b)[:5].split(":")
+        return (int(bh) * 60 + int(bm)) - (int(ah) * 60 + int(am))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _study(points: dict, k: float) -> dict | None:
+    from app.blast_study import hero_verdict_at, series_from_points
+
+    frame = series_from_points(points, k)
+    if frame is None:
+        return None
+    verdict = hero_verdict_at(frame, k, float(frame["mins"].iloc[-1]))
+    state = verdict.get("state") or "WATCH"
+    if state in ("LEAN", "RUN") and verdict.get("dir"):
+        action = f"Paper ENTER {verdict['dir']}. Trail 30. Flat 15:25. Nothing is staged."
+    elif state == "FADE":
+        action = "Paper flat. The break failed. Nothing is staged."
+    else:
+        action = "No entry yet. Trail 30. Flat 15:25."
+    return {
+        "state": state,
+        "dir": verdict.get("dir"),
+        "rdelta": verdict.get("rdelta"),
+        "move3": verdict.get("move3"),
+        "action": action,
+    }
+
+
+def _hold(symbol: str, blast: dict, now: datetime) -> dict:
+    key = _key(symbol)
+    score = blast.get("score")
+    if score is not None and blast.get("is_expiry"):
+        with _LOCK:
+            _HELD[key] = (now, dict(blast))
+        blast = dict(blast)
+        blast["held"] = False
+        blast["age_s"] = 0
+        return blast
+    with _LOCK:
+        prev = _HELD.get(key)
+    if not prev or not blast.get("is_expiry"):
+        return blast
+    then, saved = prev
+    age = (now - then).total_seconds()
+    if age > HOLD_GRACE_S:
+        out = dict(blast)
+        out["held"] = False
+        out["stale"] = True
+        out["age_s"] = int(age)
+        return out
+    out = dict(saved)
+    out["held"] = True
+    out["age_s"] = int(age)
+    out["description"] = f"Last complete read, {int(age)}s old. {saved.get('description') or ''}"
+    return out
+
+
+def _anchor_rows(freeze: dict | None, oi_strikes, spot: float) -> list[dict]:
+    """Three labelled rows (ATM, parity, magnet) even when they share a strike. Premiums are
+    the current print at each strike; gap = call − put (parity: ≈ spot − strike)."""
+    if not freeze:
+        return []
+    rows = []
+    for label, key in (("ATM", "atm"), ("Parity", "parity"), ("Magnet", "magnet")):
+        strike = freeze.get(key)
+        if strike is None:
+            rows.append({"label": label, "strike": None, "call_ltp": None, "put_ltp": None, "gap": None})
+            continue
+        call, put, _, _ = _premiums(oi_strikes, float(strike))
+        gap = None if call is None or put is None else round(float(call) - float(put), 2)
+        rows.append({"label": label, "strike": float(strike),
+                     "call_ltp": call, "put_ltp": put, "gap": gap,
+                     "spot_minus_strike": round(float(spot) - float(strike), 1) if spot else None})
+    return rows
+
+
+def _next_expiry_label(symbol: str, dt: datetime) -> dict | None:
+    """Next scheduled expiry date (holidays respected) from config.INDICES + data.expiry."""
+    try:
+        from data.expiry import next_monthly_expiry, next_weekly_expiry
+
+        spec = config.INDICES[_key(symbol)]
+        ref = dt.date() + timedelta(days=1)
+        nxt = (
+            next_weekly_expiry(ref, exchange=spec.exchange)
+            if spec.has_weekly
+            else next_monthly_expiry(ref, exchange=spec.exchange)
+        )
+        return {"iso": nxt.isoformat(), "label": nxt.strftime("%a %-d %b")}
+    except Exception:
+        return None
+
+
+def _oi_strikes_day_df(symbol: str, day: str, source: str | None = None):
+    """Load today's per-strike OI CSV (Dhan or NSE journal), or None."""
+    try:
+        import pandas as pd
+        from app.timeseries import OISTRIKES_DHAN_DIR, OISTRIKES_DIR
+
+        key = _key(symbol)
+        dirs = (
+            [OISTRIKES_DHAN_DIR, OISTRIKES_DIR]
+            if str(source or "").lower() == "dhan" or not source
+            else [OISTRIKES_DIR, OISTRIKES_DHAN_DIR]
+        )
+        for base in dirs:
+            p = base / key / f"{day}.csv"
+            if p.is_file():
+                df = pd.read_csv(p)
+                if not df.empty:
+                    return df
+    except Exception:
+        return None
+    return None
+
+
+def _premium_series(points: dict, day: str, symbol: str, strike: float | None,
+                    source: str | None = None, limit: int = 40) -> list[dict]:
+    """Time-ordered {t, call_ltp, put_ltp, spot} at strike for the Expiry line chart."""
+    out: list[dict] = []
+    for t in sorted(points or {}):
+        p = points[t]
+        c, pu = p.get("call_ltp"), p.get("put_ltp")
+        if c is None or pu is None:
+            continue
+        out.append({"t": str(t)[:5], "call_ltp": round(float(c), 2),
+                    "put_ltp": round(float(pu), 2), "spot": p.get("spot")})
+    if len(out) >= 2 or strike is None:
+        return out[-limit:]
+    df = _oi_strikes_day_df(symbol, day, source)
+    if df is None or "strike" not in df.columns or "time_ist" not in df.columns:
+        return out
+    try:
+        import pandas as pd
+
+        sub = df[pd.to_numeric(df["strike"], errors="coerce") == float(strike)].copy()
+        if sub.empty:
+            return out
+        sub = sub.sort_values("time_ist").drop_duplicates("time_ist")
+        rows = []
+        for _, r in sub.iterrows():
+            c = pd.to_numeric(r.get("call_ltp"), errors="coerce")
+            pu = pd.to_numeric(r.get("put_ltp"), errors="coerce")
+            sp = pd.to_numeric(r.get("spot"), errors="coerce")
+            if c != c or pu != pu:
+                continue
+            rows.append({
+                "t": str(r["time_ist"])[:5],
+                "call_ltp": round(float(c), 2),
+                "put_ltp": round(float(pu), 2),
+                "spot": None if sp != sp else round(float(sp), 2),
+            })
+        return rows[-limit:]
+    except Exception:
+        return out
+
+
+def _wall_px(raw) -> float | None:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _ladder_rows(freeze: dict | None, oi_strikes, levels, spot: float) -> list[dict]:
+    """Price-ordered anchor ladder (high to low) for Morning or Afternoon Expiry views.
+
+    ATM, parity, and magnet are always three rows when frozen, even when they share a
+    strike or a premium is missing. Walls with no live print are kept as blank rows
+    so the subtitle 'three anchors' never outruns the ladder.
+    """
+    rows: list[dict] = []
+    if freeze:
+        cw = _wall_px(getattr(levels, "call_wall", None) if levels is not None else None)
+        pw = _wall_px(getattr(levels, "put_wall", None) if levels is not None else None)
+        hhmm = freeze.get("hhmm") or "13:45"
+        rows.append({
+            "price": cw, "label": "Call wall" if cw is not None else "Call wall · near book expired",
+            "mark": False, "role": "wall",
+        })
+        rows.append({
+            "price": None if freeze.get("parity") is None else float(freeze["parity"]),
+            "label": "Study K · minimum |call − put|", "mark": True, "role": "parity",
+        })
+        rows.append({
+            "price": round(float(spot), 1) if spot else None,
+            "label": "Spot now", "mark": True, "role": "spot",
+        })
+        rows.append({
+            "price": None if freeze.get("atm") is None else float(freeze["atm"]),
+            "label": f"ATM frozen {hhmm} · nearest spot", "mark": True, "role": "atm",
+        })
+        rows.append({
+            "price": None if freeze.get("magnet") is None else float(freeze["magnet"]),
+            "label": "Magnet", "mark": False, "role": "magnet",
+        })
+        rows.append({
+            "price": pw, "label": "Put wall" if pw is not None else "Put wall · near book expired",
+            "mark": False, "role": "wall",
+        })
+    else:
+        mag = getattr(levels, "magnet", None) if levels is not None else None
+        live = pick_anchors(oi_strikes, float(spot or 0), float(mag or 0) if mag else None) if oi_strikes else {}
+        rows.append({
+            "price": round(float(spot), 1) if spot else None,
+            "label": "Spot · anchors not frozen", "mark": True, "role": "spot",
+        })
+        rows.append({
+            "price": None if live.get("atm") is None else float(live["atm"]),
+            "label": "Live nearest strike", "mark": False, "role": "atm",
+        })
+        rows.append({
+            "price": None if live.get("magnet") is None else float(live["magnet"]),
+            "label": "Live magnet", "mark": False, "role": "magnet",
+        })
+    priced = [r for r in rows if r.get("price") is not None]
+    blank = [r for r in rows if r.get("price") is None]
+    priced.sort(key=lambda r: float(r["price"]), reverse=True)
+    return priced + blank
+
+
+def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
+    """Add expiry-tab fields onto a location-score card. Non-expiry writes nothing."""
+    blast = dict(blast or {})
+    dt = _ist(now or getattr(dash, "fetched_at", None))
+    cal_expiry = False
+    try:
+        cal_expiry = expiry_session(symbol, dt)
+    except Exception:
+        cal_expiry = False
+    if not blast.get("is_expiry") and not cal_expiry:
+        blast["study_gate"] = "off"
+        blast["held"] = False
+        blast["expiry_stage"] = "quiet"
+        blast["next_expiry"] = _next_expiry_label(symbol, dt)
+        blast["lot"] = int(config.INDICES[_key(symbol)].lot_size)
+        return blast
+    if not blast.get("is_expiry") and cal_expiry:
+        # After 15:30 IST on an expiry day, evaluate_dashboard_gamma_blast returns
+        # SESSION CONCLUDED with is_expiry=False. Keep score/state intact (siren off)
+        # while marking the session as an expiry day for the Expiry tab and Cockpit link.
+        blast["is_expiry"] = True
+        blast["session_closed"] = True
+    oi = getattr(dash, "oi_strikes", None) or []
+    levels = getattr(dash, "levels", None)
+    spot = float(getattr(levels, "spot", 0.0) or 0.0)
+    magnet = float(getattr(levels, "magnet", 0.0) or 0.0)
+    step = float(config.strike_step_for(symbol))
+    day = dt.strftime("%Y-%m-%d")
+    freeze = _ensure_freeze(symbol, oi, spot, magnet, dt)
+    nifty = _key(symbol) == "NIFTY"
+    blast["study_gate"] = "nifty" if nifty else "unlabeled"
+    blast["anchors"] = freeze or {}
+    blast["frozen"] = bool(freeze)
+    blast["watching"] = freeze is None and _mins(dt) < 13 * 60 + 45
+    blast["expiry_stage"] = "morning" if blast["watching"] else "afternoon"
+    blast["lot"] = int(config.INDICES[_key(symbol)].lot_size)
+    blast["step"] = int(step)
+    blast["anchor_rows"] = _anchor_rows(freeze, oi, spot)
+    blast["ladder_rows"] = _ladder_rows(freeze, oi, levels, spot)
+    live_strike = (freeze or {}).get("atm") or (pick_anchors(oi, spot, magnet or None).get("atm") if oi and spot else None)
+    book_points = _load(symbol, day).get("points") or {}
+    if freeze and freeze.get("parity"):
+        k = float(freeze["parity"])
+        _note_point(symbol, day, _hhmm(dt), k, spot, oi)
+        points = _load(symbol, day).get("points") or {}
+        book_points = points
+        cross = _cross_state(points, k)
+        if cross.get("state") == "no_cross":
+            blast["cross_state"] = "no_cross"
+        elif cross.get("confirmed"):
+            blast["cross_state"] = "confirmed"
+        else:
+            blast["cross_state"] = "unconfirmed"
+        blast["cross_basis"] = cross.get("basis")
+        graded = _grade_cross(points, cross, k, oi, step) if cross.get("confirmed") else None
+        if graded:
+            book = _load(symbol, day)
+            book["cross"] = {**graded, "poll": _hhmm(dt)}
+            _save(symbol)
+            blast["cross_state"] = "confirmed"
+            blast["cross_grade"] = graded["grade"]
+            blast["cross_score"] = graded["score"]
+            blast["cross_cover_frac"] = graded["cover_frac"]
+            blast["cross_weights"] = graded["weights"]
+            blast["cross_elapsed_min"] = graded["elapsed_min"]
+            blast["cross_hhmm"] = graded["cross_hhmm"]
+            blast["cross_direction"] = graded["direction"]
+            blast["ignition_clock"] = graded["clock"]
+            blast["ignition_notice"] = bool(graded["notice"])
+            blast["ignition_key"] = f"{day}|{graded['cross_hhmm']}|{freeze['parity']}"
+            # The siren's FAKE check reads sustain_grade. From the cross, not the 10-minute tape.
+            blast["sustain_grade"] = graded["grade"]
+            blast["sustain_score"] = graded["score"]
+        if nifty:
+            study = _study(points, float(freeze["parity"]))
+            if study:
+                blast["study_state"] = study["state"]
+                blast["study_dir"] = study["dir"]
+                blast["study_rdelta"] = study["rdelta"]
+                blast["study_move3"] = study["move3"]
+                blast["study_action"] = study["action"]
+            else:
+                blast["study_state"] = None
+                blast["study_action"] = "Study gate unlabeled until three minute prints exist at the parity strike."
+        else:
+            blast["study_state"] = None
+            blast["study_action"] = "Study gate unlabeled. The point checks are Nifty points."
+    chart_strike = (freeze or {}).get("atm") or live_strike
+    blast["premium_series_strike"] = chart_strike
+    blast["premium_series"] = _premium_series(
+        book_points, day, symbol, chart_strike, getattr(dash, "source", None)
+    )
+    blast["pin_flag"] = _pin_flag(symbol, dash, dt)
+    return _hold(symbol, blast, dt)
+
+
+def _pin_flag(symbol: str, dash, dt: datetime) -> str | None:
+    """PINNED or UN-PINNED from max pain versus today's value area. No lean word."""
+    levels = getattr(dash, "levels", None)
+    pin = getattr(levels, "max_pain", None) if levels is not None else None
+    if pin is None:
+        return None
+    try:
+        from app.market_profile import BIN_PTS, _spot_for, day_profile
+
+        series = _spot_for(symbol, dt.strftime("%Y-%m-%d"), getattr(dash, "source", None))
+        if series is None or len(series) < 30:
+            return None
+        prof = day_profile(series, bin_pts=BIN_PTS.get(_key(symbol), 5.0))
+    except Exception:
+        return None
+    if not prof:
+        return None
+    val, vah = prof.get("val"), prof.get("vah")
+    if val is None or vah is None:
+        return None
+    return "PINNED" if float(val) <= float(pin) <= float(vah) else "UN-PINNED"
+
+
+def _futures_windows(symbol: str, day: str, now: datetime, expiry: bool,
+                     source: str | None = None) -> dict:
+    try:
+        from app.futures_buildup import (
+            FUTURES_INTRADAY_DHAN_DIR,
+            FUTURES_INTRADAY_DIR,
+            classify_futures_buildup,
+            load_futures_intraday_day,
+        )
+    except Exception:
+        return {"waiting": True, "windows": [], "quadrant": None}
+    key = _key(symbol)
+    dirs = (
+        [FUTURES_INTRADAY_DHAN_DIR, FUTURES_INTRADAY_DIR]
+        if str(source or "").lower() == "dhan" or not source
+        else [FUTURES_INTRADAY_DIR, FUTURES_INTRADAY_DHAN_DIR]
+    )
+    frame = None
+    for d in dirs:
+        cand = load_futures_intraday_day(day, key, directory=d)
+        if cand is not None and not getattr(cand, "empty", True) and len(cand) >= 2:
+            frame = cand
+            break
+    if frame is None or getattr(frame, "empty", True) or len(frame) < 2:
+        return {"waiting": True, "windows": [], "quadrant": None}
+    import pandas as pd
+
+    df = frame.sort_values("time_ist").drop_duplicates("time_ist")
+    last = df.iloc[-1]
+    try:
+        lh, lm = str(last["time_ist"])[:5].split(":")
+        last_m = int(lh) * 60 + int(lm)
+    except (ValueError, AttributeError):
+        last_m = _mins(now)
+    ref_m = min(_mins(now), last_m)
+
+    def _row_at(target: int):
+        best = None
+        best_m = None
+        for _, row in df.iterrows():
+            try:
+                hh, mm = str(row["time_ist"])[:5].split(":")
+                m = int(hh) * 60 + int(mm)
+            except (ValueError, AttributeError):
+                continue
+            if m <= target and (best_m is None or m > best_m):
+                best, best_m = row, m
+        return best
+
+    def _num(row, col):
+        if row is None:
+            return None
+        v = pd.to_numeric(row.get(col), errors="coerce")
+        return float(v) if v == v else None
+
+    def _one(name: str, base, dim: bool) -> dict:
+        p0, p1 = _num(base, "price"), _num(last, "price")
+        o0, o1 = _num(base, "agg_oi"), _num(last, "agg_oi")
+        v0, v1 = _num(base, "agg_vol"), _num(last, "agg_vol")
+        dp = None if p0 is None or p1 is None else round(p1 - p0, 1)
+        doi = None if o0 is None or o1 is None else round(o1 - o0, 0)
+        doi_pct = None if not o0 or doi is None else round(doi / o0 * 100.0, 2)
+        turn = None
+        if v0 is not None and v1 is not None and o1:
+            turn = round((v1 - v0) / o1 * 100.0, 1)
+        return {
+            "name": name,
+            "label": classify_futures_buildup(dp, doi) or "Flat",
+            "dprice": dp,
+            "doi": doi,
+            "doi_pct": doi_pct,
+            "turnover_pct": turn,
+            "dim": dim,
+        }
+
+    open_win = _one("Open", df.iloc[0], False)
+    windows = [open_win]
+    for minutes in (60, 30, 15, 5):
+        base = _row_at(ref_m - minutes)
+        if base is None:
+            continue
+        windows.append(_one(f"{minutes}m", base, expiry and minutes <= 15))
+    return {"waiting": False, "quadrant": open_win["label"], "windows": windows}
+
+
+def _flow_windows(symbol: str, day: str, spot: float, band: float, lot: int,
+                  is_expiry: bool, source: str | None = None) -> dict:
+    """Rupees added (nearest expiry) across Since open, 60m, 30m, 15m, 5m + day leader.
+    Flow names only: put-writing, put-buying, call-writing, call-buying, balanced, thin."""
+    df = _oi_strikes_day_df(symbol, day, source)
+    if df is None or getattr(df, "empty", True):
+        return {"waiting": True, "windows": [], "day_leader": None}
+    try:
+        from app.oi_footprint import window_footprint
+    except Exception:
+        return {"waiting": True, "windows": [], "day_leader": None}
+
+    specs = [("Since open", 420.0, False), ("60m", 60.0, False), ("30m", 30.0, False),
+             ("15m", 15.0, is_expiry), ("5m", 5.0, is_expiry)]
+    windows = []
+    day_leader = None
+    for name, mins, dim in specs:
+        res = window_footprint(
+            df, mins, spot=spot or None, band_pts=band,
+            lot_size=float(lot), oi_unit="lots",
+        )
+        if not res:
+            windows.append({"name": name, "cr": 0.0, "label": "thin", "frac": 0.0, "dim": dim})
+            continue
+        unit = res.get("unit")
+        div = 1e7 if unit == "inr" else 1.0
+        total_add = float(res.get("put_add") or 0.0) + float(res.get("call_add") or 0.0)
+        dom_val = float(res.get("flow_val") or 0.0)
+        cr = round(dom_val / div, 2) if unit == "inr" else round(total_add, 0)
+        peak_val = res.get("peak_val")
+        peak_cr = None if peak_val is None else (round(float(peak_val) / div, 2) if unit == "inr" else round(float(peak_val), 0))
+        item = {
+            "name": name,
+            "cr": cr,
+            "total_cr": round(total_add / div, 2) if unit == "inr" else round(total_add, 0),
+            "unit": unit,
+            "label": res.get("label") or "thin",
+            "frac": round(float(res.get("frac") or 0.0) * 100.0, 1),
+            "peak_strike": res.get("peak_strike"),
+            "peak_side": res.get("peak_side"),
+            "peak_kind": res.get("peak_kind"),
+            "peak_cr": peak_cr,
+            "dim": dim,
+        }
+        windows.append(item)
+        if name == "Since open" and res.get("peak_strike") is not None and peak_cr:
+            day_leader = {
+                "strike": res.get("peak_strike"),
+                "side": res.get("peak_side"),
+                "kind": res.get("peak_kind"),
+                "cr": peak_cr,
+                "unit": unit,
+            }
+    return {"waiting": False, "windows": windows, "day_leader": day_leader}
+
+
+def _big_money_profile(symbol: str, day: str, spot: float) -> dict:
+    """Dominant futures contract price-binned profile (single prints >= ₹1 cr; bursts stay out)."""
+    try:
+        from app.big_money_analysis import PRICE_BIN, analyse
+    except Exception:
+        return {"waiting": True}
+    key = _key(symbol)
+    step = float(PRICE_BIN.get(key, 25.0))
+    try:
+        res = analyse(day, key)
+    except Exception:
+        res = None
+    if not res or not res.get("value_profile"):
+        return {"waiting": True, "step": int(step)}
+    vp = res["value_profile"]
+    heaviest = max(vp, key=lambda r: float(r.get("total") or 0.0))
+    top_bins = sorted(vp, key=lambda r: float(r.get("total") or 0.0), reverse=True)[:5]
+    top_bins.sort(key=lambda r: float(r["price"]), reverse=True)
+    fut_ref = res.get("vp_fut_ref")
+    basis = round(float(fut_ref) - float(spot), 1) if (fut_ref and spot) else None
+    spot_equiv = round(float(heaviest["price"]) - basis, 1) if basis is not None else None
+    return {
+        "waiting": False,
+        "expiry": res.get("vp_expiry"),
+        "step": int(step),
+        "basis": basis,
+        "heaviest": {
+            "price": heaviest["price"],
+            "spot_equiv": spot_equiv,
+            "buy": heaviest["buy"],
+            "sell": heaviest["sell"],
+            "mid": heaviest["mid"],
+            "total": heaviest["total"],
+        },
+        "top_bins": top_bins,
+        "n_print": res.get("n_print", 0),
+        "sum_cr": res.get("sum_cr", 0.0),
+    }
+
+
+def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> dict:
+    """Every-day strip: big-money profile, value map, standing OI + flow, futures board."""
+    dt = _ist(now or getattr(dash, "fetched_at", None))
+    day = dt.strftime("%Y-%m-%d")
+    key = _key(symbol)
+    levels = getattr(dash, "levels", None)
+    spot = float(getattr(levels, "spot", 0.0) or 0.0) if levels is not None else 0.0
+    oi = getattr(dash, "oi_strikes", None) or []
+    lot = int(config.INDICES[key].lot_size)
+    step = int(config.strike_step_for(symbol))
+    band = float(config.INDICES[key].band_pts)
+    source = getattr(dash, "source", None)
+    out: dict = {
+        "lot": lot,
+        "step": step,
+        "sign": "short_call_short_put",
+        "is_expiry": bool(is_expiry),
+        "day": day,
+    }
+    weighted = None
+    try:
+        from app.oi_footprint import oi_weighted_levels
+
+        w = oi_weighted_levels(oi, spot=spot or None, band_pts=band)
+        if w:
+            weighted = {k: (None if v is None else round(float(v), 1)) for k, v in w.items()}
+    except Exception:
+        weighted = None
+    out["levels"] = weighted
+
+    try:
+        from app.market_profile import BIN_PTS, _spot_for, overlay_profiles, profile_regime
+
+        bp = BIN_PTS.get(key, 5.0)
+        series = _spot_for(key, day, source)
+        if series is None or len(series) < 30:
+            out["value"] = {"waiting": True, "n_bars": 0 if series is None else int(len(series))}
+        else:
+            bundle = overlay_profiles(key, source, day, bin_pts=bp, weekly=True, live_spot=spot or None)
+            prof = bundle.get("today")
+            prior = bundle.get("prior")
+            weekly = bundle.get("weekly")
+            shape = profile_regime(prof) or {}
+            hi = float(series.max())
+            lo = float(series.min())
+            op = float(series.iloc[0])
+            close_px = spot or float(series.iloc[-1])
+            hi = max(hi, close_px)
+            lo = min(lo, close_px)
+            half = max((hi - lo) / 2.0, 0.002 * op)
+            mid = (hi + lo) / 2.0
+            off = []
+            for name in ("call_wall", "put_wall", "magnet"):
+                raw = getattr(levels, name, None) if levels is not None else None
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if val and abs(val - mid) > 2.0 * half:
+                    off.append({"label": name.replace("_", " "), "price": round(val, 1)})
+            bins = []
+            if prof and prof.get("centers") is not None and prof.get("counts") is not None:
+                # Bucket into at most ~14 visual rungs (preserving POC / VAL / VAH / spot visibility)
+                raw_bins = list(prof["centers"])
+                raw_counts = list(prof["counts"])
+                group = max(1, (len(raw_bins) + 13) // 14)
+                for i in range(0, len(raw_bins), group):
+                    px_slice = raw_bins[i:i + group]
+                    cnt_slice = raw_counts[i:i + group]
+                    bins.append({
+                        "price": round(float(sum(px_slice) / len(px_slice)), 1),
+                        "lo": round(float(min(px_slice)) - bp / 2.0, 1),
+                        "hi": round(float(max(px_slice)) + bp / 2.0, 1),
+                        "minutes": int(sum(cnt_slice)),
+                    })
+                bins.sort(key=lambda r: r["price"], reverse=True)
+            def _level_px(raw):
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    return None
+                return round(val, 1) if val > 0 else None
+
+            book_levels = {
+                "call_wall": _level_px(getattr(levels, "call_wall", None) if levels is not None else None),
+                "resistance_w": (weighted or {}).get("resistance_w"),
+                "magnet": _level_px(getattr(levels, "magnet", None) if levels is not None else None),
+                "flip": _level_px(getattr(levels, "gamma_flip", None) if levels is not None else None),
+                "max_pain": _level_px(getattr(levels, "max_pain", None) if levels is not None else None),
+                "support_w": (weighted or {}).get("support_w"),
+                "put_wall": _level_px(getattr(levels, "put_wall", None) if levels is not None else None),
+                "support_top": (weighted or {}).get("support_top"),
+                "resistance_top": (weighted or {}).get("resistance_top"),
+                "expired_note": bool(is_expiry) and (
+                    _level_px(getattr(levels, "call_wall", None) if levels is not None else None) is None
+                    or _level_px(getattr(levels, "put_wall", None) if levels is not None else None) is None
+                ),
+            }
+            out["value"] = {
+                "waiting": False,
+                "n_bars": int(len(series)),
+                "bin_pts": bp,
+                "poc": prof.get("poc") if prof else None,
+                "vah": prof.get("vah") if prof else None,
+                "val": prof.get("val") if prof else None,
+                "open": round(op, 1),
+                "high": round(hi, 1),
+                "low": round(lo, 1),
+                "close": round(close_px, 1),
+                "live_spot": round(spot, 1) if spot else None,
+                "shape": shape.get("shape"),
+                "concentration": shape.get("pin"),
+                "off_scale": off,
+                "bins": bins,
+                "prior": ({
+                    "day": bundle.get("prior_day"),
+                    "poc": prior.get("poc"),
+                    "val": prior.get("val"),
+                    "vah": prior.get("vah"),
+                } if prior else None),
+                "weekly": ({
+                    "poc": weekly.get("poc"),
+                    "val": weekly.get("val"),
+                    "vah": weekly.get("vah"),
+                } if weekly else None),
+                "book_levels": book_levels,
+            }
+    except Exception:
+        out["value"] = {"waiting": True, "n_bars": 0}
+
+    out["big_money"] = _big_money_profile(symbol, day, spot)
+    out["flow"] = _flow_windows(symbol, day, spot, band, lot, is_expiry, source)
+    out["futures"] = _futures_windows(symbol, day, dt, is_expiry, source)
+    return out
