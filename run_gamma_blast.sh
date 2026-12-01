@@ -3,5 +3,7 @@
 # One shot covers Nifty, Bank Nifty, and Sensex. Each index is skipped unless
 # its own nearest listed expiry is today.
 cd "$(dirname "$0")" || exit
+# shellcheck disable=SC1091
+source scripts/use_venv.sh
 mkdir -p data/journal
-python3 scripts/log_gamma_blast.py --once >> data/journal/gamma_blast_run.log 2>&1
+"${PYTHON}" scripts/log_gamma_blast.py --once >> data/journal/gamma_blast_run.log 2>&1

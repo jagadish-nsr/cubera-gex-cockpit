@@ -10,5 +10,6 @@ rem the BST/GMT equivalent of 13:00 IST for 2h30m (mirror setup_timeseries_*),
 rem pointing at this .bat. Or just run it once in a console on expiry afternoons:
 rem   python scripts\log_gamma_blast.py
 cd /d "%~dp0"
+call "%~dp0scripts\use_venv.bat"
 if not exist "data\journal" mkdir "data\journal"
-python scripts\log_gamma_blast.py --once >> "data\journal\gamma_blast_run.log" 2>&1
+"%PY%" scripts\log_gamma_blast.py --once >> "data\journal\gamma_blast_run.log" 2>&1

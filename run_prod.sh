@@ -10,6 +10,8 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${DIR}"
 mkdir -p logs data/journal
+# shellcheck disable=SC1091
+source "${DIR}/scripts/use_venv.sh"
 
 PROD_PORT="${COCKPIT_PORT:-8640}"
 SUPERVISOR_PID_FILE="logs/prod_supervisor.pid"
@@ -44,14 +46,16 @@ if [[ "${COCKPIT_COMBINED:-0}" == "1" ]]; then
   echo "======================================================================"
   echo "  CUBERA GEX COCKPIT — PRODUCTION (COMBINED / legacy)"
   echo "  URL  : http://localhost:${PROD_PORT}"
+  echo "  Python : ${PYTHON}"
   echo "======================================================================"
-  CUBERA_DHAN_CHAIN_OWNER=1 exec python3 web_server.py --port "${PROD_PORT}"
+  CUBERA_DHAN_CHAIN_OWNER=1 exec "${PYTHON}" web_server.py --port "${PROD_PORT}"
 fi
 
 echo "======================================================================"
 echo "  CUBERA GEX COCKPIT — PRODUCTION (DUAL: ingest + serve)"
 echo "  Serve URL  : http://localhost:${PROD_PORT}"
 echo "  Ingest     : scripts/run_ingest.py (heartbeat + singleton lock)"
+echo "  Python     : ${PYTHON}"
 echo "  Supervisor : PID $$"
 echo "======================================================================"
 
@@ -93,7 +97,7 @@ start_ingest() {
     INGEST_NEXT_RESTART_AT=$((now + wait_s))
   fi
   INGEST_STARTED_AT=${now}
-  python3 scripts/run_ingest.py >>logs/ingest.log 2>&1 &
+  "${PYTHON}" scripts/run_ingest.py >>logs/ingest.log 2>&1 &
   INGEST_PID=$!
   echo "${INGEST_PID}" > logs/ingest.pid
   echo "  ingest PID ${INGEST_PID}"
@@ -118,7 +122,7 @@ start_serve() {
   fi
   SERVE_STARTED_AT=${now}
   COCKPIT_INGEST_EXTERNAL=1 COCKPIT_ROLE=serve \
-    python3 web_server.py --port "${PROD_PORT}" >>logs/prod.log 2>&1 &
+    "${PYTHON}" web_server.py --port "${PROD_PORT}" >>logs/prod.log 2>&1 &
   SERVE_PID=$!
   echo "${SERVE_PID}" > logs/prod_server.pid
   echo "  serve  PID ${SERVE_PID}"

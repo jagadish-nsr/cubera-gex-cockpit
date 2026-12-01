@@ -2,6 +2,8 @@
 # One Dhan index-futures tape for this checkout. Waits for 09:15 IST and stops at the F&O close.
 # Prod cron starts this at 09:10 on weekdays. A second start leaves the live process alone.
 cd "$(dirname "$0")" || exit
+# shellcheck disable=SC1091
+source scripts/use_venv.sh
 mkdir -p data/journal
 pidfile="data/journal/big_money.pid"
 if [[ -f "$pidfile" ]]; then
@@ -13,4 +15,4 @@ if [[ -f "$pidfile" ]]; then
 fi
 echo $$ > "$pidfile"
 trap 'rm -f "$pidfile"' EXIT
-python3 scripts/run_big_money_collector.py --market-hours >> data/journal/big_money_cron.log 2>&1
+"${PYTHON}" scripts/run_big_money_collector.py --market-hours >> data/journal/big_money_cron.log 2>&1
