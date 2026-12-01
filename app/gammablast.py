@@ -676,8 +676,10 @@ def blast_expansion_trusted(blast: dict | None) -> bool:
     badge = str(gb.get("badge") or "").upper()
     if state != "TRIGGERED" and ": ACTIVE" not in badge:
         return False
-    grade = str(gb.get("sustain_grade") or "").upper()
+    grade = str(gb.get("sustain_grade") or gb.get("cross_grade") or "").upper()
     if "FAKE" in grade:
+        return False
+    if not _study_allows_siren(gb):
         return False
     return blast_components_complete(gb)
 
@@ -695,7 +697,7 @@ def blast_imminent_coil(blast: dict | None) -> bool:
         return False
     state = str(gb.get("state") or "").upper()
     badge = str(gb.get("badge") or "").upper()
-    if state != "COILING" and "COILING" not in badge:
+    if state != "COILING" and "COILING" not in badge and "IMMINENT" not in badge:
         return False
     if gb.get("cover_known") is not True:
         return False
@@ -708,7 +710,33 @@ def blast_imminent_coil(blast: dict | None) -> bool:
     frac = _blast_cover_frac(gb)
     if frac is None or frac >= -0.05:
         return False
+    cross = gb.get("cross_cover_frac")
+    try:
+        if cross is not None and cross != "" and float(cross) > 0.05:
+            return False
+    except (TypeError, ValueError):
+        pass
+    grade = str(gb.get("cross_grade") or "").upper()
+    if "FAKE" in grade:
+        return False
     return True
+
+
+def _study_allows_siren(blast: dict | None) -> bool:
+    """Nifty study gate. Unknown state (<3 prints) does not block.
+
+    WATCH (no 10-pt/45s break yet), WATCH+ (pre-15:00 break), and FADE (failed
+    break) block the loud siren so settlement OI decay on pins does not false-fire.
+    LEAN and RUN leave the existing location-score siren allowed. Other indexes
+    stay on today's rules (``study_gate`` is not ``nifty``).
+    """
+    gb = blast or {}
+    if str(gb.get("study_gate") or "") != "nifty":
+        return True
+    state = gb.get("study_state")
+    if state in (None, ""):
+        return True
+    return str(state).upper() in {"LEAN", "RUN"}
 
 
 def blast_signal_trusted(blast: dict | None) -> bool:

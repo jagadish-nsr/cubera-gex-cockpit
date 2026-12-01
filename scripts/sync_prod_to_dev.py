@@ -8,6 +8,7 @@ Synchronizes:
      - EOD options: data/journal/options_eod/<SYMBOL>/<DATE>.csv
      - Participant OI: data/journal/participant_oi/<DATE>.csv
      - OI strikes & gamma blast: data/journal/oi_strikes*/, gamma_blast*/
+     - Expiry desk books: data/journal/expiry_desk/<INDEX>.json (when book date matches)
      - Sentinel replay parquets: data/journal/sentinel/<SYMBOL>/<DATE>.parquet
      - EOD snapshots, reports, and cache files matching <DATE>
   2. Aggregated CSV journals (merges/overwrites rows for the target date(s)):
@@ -174,6 +175,28 @@ def sync_partitioned_files(
                 if not dry_run:
                     dev_pkl.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(pkl, dev_pkl)
+
+    # Expiry desk books are one JSON per index; sync when the book's date is in range.
+    prod_expiry = prod_dir / "data" / "journal" / "expiry_desk"
+    if prod_expiry.is_dir():
+        for src in sorted(prod_expiry.glob("*.json")):
+            try:
+                raw = json.loads(src.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            book_date = str(raw.get("date") or "")
+            if book_date not in target_dates:
+                continue
+            rel = Path("data") / "journal" / "expiry_desk" / src.name
+            synced.append({
+                "date": book_date,
+                "rel_path": str(rel),
+                "size_bytes": src.stat().st_size,
+            })
+            if not dry_run:
+                dest = dev_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
 
     return synced
 
@@ -679,10 +702,17 @@ def sync_target_engine_db(
     try:
         q_marks = ", ".join(["?"] * len(target_dates))
         for table in ["snapshots", "target_runs"]:
+            # Prod may not carry every table; keep dev rows rather than delete them without a prod source.
+            in_prod = p_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            if not in_prod:
+                results.append({"table": table, "deleted": 0, "inserted": 0, "skipped": "absent_in_prod"})
+                continue
             res = _sync_table(
                 p_conn, d_conn, table,
-                select_sql=f"SELECT * FROM {table} WHERE substr(timestamp, 1, 10) IN ({q_marks})",
-                delete_sql=f"DELETE FROM {table} WHERE substr(timestamp, 1, 10) IN ({q_marks})",
+                select_sql=f"SELECT * FROM {table} WHERE substr(ts, 1, 10) IN ({q_marks})",
+                delete_sql=f"DELETE FROM {table} WHERE substr(ts, 1, 10) IN ({q_marks})",
                 params=target_dates,
                 dry_run=dry_run,
             )

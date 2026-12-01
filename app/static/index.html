@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.43">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.47">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -265,6 +265,14 @@
               <line x1="15.5" y1="10" x2="19" y2="10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
             </svg>
             <span>Cockpit</span>
+          </button>
+          <button class="tab-btn" id="tab-btn-expiry" data-tab="tab-expiry"
+            onclick="window.switchTab('tab-expiry')">
+            <svg class="tab-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5" />
+              <path d="M10 6.5V10.5L12.5 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span>Expiry</span>
           </button>
 
           <!-- 2. Trade Recommendations -->
@@ -595,26 +603,44 @@
               <p id="chop-line">Waiting for enough bars to describe the path.</p>
             </article>
           </div>
-          <div id="gamma-blast-card" class="gamma-blast-row">
-            <small>Expiry gamma blast
-              <a class="gamma-blast-guide-link" href="/guide/gamma_blast_scoring_guide" target="_blank"
-                title="How the live blast score and true-vs-fake grade are computed">Scoring ↗</a>
-            </small>
-            <div id="gamma-blast-badge" class="gamma-blast-badge">GAMMA BLAST: INACTIVE</div>
-            <div id="gamma-blast-desc" class="gamma-blast-desc">No gamma-blast trigger. Concentration is a map, not a
-              pin.</div>
-            <span id="gamma-blast-score" class="gamma-blast-score">—</span>
-            <div class="gamma-blast-audio-preview" title="Audition gamma-blast sounds before enabling live playback">
-              <button type="button" id="gb-preview-heartbeat" class="btn btn-secondary gamma-blast-audio-btn"
-                onclick="window.previewGammaBlastHeartbeat()"
-                title="Preview coiling/imminent heartbeat (loops ~6s)">♥ Coil</button>
-              <button type="button" id="gb-preview-siren" class="btn btn-secondary gamma-blast-audio-btn"
-                onclick="window.previewGammaBlastSiren()"
-                title="Preview active blast engine rev with intensity ramp (idle→spike→fade)">🏎️ Rev</button>
-              <button type="button" id="gb-preview-stop" class="btn btn-secondary gamma-blast-audio-btn"
-                onclick="window.stopGammaBlastPreview()"
-                title="Stop gamma-blast sound preview">Stop</button>
+          <div id="cockpit-expiry-link" class="gamma-blast-row" style="display:none">
+            <small>Expiry session</small>
+            <div class="gamma-blast-desc">The blast card and the crossover watch are on the Expiry tab.</div>
+            <button type="button" class="btn btn-secondary" onclick="window.switchTab('tab-expiry')">Open Expiry</button>
+          </div>
+
+          <div id="session-desk" class="ladder-card">
+            <div class="session-desk-head">
+              <span class="session-desk-title">Session map</span>
+              <span id="session-desk-meta" class="session-desk-meta"></span>
             </div>
+            <div id="session-desk-body" class="session-desk-sub">Waiting for the session strip.</div>
+          </div>
+
+          <div class="ladder-card" id="book-structure-expiry-link" style="display:none">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+              <div>
+                <h3 style="font-size:1.05rem;font-weight:800;margin:0 0 4px">Illustrative structure</h3>
+                <p style="font-size:0.82rem;color:var(--ink-mute);margin:0">Expiry session. The blast verdict and the study model are on the Expiry tab. This card is not copied there.</p>
+              </div>
+              <button type="button" class="btn btn-secondary" onclick="window.switchTab('tab-expiry')">Open Expiry</button>
+            </div>
+          </div>
+          <div class="ladder-card" id="book-structure-card">
+            <div
+              style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+              <h3 style="font-size:1.05rem;font-weight:800;margin:0">Illustrative structure</h3>
+              <span id="book-structure-bucket"
+                style="font-size:0.72rem;font-weight:750;background:var(--surface-2);border:1px solid var(--line);padding:3px 10px;border-radius:5px">—</span>
+            </div>
+            <p id="book-structure-playbook" style="font-size:0.82rem;color:var(--ink);margin:0 0 8px"></p>
+            <div id="book-structure-variants" style="display:flex;gap:8px;margin-bottom:8px"></div>
+            <div id="book-structure-legs"
+              style="font-family:var(--mono);font-size:0.84rem;font-weight:700;margin-bottom:6px"></div>
+            <p id="book-structure-why" style="font-size:0.8rem;color:var(--ink-mute);margin:0 0 4px"></p>
+            <p id="book-structure-risk" style="font-size:0.78rem;color:var(--ink);margin:0"></p>
+            <p style="font-size:0.72rem;color:var(--ink-mute);margin:8px 0 0">Paper only. You confirm. Nothing is
+              sent.</p>
           </div>
 
           <!-- Decisive GO firing lane (Phase 0) — additive; does not replace existing tabs -->
@@ -710,33 +736,6 @@
             </div>
             <div id="pinned-setups-container">
               <!-- Dynamically populated or institutional empty state banner -->
-            </div>
-          </div>
-
-          <div class="cockpit-split">
-            <div id="crossover-watch" class="repricer-card">
-              <div style="font-size:0.78rem;font-weight:750;margin-bottom:4px">Crossover watch</div>
-              <div style="font-size:0.72rem;color:var(--ink-mute);margin-bottom:8px">Call premium minus put premium at
-                the magnet and at the money. By parity that difference locates spot against the strike.</div>
-              <div id="crossover-watch-body" style="font-size:0.8rem;color:var(--ink-mute)">Waiting for paired premiums.
-              </div>
-            </div>
-
-            <div class="ladder-card" id="book-structure-card">
-              <div
-                style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-                <h3 style="font-size:1.05rem;font-weight:800;margin:0">Illustrative structure</h3>
-                <span id="book-structure-bucket"
-                  style="font-size:0.72rem;font-weight:750;background:var(--surface-2);border:1px solid var(--line);padding:3px 10px;border-radius:5px">—</span>
-              </div>
-              <p id="book-structure-playbook" style="font-size:0.82rem;color:var(--ink);margin:0 0 8px"></p>
-              <div id="book-structure-variants" style="display:flex;gap:8px;margin-bottom:8px"></div>
-              <div id="book-structure-legs"
-                style="font-family:var(--mono);font-size:0.84rem;font-weight:700;margin-bottom:6px"></div>
-              <p id="book-structure-why" style="font-size:0.8rem;color:var(--ink-mute);margin:0 0 4px"></p>
-              <p id="book-structure-risk" style="font-size:0.78rem;color:var(--ink);margin:0"></p>
-              <p style="font-size:0.72rem;color:var(--ink-mute);margin:8px 0 0">Paper only. You confirm. Nothing is
-                sent.</p>
             </div>
           </div>
 
@@ -951,7 +950,93 @@
 
         </div>
 
-        <!-- Tab 2: 🎯 Target Engine -->
+        <div id="tab-expiry" class="tab-pane">
+          <div id="expiry-meta-bar" class="exp-meta-bar"></div>
+          <div id="expiry-preview-banner" class="exp-preview-banner" style="display:none">
+            <span><b>PREVIEW</b> · Sample Nifty afternoon layout. No audio is armed and nothing is written.</span>
+            <button type="button" class="btn btn-secondary" onclick="window.toggleExpiryPreview(false)">Exit preview</button>
+          </div>
+          <div id="expiry-quiet" class="repricer-card">
+            <div class="exp-quiet-stats" id="expiry-quiet-stats">
+              <div class="exp-stat"><small>Next anchor freeze, 13:45</small><b id="expiry-next-date">—</b></div>
+              <div class="exp-stat"><small>Score, audio, journal</small><b>Off</b></div>
+              <div class="exp-stat"><small>Map, play, money, futures</small><b>Cockpit</b></div>
+            </div>
+            <div class="exp-quiet-box">
+              <div>
+                <h3 style="font-size:1.0rem;font-weight:800;margin:0 0 4px">Expiry desk</h3>
+                <p id="expiry-quiet-line" style="font-size:0.82rem;color:var(--ink-mute);margin:0">Not an expiry session. Anchors stay unfrozen and this tab writes no score.</p>
+              </div>
+              <button type="button" id="expiry-preview-btn" class="btn btn-secondary" onclick="window.toggleExpiryPreview(true)">Preview layout</button>
+            </div>
+          </div>
+          <div id="expiry-live" style="display:none">
+            <div class="exp-grid">
+              <div class="exp-col-left">
+                <div class="repricer-card" id="expiry-ladder-card">
+                  <div class="session-desk-panel-label">
+                    <span id="expiry-ladder-title">Three anchors, three prices</span>
+                    <span id="expiry-pin-badge" class="exp-pill"></span>
+                  </div>
+                  <div id="expiry-ladder-sub" class="session-desk-sub" style="margin-bottom:8px"></div>
+                  <div id="expiry-ladder-rows" class="exp-ladder"></div>
+                  <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                    <button type="button" class="btn btn-primary" id="expiry-freeze-btn"
+                      onclick="window.freezeExpiryAnchors()">Freeze now</button>
+                  </div>
+                </div>
+                <div id="gamma-blast-card" class="gamma-blast-row">
+                  <small>Location score · 13:00 clock
+                    <a class="gamma-blast-guide-link" href="/guide/gamma_blast_scoring_guide" target="_blank"
+                      title="How the live blast score and true-vs-fake grade are computed">Scoring ↗</a>
+                  </small>
+                  <div id="gamma-blast-badge" class="gamma-blast-badge">GAMMA BLAST: INACTIVE</div>
+                  <div id="gamma-blast-desc" class="gamma-blast-desc">No gamma-blast trigger. Concentration is a map, not a pin.</div>
+                  <span id="gamma-blast-score" class="gamma-blast-score">—</span>
+                  <div class="gamma-blast-audio-preview" title="Audition gamma-blast sounds before enabling live playback">
+                    <button type="button" id="gb-preview-heartbeat" class="btn btn-secondary gamma-blast-audio-btn"
+                      onclick="window.previewGammaBlastHeartbeat()">Coil</button>
+                    <button type="button" id="gb-preview-siren" class="btn btn-secondary gamma-blast-audio-btn"
+                      onclick="window.previewGammaBlastSiren()">Rev</button>
+                    <button type="button" id="gb-preview-stop" class="btn btn-secondary gamma-blast-audio-btn"
+                      onclick="window.stopGammaBlastPreview()">Stop</button>
+                  </div>
+                  <div id="gamma-blast-clocks" class="gamma-blast-clocks"></div>
+                </div>
+              </div>
+              <div class="exp-col-right">
+                <div id="expiry-hero-stats" class="exp-stats"></div>
+                <div id="expiry-weights-card" class="repricer-card" style="display:none">
+                  <div class="session-desk-panel-label">
+                    <span>Points inside each weight</span>
+                    <span>Ignition 50 · Thrust 20 · Path 30</span>
+                  </div>
+                  <div id="expiry-weights-sub" class="session-desk-sub" style="margin-bottom:8px"></div>
+                  <div id="expiry-weights-bars" class="exp-weights"></div>
+                </div>
+                <div id="crossover-watch" class="repricer-card">
+                  <div class="session-desk-panel-label">
+                    <span id="expiry-chart-title">Call and put at the anchor strike</span>
+                    <span>Premium (pts)</span>
+                  </div>
+                  <div id="expiry-chart-sub" class="session-desk-sub" style="margin-bottom:8px">Horizontal axis: time IST. Vertical axis: premium, points. By parity, call − put locates spot against the strike.</div>
+                  <div id="expiry-prem-chart" class="exp-chart"></div>
+                  <div id="expiry-anchors" style="font-size:0.8rem;margin-top:10px"></div>
+                  <div id="crossover-watch-body" style="font-size:0.78rem;color:var(--ink-mute);margin-top:6px">Waiting for paired premiums.</div>
+                </div>
+              </div>
+            </div>
+            <div id="expiry-study" class="repricer-card" style="margin-top:8px">
+              <div class="session-desk-panel-label">
+                <span id="expiry-study-title">Study model · experimental</span>
+                <span>Nifty 10-pt / 45s / 15:00 gate</span>
+              </div>
+              <div id="expiry-study-body" style="font-size:0.8rem;color:var(--ink-mute)">Waiting for the parity strike.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Target Engine -->
         <div id="tab-target-engine" class="tab-pane">
           <!-- Target Engine Model Controls Bar: Target Horizon & Scoring Mode -->
           <div class="repricer-card"
@@ -3361,7 +3446,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=6.72"></script>
+  <script src="/static/js/cockpit.js?v=6.78"></script>
 </body>
 
 </html>

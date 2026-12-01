@@ -1,0 +1,248 @@
+"""Hand checks for the expiry desk. Lots stay in config. No order is staged."""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def at(h, m, day=1):
+    """An IST-aware stamp on 2026-12-day. 1 Dec 2026 is an expiry Tuesday for Nifty; 2 Dec is not."""
+    return datetime(2026, 12, day, h, m, tzinfo=IST)
+
+
+def _chain(call_oi, call_ltp):
+    return [
+        {"strike": 24500, "call_ltp": 200, "put_ltp": 40, "call_oi": 500, "put_oi": 800},
+        {"strike": 24550, "call_ltp": call_ltp, "put_ltp": 90, "call_oi": call_oi, "put_oi": 400},
+    ]
+
+
+class _Levels:
+    def __init__(self, spot, magnet=24500.0, max_pain=24500.0):
+        self.spot = spot
+        self.magnet = magnet
+        self.max_pain = max_pain
+        self.total_net_gex = 0.0
+
+
+class _Dash:
+    def __init__(self, spot, call_oi, call_ltp, when):
+        self.levels = _Levels(spot)
+        self.oi_strikes = _chain(call_oi, call_ltp)
+        self.fetched_at = when
+        self.source = None
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    import app.expiry_desk as ed
+
+    monkeypatch.setattr(ed, "_ROOT", tmp_path)
+    ed.reset_expiry_desk()
+    return ed
+
+
+def test_parity_is_not_the_nearest_strike(desk):
+    # |200-40|=160 at 24500, |100-90|=10 at 24550. Spot 24520 is nearer 24500.
+    assert desk.parity_strike(_chain(1000, 100), 24520) == 24550
+
+
+def test_naive_stamps_are_utc_like_the_location_score(desk):
+    # evaluate_dashboard_gamma_blast adds +5:30 to a naive stamp. The desk must agree.
+    assert desk._ist(datetime(2026, 12, 1, 8, 10)).strftime("%H:%M") == "13:40"
+    assert desk._ist(at(13, 40)).strftime("%H:%M") == "13:40"
+
+
+def test_freeze_waits_until_1345_unless_asked(desk):
+    early = _Dash(24520, 1000, 100, at(13, 40))
+    card = {"is_expiry": True, "score": 24, "state": "INACTIVE"}
+    out = desk.attach_expiry("NIFTY", early, card, early.fetched_at)
+    assert out["watching"] is True
+    assert out["frozen"] is False
+    locked = desk.freeze_now("NIFTY", early.oi_strikes, 24520, 24500, early.fetched_at)
+    assert locked["manual"] is True
+    assert locked["parity"] == 24550
+    assert locked["atm"] == 24500
+
+
+def test_freeze_off_expiry_writes_nothing(desk, tmp_path):
+    off = at(13, 50, day=2)
+    with pytest.raises(desk.NotExpiryError):
+        desk.freeze_now("NIFTY", _chain(1000, 100), 24520, 24500, off)
+    assert list(Path(tmp_path).glob("*.json")) == []
+
+
+def test_cross_grade_matches_the_shared_formula(desk):
+    """Cover −30% and premium +20% from the cross minute is score 100, TRUE-leaning.
+
+    ignition = 0.30/0.30, thrust = 0.20/0.20, path = 1 (no wall).
+    100 * (0.5 + 0.2 + 0.3) = 100. Measured on the prints from the cross, not a 10-minute tape.
+    The sign flip is at 13:47 and the 10-pt / 45 s study break confirms at 13:48.
+    """
+    polls = [
+        _Dash(24520, 1000, 100, at(13, 46)),
+        _Dash(24570, 1000, 100, at(13, 47)),
+        _Dash(24580, 700, 120, at(13, 48)),
+    ]
+    out = None
+    for dash in polls:
+        out = desk.attach_expiry(
+            "NIFTY", dash, {"is_expiry": True, "score": 58, "state": "COILING"}, dash.fetched_at,
+        )
+    expected = desk.grade_blast(-0.30, 0.20, None, None)
+    assert expected["score"] == 100
+    assert out["cross_state"] == "confirmed"
+    assert out["cross_score"] == 100
+    assert out["cross_grade"] == expected["grade"]
+    assert "TRUE" in out["cross_grade"]
+    assert out["sustain_grade"] == out["cross_grade"]
+    assert out["ignition_clock"] == "fast"
+    assert out["study_gate"] == "nifty"
+    assert out["study_state"] == "WATCH+"
+    assert out["study_action"] == "No entry yet. Trail 30. Flat 15:25."
+    assert "fade" not in str(out.get("pin_flag") or "").lower()
+    assert "run" not in str(out.get("pin_flag") or "").lower()
+
+
+def test_cross_is_saved_in_the_expiry_book(desk, tmp_path):
+    import json
+
+    polls = [_Dash(24520, 1000, 100, at(13, 46)), _Dash(24570, 1000, 100, at(13, 47)),
+             _Dash(24580, 700, 120, at(13, 48))]
+    for dash in polls:
+        desk.attach_expiry("NIFTY", dash, {"is_expiry": True, "score": 58}, dash.fetched_at)
+    book = json.loads((tmp_path / "NIFTY.json").read_text(encoding="utf-8"))
+    assert book["cross"]["score"] == 100
+    assert book["cross"]["cross_hhmm"] == "13:47"
+    assert book["cross"]["poll"] == "13:48"
+
+
+def test_sign_flip_without_confirmation_gets_no_grade(desk):
+    """Spot crosses K by 5 pts, inside the 10-pt margin. The flip is not a cross."""
+    polls = [_Dash(24520, 1000, 100, at(13, 46)), _Dash(24555, 1000, 100, at(13, 47)),
+             _Dash(24556, 1000, 100, at(13, 48))]
+    out = None
+    for dash in polls:
+        out = desk.attach_expiry("NIFTY", dash, {"is_expiry": True, "score": 40}, dash.fetched_at)
+    assert out["cross_state"] == "unconfirmed"
+    assert "cross_grade" not in out
+    assert "sustain_grade" not in out
+
+
+def test_cross_falls_back_to_premiums_with_fewer_than_two_spot_prints(desk):
+    # Call minus put: +10 then −15 at K. The latest sign change is down, read from premiums.
+    points = {
+        "09:20": {"call_ltp": 100.0, "put_ltp": 90.0},
+        "09:21": {"call_ltp": 80.0, "put_ltp": 95.0},
+    }
+    cross = desk._cross(points, 24550.0)
+    assert cross["state"] == "crossed"
+    assert cross["basis"] == "premium"
+    assert cross["direction"] == "down"
+
+
+def test_anchor_rows_are_three_even_when_they_share_a_strike(desk):
+    dash = _Dash(24520, 1000, 100, at(13, 50))
+    out = desk.attach_expiry("NIFTY", dash, {"is_expiry": True, "score": 30}, dash.fetched_at)
+    rows = out["anchor_rows"]
+    assert [r["label"] for r in rows] == ["ATM", "Parity", "Magnet"]
+    assert rows[0]["strike"] == 24500
+    assert rows[1]["strike"] == 24550
+    assert rows[1]["gap"] == 10.0
+    assert rows[2]["strike"] == 24500
+
+
+def test_other_indexes_stay_unlabeled(desk):
+    dash = _Dash(24520, 1000, 100, at(13, 50))
+    out = desk.attach_expiry(
+        "BANKNIFTY", dash, {"is_expiry": True, "score": 40}, dash.fetched_at,
+    )
+    assert out["study_gate"] == "unlabeled"
+    assert out["study_state"] is None
+    assert "Nifty" in out["study_action"]
+
+
+def test_non_expiry_writes_nothing(desk, tmp_path):
+    dash = _Dash(24520, 1000, 100, at(13, 50, day=2))
+    out = desk.attach_expiry("NIFTY", dash, {"is_expiry": False, "score": 20}, dash.fetched_at)
+    assert out["study_gate"] == "off"
+    assert list(Path(tmp_path).glob("*.json")) == []
+
+
+def test_blank_poll_holds_the_last_complete_read(desk):
+    dash = _Dash(24520, 1000, 100, at(14, 0))
+    first = desk.attach_expiry(
+        "NIFTY", dash, {"is_expiry": True, "score": 58, "description": "coiling"}, dash.fetched_at,
+    )
+    assert first["held"] is False
+    later = _Dash(24520, 1000, 100, at(14, 1))
+    held = desk.attach_expiry("NIFTY", later, {"is_expiry": True, "score": None}, later.fetched_at)
+    assert held["held"] is True
+    assert held["score"] == 58
+    assert held["age_s"] == 60
+    stale_at = _Dash(24520, 1000, 100, at(14, 3))
+    stale = desk.attach_expiry("NIFTY", stale_at, {"is_expiry": True, "score": None}, stale_at.fetched_at)
+    assert stale["stale"] is True
+    assert stale["score"] is None
+
+
+def test_expiry_tab_owns_the_blast_card():
+    html = Path("app/static/index.html").read_text(encoding="utf-8")
+    cockpit, _, expiry = html.partition('id="tab-expiry"')
+    assert 'id="tab-cockpit"' in cockpit
+    assert 'id="gamma-blast-card"' not in cockpit
+    assert 'id="crossover-watch"' not in cockpit
+    assert 'id="gamma-blast-card"' in expiry
+    assert 'id="crossover-watch"' in expiry
+    assert 'id="session-desk"' in cockpit
+    # Session map sits above Decisive GO on the cockpit (preview hierarchy).
+    assert cockpit.index('id="session-desk"') < cockpit.index('id="go-firing-lane"')
+
+
+def test_calendar_expiry_after_close_keeps_the_tab(desk):
+    """After 15:30 IST on an expiry Tuesday, location score returns is_expiry=False.
+    The desk must still mark the session as expiry so the Expiry tab stays live."""
+    dash = _Dash(24520, 1000, 100, at(16, 5))
+    out = desk.attach_expiry(
+        "NIFTY", dash, {"is_expiry": False, "score": 0, "state": "NO_TRIGGER"}, dash.fetched_at,
+    )
+    assert out["is_expiry"] is True
+    assert out["session_closed"] is True
+    assert out["expiry_stage"] == "afternoon"
+    assert out["frozen"] is True
+    assert len(out["ladder_rows"]) >= 3
+    assert any(r["role"] == "magnet" for r in out["ladder_rows"])
+
+
+def test_dhan_journal_fallback_for_premium_series(desk, tmp_path, monkeypatch):
+    """When the expiry book has fewer than two prints, premiums come from oi_strikes_dhan."""
+    import pandas as pd
+
+    dhan = tmp_path / "oi_strikes_dhan" / "NIFTY"
+    dhan.mkdir(parents=True)
+    pd.DataFrame([
+        {"time_ist": "14:00", "strike": 24500.0, "call_ltp": 40.0, "put_ltp": 20.0, "spot": 24510.0},
+        {"time_ist": "14:05", "strike": 24500.0, "call_ltp": 32.0, "put_ltp": 28.0, "spot": 24500.0},
+        {"time_ist": "14:10", "strike": 24500.0, "call_ltp": 22.0, "put_ltp": 40.0, "spot": 24490.0},
+    ]).to_csv(dhan / "2026-12-01.csv", index=False)
+    monkeypatch.setattr("app.timeseries.OISTRIKES_DHAN_DIR", tmp_path / "oi_strikes_dhan")
+    monkeypatch.setattr("app.timeseries.OISTRIKES_DIR", tmp_path / "oi_strikes")
+    series = desk._premium_series({}, "2026-12-01", "NIFTY", 24500.0, source="dhan")
+    assert len(series) == 3
+    assert series[0]["call_ltp"] == 40.0
+    assert series[-1]["put_ltp"] == 40.0
+
+
+def test_ladder_keeps_magnet_even_when_walls_are_blank(desk):
+    dash = _Dash(24520, 1000, 100, at(14, 0))
+    dash.levels.call_wall = 0
+    dash.levels.put_wall = 0
+    out = desk.attach_expiry("NIFTY", dash, {"is_expiry": True, "score": 20}, dash.fetched_at)
+    roles = [r["role"] for r in out["ladder_rows"]]
+    assert roles.count("magnet") == 1
+    assert roles.count("parity") == 1
+    assert roles.count("atm") == 1
+    blank_walls = [r for r in out["ladder_rows"] if r["role"] == "wall" and r["price"] is None]
+    assert len(blank_walls) == 2

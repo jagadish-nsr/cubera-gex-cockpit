@@ -461,6 +461,11 @@ def test_blast_signal_trusted_requires_components():
     }
     assert blast_signal_trusted(pin) is False
     assert blast_signal_trusted({**full, "sustain_grade": "FAKE-leaning (pin/cap)"}) is False
+    # Nifty study gate. Unknown state does not block. WATCH+ and FADE do.
+    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "WATCH+"}) is False
+    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "FADE"}) is False
+    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "LEAN"}) is True
+    assert blast_signal_trusted({**full, "study_gate": "unlabeled", "study_state": None}) is True
 
 
 def test_blast_pin_and_imminent_helpers():
@@ -507,6 +512,11 @@ def test_blast_pin_and_imminent_helpers():
     }
     assert blast_imminent_coil(imminent) is True
     assert blast_imminent_coil({**imminent, "pin_geometry": True}) is False
+    # Cover since the cross, not the 10-minute tape. Writers adding OI keep the heartbeat down.
+    assert blast_imminent_coil({**imminent, "cross_cover_frac": 0.06}) is False
+    assert blast_imminent_coil({**imminent, "cross_grade": "FAKE-leaning (writers defending K)"}) is False
+    # IMMINENT badge matches JS blastImminentCoil even if state string differs.
+    assert blast_imminent_coil({**imminent, "state": "IMMINENT", "badge": "GAMMA BLAST: IMMINENT"}) is True
     assert blast_imminent_coil({**imminent, "score": 42}) is False
 
 

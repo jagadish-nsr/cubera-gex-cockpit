@@ -1645,8 +1645,9 @@
     const rawState = String(gb.state || "").toUpperCase();
     const badge = String(gb.badge || "").toUpperCase();
     if (rawState !== "TRIGGERED" && !badge.includes(": ACTIVE")) return false;
-    const grade = String(gb.sustain_grade || "").toUpperCase();
+    const grade = String(gb.sustain_grade || gb.cross_grade || "").toUpperCase();
     if (grade.includes("FAKE")) return false;
+    if (!studyAllowsSiren(gb)) return false;
     if (gb.cover_known !== true && gb.cover_known !== 1 && gb.cover_known !== "1") return false;
     if (gb.primary_strike == null || gb.primary_strike === "") return false;
     if (gb.ignition_pts == null || gb.proximity_pts == null || gb.regime_pts == null) return false;
@@ -1666,11 +1667,30 @@
     if (!(score >= 50 && score < 60)) return false;
     const frac = Number(gb.cover_frac);
     if (!Number.isFinite(frac) || frac >= -0.05) return false;
+    const cross = Number(gb.cross_cover_frac);
+    if (Number.isFinite(cross) && cross > 0.05) return false;
+    const crossGrade = String(gb.cross_grade || "").toUpperCase();
+    if (crossGrade.includes("FAKE")) return false;
     return true;
+  }
+
+  function studyAllowsSiren(blast) {
+    // Nifty study gate only. unlabeled / off leave the location-score siren on today's rules.
+    const gb = blast || {};
+    if (String(gb.study_gate || "") !== "nifty") return true;
+    const state = gb.study_state;
+    if (state == null || state === "") return true;
+    const up = String(state).toUpperCase();
+    return up === "LEAN" || up === "RUN";
   }
 
   function syncGammaBlastAudio(blast, spot) {
     if (state.blastPreviewActive) return;
+    // Preview layout must never arm audio, even if a later poll carries a live blast.
+    if (_expiryPreviewOn) {
+      if (state.blastAudioMode) stopGammaBlastAudio();
+      return;
+    }
     if (!state.soundEnabled) {
       if (state.blastAudioMode) stopGammaBlastAudio();
       return;
@@ -1707,6 +1727,706 @@
       state.blastSpotSpikeEma *= 0.85;
     }
   }
+
+  let _expiryPreviewOn = false;
+  let _sessionDesk5dOn = false;
+  let _lastCockpitData = null;
+
+  function _expiryPreviewSample() {
+    return {
+      is_expiry: true,
+      preview: true,
+      expiry_stage: "afternoon",
+      frozen: true,
+      watching: false,
+      lot: 65,
+      step: 50,
+      score: 58,
+      state: "COILING",
+      badge: "PREVIEW · LOCATION SCORE 58 · COILING",
+      description: "13:00 clock. Side line under the verdict. Siren stays down while the study step is WATCH+. A FAKE grade from the cross keeps it silent.",
+      pin_flag: "UN-PINNED",
+      anchors: { atm: 24500, parity: 24550, magnet: 24450, hhmm: "13:45", manual: false },
+      ladder_rows: [
+        { price: 24600, label: "Call wall", mark: false, role: "wall" },
+        { price: 24550, label: "Study K · minimum |call − put|", mark: true, role: "parity" },
+        { price: 24524, label: "Spot now", mark: true, role: "spot" },
+        { price: 24500, label: "ATM frozen 13:45 · nearest spot", mark: true, role: "atm" },
+        { price: 24450, label: "Magnet", mark: false, role: "magnet" },
+        { price: 24400, label: "Put wall", mark: false, role: "wall" },
+      ],
+      anchor_rows: [
+        { label: "ATM", strike: 24500, call_ltp: 22, put_ltp: 44, gap: -22 },
+        { label: "Parity", strike: 24550, call_ltp: 14, put_ltp: 58, gap: -44 },
+        { label: "Magnet", strike: 24450, call_ltp: 72, put_ltp: 19, gap: 53 },
+      ],
+      cross_state: "confirmed",
+      cross_basis: "spot",
+      cross_grade: "TRUE-leaning (break sustaining)",
+      cross_score: 72,
+      cross_hhmm: "14:06",
+      cross_direction: "up",
+      cross_elapsed_min: 4,
+      ignition_clock: "fast",
+      cross_weights: { ignition: 41, thrust: 8, path: 23 },
+      age_s: 9,
+      premium_series_strike: 24500,
+      premium_series: [
+        { t: "13:45", call_ltp: 48, put_ltp: 18 },
+        { t: "13:55", call_ltp: 40, put_ltp: 26 },
+        { t: "14:05", call_ltp: 32, put_ltp: 31 },
+        { t: "14:06", call_ltp: 28, put_ltp: 36 },
+        { t: "14:11", call_ltp: 22, put_ltp: 44 },
+      ],
+      study_gate: "nifty",
+      study_state: "WATCH+",
+      study_rdelta: null,
+      study_move3: null,
+      study_action: "No entry yet. Trail 30. Flat 15:25. Nothing is staged.",
+    };
+  }
+
+  function _svgPremChart(series, preview) {
+    if (!series || series.length < 2) {
+      return `<div class="session-desk-sub">Waiting for at least two paired call/put prints.</div>`;
+    }
+    const w = 520, h = 156, padL = 36, padR = 14, padT = 14, padB = 24;
+    const iw = w - padL - padR, ih = h - padT - padB;
+    const vals = [];
+    series.forEach((p) => {
+      if (Number.isFinite(Number(p.call_ltp))) vals.push(Number(p.call_ltp));
+      if (Number.isFinite(Number(p.put_ltp))) vals.push(Number(p.put_ltp));
+    });
+    if (!vals.length) return `<div class="session-desk-sub">No valid premiums to plot.</div>`;
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    const span = hi - lo || 1;
+    const x = (i) => padL + (i / Math.max(1, series.length - 1)) * iw;
+    const y = (v) => padT + ((hi - Number(v)) / span) * ih;
+    const cPts = series.map((p, i) => `${x(i).toFixed(1)},${y(p.call_ltp).toFixed(1)}`).join(" ");
+    const pPts = series.map((p, i) => `${x(i).toFixed(1)},${y(p.put_ltp).toFixed(1)}`).join(" ");
+    const step = Math.max(1, Math.floor((series.length - 1) / 4));
+    const xTicks = [];
+    for (let i = 0; i < series.length; i += step) xTicks.push(i);
+    if (xTicks[xTicks.length - 1] !== series.length - 1) xTicks.push(series.length - 1);
+    const tickLabels = xTicks.map((i) =>
+      `<text x="${x(i).toFixed(1)}" y="${h - 6}" text-anchor="middle" fill="var(--ink-mute)" font-size="10" font-family="var(--mono)">${String(series[i].t || "")}</text>`
+    ).join("");
+    const yLabels = [hi, (hi + lo) / 2, lo].map((v, idx) => {
+      const yy = padT + (idx / 2) * ih;
+      return `<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${w - padR}" y2="${yy.toFixed(1)}" stroke="var(--line)" stroke-dasharray="2 3" />
+              <text x="${padL - 5}" y="${(yy + 3).toFixed(1)}" text-anchor="end" fill="var(--ink-mute)" font-size="10" font-family="var(--mono)">${v.toFixed(0)}</text>`;
+    }).join("");
+    const last = series[series.length - 1];
+    const stamp = preview ? `<span class="exp-preview-tag">PREVIEW</span>` : "";
+    const aria = `Call and put premium in points over time IST. Call ${Number(last.call_ltp).toFixed(1)}, put ${Number(last.put_ltp).toFixed(1)}.`;
+    return `
+      <div class="exp-chart-legend">
+        <span><i class="exp-dot-call"></i> Call ₹${Number(last.call_ltp).toFixed(1)}</span>
+        <span><i class="exp-dot-put"></i> Put ₹${Number(last.put_ltp).toFixed(1)}</span>
+        ${stamp}
+      </div>
+      <svg viewBox="0 0 ${w} ${h}" class="exp-svg" role="img" aria-label="${aria}">
+        ${yLabels}
+        <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${cPts}" />
+        <polyline fill="none" stroke="#f59e0b" stroke-width="2" points="${pPts}" />
+        ${tickLabels}
+      </svg>`;
+  }
+
+  window.toggleExpiryPreview = function (on) {
+    _expiryPreviewOn = typeof on === "boolean" ? on : !_expiryPreviewOn;
+    if (_expiryPreviewOn) {
+      try { stopGammaBlastAudio(); } catch (e) { /* ignore */ }
+    }
+    if (_lastCockpitData) renderExpiryDesk(_lastCockpitData);
+  };
+
+  window.toggleSessionDesk5d = function () {
+    _sessionDesk5dOn = !_sessionDesk5dOn;
+    if (_lastCockpitData) {
+      const desk = document.getElementById("session-desk-body");
+      if (desk) desk.innerHTML = sessionDeskHtml(_lastCockpitData.session_desk);
+    }
+  };
+
+  function renderExpiryDesk(data) {
+    _lastCockpitData = data;
+    const rawGb = (data && data.gamma_blast) || {};
+    const realExpiry = !!rawGb.is_expiry;
+    const preview = !realExpiry && _expiryPreviewOn;
+    const gb = preview ? _expiryPreviewSample() : rawGb;
+    const expiry = realExpiry || preview;
+    const sym = String((data && data.symbol) || state.symbol || "NIFTY").toUpperCase();
+    const esc = (s) => String(s == null ? "—" : s).replace(/</g, "&lt;");
+    const fmtPx = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? "—" : `₹${Number(v).toLocaleString("en-IN", { maximumFractionDigits: 1 })}`);
+    const fmtNum = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? "—" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 1 }));
+    const stamp = preview ? ` <span class="exp-preview-tag">PREVIEW</span>` : "";
+
+    const metaBar = document.getElementById("expiry-meta-bar");
+    if (metaBar) {
+      const nxt = rawGb.next_expiry && rawGb.next_expiry.label ? ` · next expiry ${rawGb.next_expiry.label}` : "";
+      const lotTxt = gb.lot ? ` · lot ${gb.lot}` : "";
+      const closedTxt = gb.session_closed ? " · session closed" : "";
+      metaBar.innerHTML = preview
+        ? `<span><b>NIFTY</b> · sample expiry Tuesday · lot 65 · 14:11 IST</span><span class="exp-preview-tag">PREVIEW · AUDIO OFF</span>`
+        : realExpiry
+          ? `<span><b>${esc(sym)}</b> · expiry session${lotTxt}${closedTxt} · ${gb.watching ? "before 13:45 freeze" : "afternoon desk"}</span>`
+          : `<span><b>${esc(sym)}</b> · not expiry${lotTxt}${nxt} · preview off</span>`;
+    }
+
+    const previewBanner = document.getElementById("expiry-preview-banner");
+    if (previewBanner) previewBanner.style.display = preview ? "flex" : "none";
+
+    const quiet = document.getElementById("expiry-quiet");
+    const live = document.getElementById("expiry-live");
+    const quietLine = document.getElementById("expiry-quiet-line");
+    const nextDateEl = document.getElementById("expiry-next-date");
+    if (quiet) quiet.style.display = expiry ? "none" : "block";
+    if (live) live.style.display = expiry ? "block" : "none";
+    if (nextDateEl) {
+      nextDateEl.textContent = (rawGb.next_expiry && rawGb.next_expiry.label) || "Next expiry";
+    }
+    if (quietLine && !expiry) {
+      const nxt = rawGb.next_expiry && rawGb.next_expiry.label ? ` until ${rawGb.next_expiry.label}` : "";
+      quietLine.textContent = `This tab stays quiet${nxt}. Preview layout draws the afternoon screen with a PREVIEW stamp on every row and does not arm audio.`;
+    }
+
+    // Cockpit links reflect real expiry only (never preview)
+    const link = document.getElementById("cockpit-expiry-link");
+    const struct = document.getElementById("book-structure-card");
+    const structLink = document.getElementById("book-structure-expiry-link");
+    if (link) link.style.display = realExpiry ? "flex" : "none";
+    if (struct) struct.style.display = realExpiry ? "none" : "block";
+    if (structLink) structLink.style.display = realExpiry ? "block" : "none";
+
+    // Ladder card (Morning vs Afternoon)
+    const ladderTitle = document.getElementById("expiry-ladder-title");
+    const ladderSub = document.getElementById("expiry-ladder-sub");
+    const ladderRowsEl = document.getElementById("expiry-ladder-rows");
+    const pinBadge = document.getElementById("expiry-pin-badge");
+    const freezeBtn = document.getElementById("expiry-freeze-btn");
+    const morning = expiry && !!gb.watching;
+
+    if (ladderTitle) {
+      ladderTitle.innerHTML = (morning ? "Watching" : "Three anchors, three prices") + stamp;
+    }
+    if (pinBadge) {
+      pinBadge.textContent = gb.pin_flag || (morning ? "Unfrozen" : "");
+      pinBadge.style.display = pinBadge.textContent ? "inline-block" : "none";
+    }
+    if (ladderSub) {
+      ladderSub.textContent = morning
+        ? "Before 13:45 nothing is frozen. Freeze now locks the current nearest strike and the magnet."
+        : `ATM, the parity strike, and the magnet are separate rows.${gb.pin_flag ? ` Max pain vs value area: ${gb.pin_flag}.` : ""}`;
+    }
+    if (ladderRowsEl) {
+      const lrows = gb.ladder_rows || [];
+      ladderRowsEl.innerHTML = lrows.length
+        ? lrows.map((r) => `
+            <div class="exp-ladder-row${r.mark ? " is-mark" : ""}">
+              <b>${fmtNum(r.price)}${stamp}</b>
+              <span>${esc(r.label)}</span>
+            </div>`).join("")
+        : `<div class="session-desk-sub">Waiting for live anchor strikes.</div>`;
+    }
+    if (freezeBtn) {
+      if (preview || gb.session_closed) {
+        freezeBtn.textContent = preview ? "Freeze now · preview" : "Freeze now · session closed";
+        freezeBtn.disabled = true;
+        freezeBtn.className = "btn btn-secondary";
+      } else if (gb.frozen) {
+        const hhmm = (gb.anchors && gb.anchors.hhmm) || "13:45";
+        freezeBtn.textContent = `Freeze now · already ${hhmm}`;
+        freezeBtn.disabled = true;
+        freezeBtn.className = "btn btn-secondary";
+      } else {
+        freezeBtn.textContent = "Freeze now";
+        freezeBtn.disabled = false;
+        freezeBtn.className = "btn btn-primary";
+      }
+    }
+
+    // Location score side card (hidden in morning watching? Keep visible in afternoon, dimmed in morning)
+    const card = document.getElementById("gamma-blast-card");
+    if (card) {
+      card.style.display = morning ? "none" : "flex";
+      if (expiry && (gb.stale || gb.expiry_desk_error || gb.blast_error)) {
+        card.style.borderLeftColor = "var(--warn)";
+      }
+      if (preview) {
+        const b = document.getElementById("gamma-blast-badge");
+        const d = document.getElementById("gamma-blast-desc");
+        const s = document.getElementById("gamma-blast-score");
+        if (b) b.textContent = gb.badge;
+        if (d) d.textContent = gb.description;
+        if (s) s.textContent = `${gb.score}/100`;
+      }
+      ["gb-preview-heartbeat", "gb-preview-siren", "gb-preview-stop"].forEach((id) => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = preview;
+      });
+    }
+
+    const clocks = document.getElementById("gamma-blast-clocks");
+    if (clocks) {
+      if (!expiry) {
+        clocks.textContent = "";
+      } else if (gb.expiry_desk_error || gb.blast_error) {
+        clocks.textContent = `Expiry desk error: ${gb.expiry_desk_error || gb.blast_error}. Not a fresh read.`;
+      } else if (gb.watching) {
+        clocks.textContent = "Watching. Anchors freeze at 13:45, or when you press Freeze now.";
+      } else if (gb.cross_state === "no_cross") {
+        clocks.textContent = "No cross yet. The location score is a separate clock.";
+      } else if (gb.cross_state === "unconfirmed") {
+        clocks.textContent = "Crossed, not yet confirmed (10 pts for 45 s). No crossover grade until it is.";
+      } else {
+        const bits = [];
+        if (gb.cross_score != null) {
+          const g = String(gb.cross_grade || "").toUpperCase();
+          const word = g.includes("TRUE") ? "TRUE" : g.includes("WEAK") ? "WEAK" : g.includes("FAKE") ? "FAKE" : "graded";
+          bits.push(`Crossover grade ${gb.cross_score}/100 · ${word}`);
+        }
+        if (gb.ignition_clock) bits.push(`Ignition ${gb.ignition_clock}`);
+        if (gb.pin_flag) bits.push(gb.pin_flag);
+        if (gb.ignition_notice) bits.push("Early ignition notice");
+        if (gb.session_closed) bits.push("Session closed");
+        else if (gb.held) bits.push(`Last complete read, ${gb.age_s}s old`);
+        else if (gb.stale) bits.push(`Stale, ${gb.age_s}s`);
+        clocks.textContent = bits.join(" · ");
+      }
+    }
+
+    // Hero stats (Morning: 2 stats; Afternoon: 3 stats)
+    const heroStats = document.getElementById("expiry-hero-stats");
+    if (heroStats) {
+      if (!expiry) {
+        heroStats.innerHTML = "";
+      } else if (morning) {
+        const crossLbl = gb.cross_state === "confirmed"
+          ? "Confirmed"
+          : gb.cross_state === "unconfirmed"
+            ? "Unconfirmed"
+            : "No cross";
+        heroStats.innerHTML = `
+          <div class="exp-stat"><small>Before the 13:45 freeze</small><b>Watching</b></div>
+          <div class="exp-stat"><small>Call vs put at the parity strike</small><b>${esc(crossLbl)}</b></div>`;
+      } else {
+        const gradeVal = gb.cross_score != null ? `${gb.cross_score}` : "—";
+        // Neutral grade words for the UI. Internal LEAN/RUN/FADE stay for the siren gate only.
+        let gradeLbl = "No confirmed cross";
+        if (gb.cross_grade) {
+          const g = String(gb.cross_grade).toUpperCase();
+          if (g.includes("TRUE")) gradeLbl = "TRUE, 0–100";
+          else if (g.includes("WEAK")) gradeLbl = "WEAK / unconfirmed, 0–100";
+          else if (g.includes("FAKE")) gradeLbl = "FAKE, 0–100";
+          else gradeLbl = "Grade, 0–100";
+        } else if (gb.cross_state === "unconfirmed") {
+          gradeLbl = "Unconfirmed (<10pt / 45s)";
+        }
+        const tone = gb.cross_score >= 60 ? " is-go" : gb.cross_score != null && gb.cross_score < 35 ? " is-stop" : "";
+        const clockVal = gb.cross_elapsed_min != null ? `${gb.cross_elapsed_min} min` : (gb.ignition_clock ? esc(gb.ignition_clock) : "—");
+        const clockLbl = gb.ignition_clock === "fast" ? "Fast TRUE" : gb.ignition_clock === "slow" ? "Slow TRUE" : "Ignition clock";
+        const ageVal = gb.session_closed ? "EOD" : (gb.age_s != null ? `${gb.age_s}s` : "Live");
+        heroStats.innerHTML = `
+          <div class="exp-stat${tone}"><small>${gradeLbl}${stamp}</small><b>${gradeVal}</b></div>
+          <div class="exp-stat"><small>${clockLbl}${stamp}</small><b>${clockVal}</b></div>
+          <div class="exp-stat"><small>Age of last read${stamp}</small><b>${esc(ageVal)}</b></div>`;
+      }
+    }
+
+    // Weight breakdown 3-bar chart (Afternoon when confirmed cross exists, or preview)
+    const wCard = document.getElementById("expiry-weights-card");
+    const wSub = document.getElementById("expiry-weights-sub");
+    const wBars = document.getElementById("expiry-weights-bars");
+    if (wCard && wBars) {
+      const w = gb.cross_weights;
+      if (!morning && w) {
+        wCard.style.display = "block";
+        if (wSub) {
+          wSub.innerHTML = `Ignition max 50, thrust max 20, path max 30.${gb.cross_hhmm ? ` From the ${esc(gb.cross_hhmm)} ${esc(gb.cross_direction || "")}-cross.` : ""}${stamp}`;
+        }
+        const items = [
+          { name: "Ignition 50", val: Number(w.ignition || 0), max: 50 },
+          { name: "Thrust 20", val: Number(w.thrust || 0), max: 20 },
+          { name: "Path 30", val: Number(w.path || 0), max: 30 },
+        ];
+        wBars.innerHTML = items.map((it) => {
+          const pct = Math.max(0, Math.min(100, (it.val / it.max) * 100));
+          return `
+            <div class="exp-w-row">
+              <span>${it.name}${stamp}</span>
+              <div class="exp-w-track"><div class="exp-w-fill" style="width:${pct.toFixed(1)}%"></div></div>
+              <b>${it.val.toFixed(0)} pts</b>
+            </div>`;
+        }).join("");
+      } else {
+        wCard.style.display = "none";
+      }
+    }
+
+    // Call/Put premium line chart + 3-row anchor table
+    const chartTitle = document.getElementById("expiry-chart-title");
+    const chartSub = document.getElementById("expiry-chart-sub");
+    const premChart = document.getElementById("expiry-prem-chart");
+    const crossBody = document.getElementById("crossover-watch-body");
+    if (chartTitle) {
+      const kLbl = gb.premium_series_strike ? ` ${fmtNum(gb.premium_series_strike)}` : "";
+      chartTitle.innerHTML = (morning
+        ? `Call and put at the live nearest strike${kLbl}`
+        : `Call and put at the frozen ATM${kLbl}`) + stamp;
+    }
+    if (chartSub) {
+      chartSub.textContent = morning
+        ? "Horizontal axis: time IST. Vertical axis: premium, points. With fewer than two spot prints, the cross is read from this pair."
+        : "Horizontal axis: time IST. Vertical axis: premium, points. By parity, call − put locates spot against the strike.";
+    }
+    if (premChart) {
+      premChart.innerHTML = _svgPremChart(gb.premium_series, preview);
+    }
+
+    const anchors = document.getElementById("expiry-anchors");
+    if (anchors) {
+      const rows = gb.anchor_rows || [];
+      if (!gb.frozen || !rows.length) {
+        anchors.innerHTML = `<div class="session-desk-sub">Anchors are not frozen.${stamp}</div>`;
+      } else {
+        const body = rows.map((r) => {
+          const gap = r.gap == null ? "—" : `${r.gap >= 0 ? "+" : ""}${r.gap}`;
+          return `<tr><td>${esc(r.label)}${stamp}</td><td>${fmtPx(r.strike)}</td><td>${fmtPx(r.call_ltp)}</td><td>${fmtPx(r.put_ltp)}</td><td>${esc(gap)}</td></tr>`;
+        }).join("");
+        const basis = gb.cross_basis === "premium"
+          ? "Cross read from premiums (fewer than two spot prints)."
+          : "Cross read from spot minus parity strike.";
+        anchors.innerHTML = `<table class="expiry-anchor-table"><thead><tr><th>Anchor</th><th>Strike</th><th>Call</th><th>Put</th><th>Call−Put</th></tr></thead><tbody>${body}</tbody></table><div class="session-desk-sub">${basis}</div>`;
+      }
+    }
+    // Own the crossover body so a later poll never reintroduces the legacy live-book block under a preview chart.
+    if (crossBody) {
+      if (!expiry) {
+        crossBody.textContent = "";
+      } else if (preview) {
+        crossBody.innerHTML = `<div class="session-desk-sub">Sample premiums only.${stamp} Live book lines are not shown under Preview.</div>`;
+      } else if ((gb.premium_series || []).length >= 2) {
+        const last = gb.premium_series[gb.premium_series.length - 1];
+        const gap = (last.call_ltp != null && last.put_ltp != null)
+          ? (Number(last.call_ltp) - Number(last.put_ltp))
+          : null;
+        const gapTxt = gap == null ? "—" : `${gap >= 0 ? "+" : ""}${gap.toFixed(2)}`;
+        crossBody.innerHTML = `<div class="session-desk-sub">Latest print at ${esc(gb.premium_series_strike)} · call ${esc(last.call_ltp)} / put ${esc(last.put_ltp)} · call−put ${esc(gapTxt)}. ${gap != null && gap < 0 ? "Put premium is above the call. By parity, spot is below this strike." : gap != null && gap > 0 ? "Call premium is above the put. By parity, spot is above this strike." : ""}</div>`;
+      } else {
+        crossBody.textContent = "Waiting for paired premiums.";
+      }
+    }
+
+    // Study model card with 5-step stepper (Afternoon only)
+    const studyCard = document.getElementById("expiry-study");
+    const studyTitle = document.getElementById("expiry-study-title");
+    const study = document.getElementById("expiry-study-body");
+    if (studyCard) studyCard.style.display = morning ? "none" : "block";
+    if (studyTitle) {
+      const parity = gb.anchors && gb.anchors.parity != null ? Number(gb.anchors.parity) : null;
+      const atm = gb.anchors && gb.anchors.atm != null ? Number(gb.anchors.atm) : null;
+      let kStr = "";
+      if (parity != null && atm != null && parity === atm) {
+        kStr = ` on ${fmtNum(parity)} (parity equals ATM)`;
+      } else if (parity != null) {
+        kStr = ` on ${fmtNum(parity)}, not on the ATM`;
+      }
+      studyTitle.innerHTML = `Study model${kStr} · experimental` + stamp;
+    }
+    if (study) {
+      if (!expiry) {
+        study.innerHTML = "";
+      } else if (gb.study_gate !== "nifty") {
+        study.innerHTML = `<div class="session-desk-sub">${esc(gb.study_action || "Study gate unlabeled for this index. Siren uses the location score and cover grade only.")}</div>`;
+      } else {
+        const st = String(gb.study_state || "WATCH").toUpperCase();
+        // Neutral stepper labels. Internal LEAN/RUN/FADE stay for the siren gate; the UI does not say lean/fade/run.
+        const steps = [
+          { id: "WATCH", label: "WATCH", on: st === "WATCH" },
+          { id: "WATCH+", label: "WATCH+", on: st === "WATCH+" },
+          { id: "15:00", label: "15:00", on: false },
+          { id: "HELD", label: "HELD", on: st === "LEAN" || st === "RUN" },
+          { id: "FAILED", label: "FAILED", on: st === "FADE" },
+        ];
+        const paperCell = st === "LEAN" || st === "RUN"
+          ? "Paper ENTER"
+          : st === "FADE"
+            ? "Paper flat"
+            : "No entry";
+        const stepper = `<div class="exp-stepper">${steps.map((s) =>
+          `<div class="exp-step${s.on ? " is-active" : ""}">${s.label}${stamp}</div>`
+        ).join("")}</div>`;
+        study.innerHTML = `
+          ${stepper}
+          <div class="expiry-study-grid">
+            <div class="expiry-study-cell"><small>Realized delta, 10-min OLS</small><b>${gb.study_rdelta == null ? "—" : esc(gb.study_rdelta)}</b></div>
+            <div class="expiry-study-cell"><small>Points since 15:00</small><b>${gb.study_move3 == null ? "—" : esc(gb.study_move3)}</b></div>
+            <div class="expiry-study-cell"><small>Paper · trail 30 · flat 15:25</small><b>${esc(paperCell)}</b></div>
+          </div>
+          <div class="session-desk-sub">${esc(gb.study_action || "Waiting for three minute prints at the parity strike.")}</div>`;
+      }
+    }
+
+    const meta = document.getElementById("session-desk-meta");
+    const sd = data && data.session_desk;
+    if (meta) {
+      meta.textContent = sd && !sd.error
+        ? `Lot ${sd.lot} · Step ${sd.step} · ${sd.sign || "short_call_short_put"}${sd.is_expiry ? " · Expiry day (15m/5m dimmed)" : ""}`
+        : "";
+    }
+    const desk = document.getElementById("session-desk-body");
+    if (desk) desk.innerHTML = sessionDeskHtml(sd);
+  }
+
+  function sessionDeskHtml(desk) {
+    if (!desk) return `<div class="session-desk-sub">Session strip unavailable.</div>`;
+    const esc = (s) => String(s == null ? "—" : s).replace(/</g, "&lt;");
+    const fmt = (v) => (v == null || !Number.isFinite(Number(v)) ? "—" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 1 }));
+    if (desk.error) return `<div class="session-desk-sub" style="color:var(--warn)">Session map unavailable: ${esc(desk.error)}. Not a fresh read.</div>`;
+    const lv = desk.levels || {};
+    const va = desk.value || {};
+    const bm = desk.big_money || {};
+    const fl = desk.flow || {};
+    const fut = desk.futures || {};
+
+    // 1. Big-money profile card (dominant futures contract, single prints >= ₹1 cr, bursts stay out)
+    let bmHtml = "";
+    if (!bm.waiting && bm.heaviest) {
+      const hv = bm.heaviest;
+      const tot = Number(hv.total || 0) || 1;
+      const bPct = (Number(hv.buy || 0) / tot) * 100;
+      const sPct = (Number(hv.sell || 0) / tot) * 100;
+      const mPct = Math.max(0, 100 - bPct - sPct);
+      const spEq = hv.spot_equiv != null ? ` · spot-equivalent ${fmt(hv.spot_equiv)}` : "";
+      const binsRow = (bm.top_bins || []).map((b) =>
+        `<span class="sd-bm-bin">${fmt(b.price)} · ₹${fmt(b.total)} cr</span>`
+      ).join("");
+      bmHtml = `
+        <div class="session-desk-panel sd-bm-card">
+          <div class="session-desk-panel-label">
+            <span>Big-money profile</span>
+            <span>${esc(bm.expiry || "Dominant future")} · ${esc(bm.step || 25)}-pt bins · ${esc(bm.n_print || 0)} prints (₹${fmt(bm.sum_cr)} cr)</span>
+          </div>
+          <div class="sd-bm-head">
+            <span>Heaviest bin <b>${fmt(hv.price)}</b> futures${spEq}</span>
+            <span>Buy ${fmt(hv.buy)} · Sell ${fmt(hv.sell)} · Mid ${fmt(hv.mid)} cr</span>
+          </div>
+          <div class="sd-bm-bar" title="Buy / Sell / Mid notional share in heaviest bin">
+            <div class="sd-bm-buy" style="width:${bPct.toFixed(1)}%"></div>
+            <div class="sd-bm-sell" style="width:${sPct.toFixed(1)}%"></div>
+            <div class="sd-bm-mid" style="width:${mPct.toFixed(1)}%"></div>
+          </div>
+          <div class="sd-bm-bins">${binsRow}</div>
+          <div class="session-desk-sub">Single prints, ₹1 crore floor, dominant contract only.${bm.basis != null ? ` Futures basis ${bm.basis >= 0 ? "+" : ""}${bm.basis} pts.` : ""} Bursts stay out.</div>
+        </div>`;
+    } else {
+      bmHtml = `
+        <div class="session-desk-panel sd-bm-card">
+          <div class="session-desk-panel-label"><span>Big-money profile</span><span>${esc(bm.step || 25)}-pt bins</span></div>
+          <div class="session-desk-sub">No dominant-contract prints ≥ ₹1 crore recorded yet for this session. Bursts stay out.</div>
+        </div>`;
+    }
+
+    // 2. Three-column shared-axis Value map (Minutes at price + Today's candle + Book levels rail)
+    let vmapHtml = "";
+    if (va.waiting) {
+      vmapHtml = `
+        <div class="session-desk-panel">
+          <div class="session-desk-panel-label"><span>Value map (TPO)</span><span>${va.n_bars || 0}/30 bars</span></div>
+          <div class="session-desk-sub">Under 30 one-minute bars this map waits (${va.n_bars || 0}/30).</div>
+        </div>`;
+    } else {
+      const bins = va.bins || [];
+      const maxMin = Math.max(1, ...bins.map((b) => Number(b.minutes || 0)));
+      const priorPoc = va.prior && va.prior.poc != null ? Number(va.prior.poc) : null;
+      const spotPx = Number(va.live_spot || va.close || 0);
+      const pocPx = Number(va.poc || 0);
+      const valPx = Number(va.val || 0);
+      const vahPx = Number(va.vah || 0);
+      const tpoRows = bins.map((b) => {
+        const inVa = b.hi >= valPx && b.lo <= vahPx;
+        const isSpot = spotPx >= b.lo && spotPx <= b.hi;
+        const isPoc = pocPx >= b.lo && pocPx <= b.hi;
+        const isPrior = priorPoc != null && priorPoc >= b.lo && priorPoc <= b.hi;
+        const role = isSpot ? "spot" : isPoc ? "poc" : isPrior ? "prior" : inVa ? "value" : "outside";
+        const tags = [];
+        if (isSpot) tags.push("Spot");
+        if (isPoc) tags.push("POC");
+        if (isPrior) tags.push("Prior POC");
+        const w = Math.max(3, (Number(b.minutes || 0) / maxMin) * 100);
+        return `
+          <div class="sd-tpo-row">
+            <span class="sd-tpo-px">${fmt(b.price)}</span>
+            <div class="sd-tpo-track"><div class="sd-tpo-fill is-${role}" style="width:${w.toFixed(1)}%"></div></div>
+            <span class="sd-tpo-lbl" title="${b.minutes}m${tags.length ? ` · ${tags.join(" · ")}` : ""}">${b.minutes}m${tags.length ? ` · ${tags.join(" · ")}` : ""}</span>
+          </div>`;
+      }).join("");
+
+      // Today's vertical candle on the same hi..lo price range
+      const hi = Number(va.high || 0), lo = Number(va.low || 0);
+      const op = Number(va.open || lo), cl = Number(va.close || spotPx || op);
+      const span = hi - lo || 1;
+      const cH = 164;
+      const cy = (px) => Math.max(0, Math.min(cH, ((hi - Number(px)) / span) * cH));
+      const bTop = Math.min(cy(op), cy(cl));
+      const bH = Math.max(6, Math.abs(cy(op) - cy(cl)));
+      const up = cl >= op;
+      const offItems = (va.off_scale || []).map((o) =>
+        `<div class="sd-off-scale"><b>${fmt(o.price)}</b> ${esc(o.label)} off scale</div>`
+      ).join("");
+
+      const bl = va.book_levels || {};
+      const railList = [
+        { name: "Call wall", px: bl.call_wall },
+        { name: "Resistance, OI-weighted", px: bl.resistance_w != null ? bl.resistance_w : lv.resistance_w },
+        { name: "Magnet", px: bl.magnet },
+        { name: "Flip", px: bl.flip },
+        { name: "Max pain", px: bl.max_pain },
+        { name: "Support, OI-weighted", px: bl.support_w != null ? bl.support_w : lv.support_w },
+        { name: "Put wall", px: bl.put_wall },
+      ].map((r) => `
+        <div class="sd-rail-row">
+          <span>${r.name}</span>
+          <b>${r.px != null && Number(r.px) > 0 ? fmt(r.px) : "—"}</b>
+        </div>`).join("");
+
+      const priorTxt = va.prior ? `Prior value (${esc(va.prior.day)}): ${fmt(va.prior.val)}–${fmt(va.prior.vah)} (POC ${fmt(va.prior.poc)}).` : "";
+      const weekTxt = _sessionDesk5dOn && va.weekly
+        ? ` 5-day composite: ${fmt(va.weekly.val)}–${fmt(va.weekly.vah)} (POC ${fmt(va.weekly.poc)}).`
+        : "";
+
+      vmapHtml = `
+        <div class="sd-vmap-grid">
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label">
+              <span>Minutes at each price (TPO)</span>
+              <span>${va.n_bars || 0} bars · ${esc(va.bin_pts || 5)}-pt bins</span>
+            </div>
+            <div class="session-desk-kpis">
+              <span>VAL <b>${fmt(va.val)}</b></span>
+              <span>POC <b>${fmt(va.poc)}</b></span>
+              <span>VAH <b>${fmt(va.vah)}</b></span>
+            </div>
+            <div class="sd-tpo-list">${tpoRows || `<div class="session-desk-sub">No histogram bins.</div>`}</div>
+            <div class="session-desk-sub" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+              <span>${esc(va.shape)} · time-at-POC ${esc(va.concentration)}</span>
+              ${va.weekly ? `<button type="button" class="btn btn-secondary sd-5d-btn" onclick="window.toggleSessionDesk5d()">5-day overlay: ${_sessionDesk5dOn ? "ON" : "OFF"}</button>` : ""}
+            </div>
+          </div>
+          <div class="session-desk-panel sd-candle-panel">
+            <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+            <div class="session-desk-sub">Open ${fmt(op)} · Close ${fmt(cl)}</div>
+            <div class="sd-candle-stage" style="height:${cH}px">
+              <div class="sd-candle-wick" style="top:${cy(hi).toFixed(1)}px;height:${Math.max(2, cy(lo) - cy(hi)).toFixed(1)}px"></div>
+              <div class="sd-candle-body ${up ? "is-up" : "is-down"}" style="top:${bTop.toFixed(1)}px;height:${bH.toFixed(1)}px"></div>
+            </div>
+            <div class="session-desk-sub" style="font-family:var(--mono)">H ${fmt(hi)} · L ${fmt(lo)}</div>
+            ${offItems}
+          </div>
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
+            <div class="sd-rail-list">${railList}</div>
+            <div class="session-desk-sub" style="margin-top:6px">
+              Top put OI ${fmt(lv.support_top)} · Top call OI ${fmt(lv.resistance_top)}. ${priorTxt}${weekTxt}${bl.expired_note ? " Near-expiry walls that print as zero are shown as —." : ""}
+            </div>
+            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC · purple prior POC · light blue value area.</div>
+          </div>
+        </div>`;
+    }
+
+    // 3. Flow bars (Rupees added, nearest expiry) + Futures 2x2 board & 5 window tiles
+    let flowHtml = "";
+    if (fl.waiting || !(fl.windows || []).length) {
+      flowHtml = `<div class="session-desk-sub">Waiting for two intraday per-strike OI snapshots.</div>`;
+    } else {
+      const maxCr = Math.max(0.1, ...(fl.windows || []).map((w) => Number(w.cr || 0)));
+      const bars = (fl.windows || []).map((w) => {
+        const pct = Math.max(2, (Number(w.cr || 0) / maxCr) * 100);
+        const unit = w.unit === "inr" ? " cr" : " lots";
+        return `
+          <div class="sd-flow-row${w.dim ? " is-dimmed" : ""}">
+            <span class="sd-flow-win">${esc(w.name)}</span>
+            <div class="sd-flow-track"><div class="sd-flow-fill" style="width:${pct.toFixed(1)}%"></div></div>
+            <span class="sd-flow-val">${fmt(w.cr)}${unit} · ${esc(w.label)}${w.dim ? " · dim" : ""}</span>
+          </div>`;
+      }).join("");
+      const dl = fl.day_leader;
+      const kindWord = dl && dl.kind === "write" ? "writing" : dl && dl.kind === "long" ? "buying" : (dl && dl.kind);
+      const leaderTxt = dl
+        ? `Day leader: ${fmt(dl.strike)} ${esc(dl.side)}-${esc(kindWord)} (${dl.unit === "inr" ? `₹${fmt(dl.cr)} cr` : `${fmt(dl.cr)} lots`} since open).`
+        : "No single dominant strike since open.";
+      flowHtml = `<div class="sd-flow-list">${bars}</div><div class="session-desk-sub" style="margin-top:6px">${leaderTxt}</div>`;
+    }
+
+    let futHtml = "";
+    if (fut.waiting || !(fut.windows || []).length) {
+      futHtml = `<div class="session-desk-sub">Waiting for a second intraday futures snapshot.</div>`;
+    } else {
+      const qNorm = String(fut.quadrant || "").toLowerCase();
+      const quads = [
+        { key: "long build-up", title: "Long Build-Up", sub: "Price up, OI up" },
+        { key: "short covering", title: "Short Covering", sub: "Price up, OI down" },
+        { key: "short build-up", title: "Short Build-Up", sub: "Price down, OI up" },
+        { key: "long unwinding", title: "Long Unwinding", sub: "Price down, OI down" },
+      ];
+      const qGrid = `<div class="sd-quad-grid">${quads.map((q) =>
+        `<div class="sd-quad-cell${qNorm === q.key ? " is-active" : ""}"><b>${q.title}</b><small>${q.sub}</small></div>`
+      ).join("")}</div>`;
+      const tiles = `<div class="sd-ftiles-grid">${(fut.windows || []).map((w) => {
+        const dp = w.dprice == null ? "—" : `${w.dprice >= 0 ? "+" : ""}${w.dprice}`;
+        const doi = w.doi_pct != null
+          ? `${w.doi_pct >= 0 ? "+" : ""}${w.doi_pct}%`
+          : (w.doi == null ? "—" : `${w.doi >= 0 ? "+" : ""}${fmt(w.doi)}`);
+        const turn = w.turnover_pct != null ? `Turn ${w.turnover_pct}%` : "";
+        return `
+          <div class="sd-ftile${w.dim ? " is-dimmed" : ""}">
+            <b>${esc(w.name)}</b>
+            <span>${esc(w.label)}</span>
+            <small>${esc(dp)} · OI ${esc(doi)}</small>
+            <small>${esc(turn)}${w.dim ? " · dim" : ""}</small>
+          </div>`;
+      }).join("")}</div>`;
+      futHtml = qGrid + tiles;
+    }
+
+    return `
+      <div class="sd-stack">
+        ${bmHtml}
+        ${vmapHtml}
+        <div class="sd-ff-grid">
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Rupees added, nearest expiry</span><span>Additions only · ≥20% share</span></div>
+            ${flowHtml}
+          </div>
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Futures, aggregate OI</span><span>Near px · All serial OI</span></div>
+            ${futHtml}
+          </div>
+        </div>
+      </div>
+      <div class="session-desk-foot">Map of big-money prints, time, standing OI, flow, and futures inventory · Sign model: ${esc(desk.sign || "short_call_short_put")} · Not a forecast.</div>`;
+  }
+
+  window.freezeExpiryAnchors = async function () {
+    const sym = (state.symbol || "NIFTY").toUpperCase();
+    try {
+      const res = await fetch(`/api/expiry/freeze?symbol=${encodeURIComponent(sym)}`, { method: "POST" });
+      const body = await res.json();
+      if (!body.ok) {
+        const msg = body.error === "not_expiry"
+          ? "Freeze is for expiry sessions only. Nothing was written."
+          : "Freeze did not lock. The chain is unavailable.";
+        showToast(msg, "!");
+        return;
+      }
+      showToast("Anchors frozen. Nothing was sent.", "•");
+      if (typeof loadCockpit === "function") loadCockpit();
+    } catch (e) {
+      showToast("Freeze did not lock.", "!");
+    }
+  };
 
   window.stopGammaBlastPreview = function () {
     _endBlastPreview();
@@ -4677,19 +5397,26 @@
       // Live gamma-blast audio: coiling heartbeat / active siren
       if (data.gamma_blast) {
         syncGammaBlastAudio(data.gamma_blast, data.spot != null ? data.spot : state.spot);
+        const gb = data.gamma_blast;
+        // Same study gate as the siren. Preview never arms. FAKE / WATCH+ stay quiet.
+        if (
+          gb.ignition_notice
+          && gb.ignition_key
+          && state.ignitionHeard !== gb.ignition_key
+          && !_expiryPreviewOn
+          && studyAllowsSiren(gb)
+          && !String(gb.cross_grade || gb.sustain_grade || "").toUpperCase().includes("FAKE")
+        ) {
+          state.ignitionHeard = gb.ignition_key;
+          if (state.blastAudioMode !== "active" && state.soundEnabled) {
+            startGammaBlastHeartbeat({ durationMs: 6000 });
+          }
+        }
       }
-
-      const crossBody = document.getElementById("crossover-watch-body");
-      if (crossBody) {
-        const anchors = (data.crossover_watch && data.crossover_watch.anchors) || [];
-        crossBody.innerHTML = anchors.length
-          ? anchors.map((a) => {
-            const strike = a.strike == null ? "—" : `₹${Number(a.strike).toLocaleString("en-IN")}`;
-            const prem = (a.call == null || a.put == null) ? "" : ` · call ${a.call} / put ${a.put}`;
-            return `<div style="margin-bottom:6px"><b>${a.name} ${strike}</b>${prem}<div style="color:var(--ink-mute)">${a.location}</div></div>`;
-          }).join("")
-          : "No paired premiums on this read.";
-      }
+      renderExpiryDesk(data);
+      // Crossover watch body is owned by renderExpiryDesk (Expiry tab). Do not overwrite
+      // it with the legacy cockpit crossover_watch block — that mixed sample preview with
+      // the live book and duplicated the new chart card.
       const magnetBody = document.getElementById("magnet-path-body");
       if (magnetBody) {
         const path = data.magnet_path || [];
@@ -10945,6 +11672,7 @@
       const hash = window.location.hash.replace("#", "").trim();
       const tabMap = {
         "cockpit": "tab-cockpit",
+        "expiry": "tab-expiry",
         "target-engine": "tab-target-engine",
         "target": "tab-target-engine",
         "recommendations": "tab-recommendations",
@@ -11365,6 +12093,7 @@
   function refreshActiveTab() {
     switch (state.activeTab) {
       case "tab-cockpit":
+      case "tab-expiry":
         loadCockpit();
         break;
       case "tab-target-engine":
@@ -11606,7 +12335,7 @@
       if (!shouldSkipStatusPoll()) loadStatus();
     }, 5000);
     setInterval(() => {
-      if (state.activeTab === "tab-cockpit" && !shouldSkipVisualPoll("cockpit", 60000)) {
+      if ((state.activeTab === "tab-cockpit" || state.activeTab === "tab-expiry") && !shouldSkipVisualPoll("cockpit", 60000)) {
         loadCockpit();
       }
     }, 20000);
