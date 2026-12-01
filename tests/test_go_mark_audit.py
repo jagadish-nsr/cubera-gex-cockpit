@@ -177,3 +177,92 @@ def test_refresh_holds_single_tick_spike_without_writing_mark(ge, monkeypatch):
     ).fetchall()]
     conn.close()
     assert src == ["held_jump"]  # held and visible in the audit trail
+
+
+# --- 02-Dec: Bugbot mark-refresh guards -------------------------------------
+
+def test_chain_source_next_uses_second_expiry_in_same_frame():
+    import web_server as ws
+
+    src, resolved = ws._chain_source_for_leg(_chain(), "next", next_df=None)
+    assert resolved == "2026-11-24"
+    px, used = ws._chain_leg_row(src, 25500.0, "CE", expiry=resolved)
+    assert px == 191.7
+    assert used == "2026-11-24"
+
+
+def test_chain_source_next_uses_dedicated_next_df():
+    import web_server as ws
+    import pandas as pd
+
+    next_df = pd.DataFrame([
+        {"expiry": "2026-11-24", "strike": 25500.0, "type": "C", "mid": 191.7},
+    ])
+    src, resolved = ws._chain_source_for_leg(_chain(), "next", next_df=next_df)
+    assert src is next_df
+    px, used = ws._chain_leg_row(src, 25500.0, "CE", expiry=resolved)
+    assert px == 191.7
+
+
+def test_refresh_calendar_marks_near_and_next_separately(ge, monkeypatch):
+    import config
+    import web_server as ws
+
+    decision = {
+        "contracts": [
+            {"action": "SELL", "opt_type": "CE", "strike": 25500.0, "expiry": "near"},
+            {"action": "BUY", "opt_type": "CE", "strike": 25500.0, "expiry": "next"},
+        ],
+    }
+    monkeypatch.setattr(config, "is_market_open", lambda: True)
+    monkeypatch.setattr(ge, "list_open", lambda sym, include_decision=True: [
+        {"decision_id": "dec-cal", "decision": decision, "mark_premium": None},
+    ])
+    marks = []
+    monkeypatch.setattr(
+        ge, "mark_open",
+        lambda decision_id, **kw: marks.append(kw["mark_premium"]) or {"decision_id": decision_id},
+    )
+    async def _no_next(*_a, **_k):
+        raise RuntimeError("no next-week dash — use same-frame second expiry")
+
+    monkeypatch.setattr(ws, "_aload_active_dashboard", _no_next)
+
+    class _Dash:
+        contracts = _chain()
+        levels = type("L", (), {"spot": 25413.0})()
+
+    assert asyncio.run(ws._go_refresh_open_marks("NIFTY", _Dash())) == 1
+    # sell front 28.5 − buy next 191.7 = −163.2
+    assert marks == [-163.2]
+
+
+def test_refresh_holds_partial_leg_book(ge, monkeypatch):
+    import config
+    import web_server as ws
+
+    decision = {
+        "contracts": [
+            {"action": "SELL", "opt_type": "CE", "strike": 25500.0, "expiry": ""},
+            {"action": "SELL", "opt_type": "PE", "strike": 25000.0, "expiry": ""},  # missing from chain
+        ],
+    }
+    monkeypatch.setattr(config, "is_market_open", lambda: True)
+    monkeypatch.setattr(ge, "list_open", lambda sym, include_decision=True: [
+        {"decision_id": "dec-part", "decision": decision, "mark_premium": 30.0},
+    ])
+    marks = []
+    monkeypatch.setattr(ge, "mark_open", lambda decision_id, **kw: marks.append(kw) or {})
+
+    class _Dash:
+        contracts = _chain()
+        levels = type("L", (), {"spot": 25413.0})()
+
+    assert asyncio.run(ws._go_refresh_open_marks("NIFTY", _Dash())) == 0
+    assert marks == []
+    conn = ge._conn()
+    src = conn.execute(
+        "SELECT source FROM go_mark_audit WHERE decision_id='dec-part'"
+    ).fetchone()
+    conn.close()
+    assert src[0] == "held_partial"

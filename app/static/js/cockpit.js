@@ -29,7 +29,11 @@
     goDelta: parseFloat(localStorage.getItem("cubera_go_delta") || "0.50"),
     lastGoDecision: null,
     goWhyOpen: false,
+    goMoreOpen: false,
+    goDigestSummary: "15m…",
+    goDigestBitesHtml: "",
     goDeskWhyOpen: {},
+    goDeskMoreOpen: {},
     goDeskItems: [],
     headerExecRich: false,
     tapeLatch: null,
@@ -1891,14 +1895,6 @@
       const nxt = rawGb.next_expiry && rawGb.next_expiry.label ? ` until ${rawGb.next_expiry.label}` : "";
       quietLine.textContent = `This tab stays quiet${nxt}. Preview layout draws the afternoon screen with a PREVIEW stamp on every row and does not arm audio.`;
     }
-
-    // Cockpit links reflect real expiry only (never preview)
-    const link = document.getElementById("cockpit-expiry-link");
-    const struct = document.getElementById("book-structure-card");
-    const structLink = document.getElementById("book-structure-expiry-link");
-    if (link) link.style.display = realExpiry ? "flex" : "none";
-    if (struct) struct.style.display = realExpiry ? "none" : "block";
-    if (structLink) structLink.style.display = realExpiry ? "block" : "none";
 
     // Ladder card (Morning vs Afternoon)
     const ladderTitle = document.getElementById("expiry-ladder-title");
@@ -4257,9 +4253,11 @@
     const card = document.getElementById("go-primary-card");
     if (!strip || !card || !decision) return;
 
-    // Preserve Why pack open across coalesced GO refreshes (innerHTML wipe).
+    // Preserve collapsed sections across coalesced GO refreshes (innerHTML wipe).
     const prevWhy = card.querySelector("details.go-why");
     if (prevWhy) state.goWhyOpen = !!prevWhy.open;
+    const prevMore = card.querySelector("details.go-more");
+    if (prevMore) state.goMoreOpen = !!prevMore.open;
 
     const st = decision.state || "HOLD";
     strip.className = "go-posture-strip go-state-" + String(st).toLowerCase();
@@ -4279,25 +4277,31 @@
     }
 
     const legs = decision.contracts || [];
-    const legsHtml = legs.length
-      ? `<table class="go-legs"><thead><tr><th>Action</th><th>Type</th><th>Strike</th><th>Exp</th><th>LTP</th><th>Δ</th></tr></thead><tbody>${
-          legs.map((L) => `<tr><td>${L.action}</td><td>${L.opt_type}</td><td>${L.strike}</td><td>${L.expiry || "—"}</td><td>${L.ltp != null ? "₹" + Number(L.ltp).toFixed(1) : "—"}</td><td>${L.delta_target != null ? Number(L.delta_target).toFixed(2) : "—"}</td></tr>`).join("")
-        }</tbody></table>`
-      : `<div class="go-muted">No contracts — HOLD.</div>`;
+    const strikeLine = legs.length
+      ? legs.map((L) =>
+          `${L.action || ""} ${L.opt_type || L.type || ""} ${L.strike}`
+          + (L.expiry ? ` (${L.expiry})` : "")
+        ).join(" · ").replace(/\s+/g, " ").trim()
+      : "—";
+    const legsDetail = legs.length
+      ? legs.map((L) =>
+          `${L.action} ${L.opt_type} ${L.strike}`
+          + (L.expiry ? ` (${L.expiry})` : "")
+          + (L.ltp != null ? ` @₹${Number(L.ltp).toFixed(1)}` : "")
+          + (L.delta_target != null ? ` δ${Number(L.delta_target).toFixed(2)}` : "")
+        ).join(" · ")
+      : "No contracts";
 
     const risk = decision.risk || {};
     const tgt = decision.targets || {};
     const inval = decision.invalidation || {};
-    const goT1 = (tgt.t1 != null && Number(tgt.t1) > 0)
-      ? ("₹" + Number(tgt.t1).toFixed(1))
-      : (tgt.spot_t1 != null && Number(tgt.spot_t1) > 0
-        ? ("spot " + Number(tgt.spot_t1).toFixed(0))
-        : "—");
-    const goT2 = (tgt.t2 != null && Number(tgt.t2) > 0)
-      ? ("₹" + Number(tgt.t2).toFixed(1))
-      : (tgt.spot_t2 != null && Number(tgt.spot_t2) > 0
-        ? ("spot " + Number(tgt.spot_t2).toFixed(0))
-        : "—");
+    const fmtPrem = (v) => (v != null && Number(v) > 0) ? ("₹" + Number(v).toFixed(1)) : null;
+    const fmtSpot = (v) => (v != null && Number(v) > 0) ? ("spot " + Number(v).toFixed(0)) : null;
+    const goT1 = fmtPrem(tgt.t1) || fmtSpot(tgt.spot_t1) || "—";
+    const goT2 = fmtPrem(tgt.t2) || fmtSpot(tgt.spot_t2) || "—";
+    const goSl = fmtPrem(tgt.sl) || fmtSpot(tgt.spot_sl)
+      || (inval.spot_level != null ? ("spot " + Number(inval.spot_level).toFixed(0)) : "—");
+    const trailLabel = tgt.trail_rule || "—";
     const evidence = decision.evidence || [];
     const whyRows = evidence.map((e) => {
       const ok = e.pass ? `<span class="go-pass">PASS</span>` : `<span class="go-fail">FAIL</span>`;
@@ -4305,10 +4309,13 @@
       return `<tr><td>${e.label || e.factor}</td><td>${val}</td><td>${e.threshold || ""}</td><td>${ok}</td><td>${e.source_ref || ""}</td></tr>`;
     }).join("");
 
-    const soft = (decision.soft_flags || []).length
-      ? `<div class="go-muted">Soft flags: ${(decision.soft_flags || []).join(", ")}</div>` : "";
-    const hard = (decision.hard_blocks || []).length
-      ? `<div class="go-muted">Hard blocks: ${(decision.hard_blocks || []).join(", ")}</div>` : "";
+    const flagBits = [];
+    if ((decision.hard_blocks || []).length) {
+      flagBits.push(`<span class="go-flag is-hard">${(decision.hard_blocks || []).join(", ")}</span>`);
+    }
+    if ((decision.soft_flags || []).length) {
+      flagBits.push(`<span class="go-flag">${(decision.soft_flags || []).join(", ")}</span>`);
+    }
 
     const creditLabel = risk.credit_or_debit == null ? "—"
       : (Number(risk.credit_or_debit) >= 0
@@ -4325,39 +4332,71 @@
       : (risk.margin_est_inr != null ? "marg ₹" + Number(risk.margin_est_inr).toLocaleString("en-IN") : "—");
     const maxProfitLabel = risk.max_profit_inr != null
       ? "₹" + Number(risk.max_profit_inr).toLocaleString("en-IN") : "—";
+    const spotInval = inval.spot_level != null ? Number(inval.spot_level).toFixed(0) : "—";
 
     card.innerHTML = `
-      <div class="go-card-head">
-        <span class="go-card-title">${st} · ${decision.strategy_key || "GO"}</span>
-        <span class="go-enter-badge">${decision.enter_rule || ""} · size ${decision.size_tier || ""}</span>
+      <div class="go-blotter">
+        <div class="go-blotter-top">
+          <span class="go-card-title">${decision.mode || "—"}</span>
+          <span class="go-enter-badge">${decision.strategy_key || "GO"}</span>
+          <div class="go-kv-row">
+            <span class="go-kv"><i>Strike</i><b>${strikeLine}</b></span>
+            <span class="go-kv"><i>Tgt</i><b>${goT1}${goT2 !== "—" ? " / " + goT2 : ""}</b></span>
+            <span class="go-kv"><i>SL</i><b>${goSl}</b></span>
+            <span class="go-kv"><i>Trail</i><b>${trailLabel}</b></span>
+            <span class="go-kv go-digest-inline"><i>15m</i><b id="go-digest-summary"></b></span>
+          </div>
+          <div class="go-actions">
+            ${String(st).toUpperCase() === "FIRE" ? `
+            <button type="button" class="btn btn-primary" id="go-stage-btn">Stage</button>
+            <button type="button" class="btn btn-secondary" id="go-skip-btn">Skip</button>
+            ` : ""}
+            <span id="go-manage-row" class="go-manage-row"></span>
+          </div>
+        </div>
+        <div class="go-blotter-links">
+          <details class="go-more"${state.goMoreOpen ? " open" : ""}>
+            <summary>Details</summary>
+            <div class="go-legs-line">${legsDetail}</div>
+            <div class="go-kv-row go-kv-wrap">
+              <span class="go-kv"><i>Enter</i><b>${decision.enter_rule || "—"} · ${decision.size_tier || "—"}</b></span>
+              <span class="go-kv"><i>Cr/Db</i><b>${creditLabel}</b></span>
+              <span class="go-kv"><i>MaxL</i><b>${maxLossLabel}</b></span>
+              <span class="go-kv"><i>MaxP</i><b>${maxProfitLabel}</b></span>
+              <span class="go-kv"><i>BE</i><b>${beLine}</b></span>
+              <span class="go-kv"><i>Inval</i><b>${spotInval}</b></span>
+              <span class="go-kv"><i>EV/touch</i><b>${tgt.ev != null ? Number(tgt.ev).toFixed(1) : "—"}/${tgt.touch_p != null ? Number(tgt.touch_p).toFixed(2) : "—"}</b></span>
+              ${ivRv != null ? `<span class="go-kv"><i>IV−RV</i><b>${ivRv}</b></span>` : ""}
+              ${risk.margin_est_inr != null ? `<span class="go-kv"><i>Marg</i><b>₹${Number(risk.margin_est_inr).toLocaleString("en-IN")}</b></span>` : ""}
+            </div>
+            ${flagBits.length ? `<div class="go-flags">${flagBits.join("")}</div>` : ""}
+            ${inval.rule ? `<div class="go-muted go-thesis-one">${inval.rule}</div>` : ""}
+            <div id="go-greeks-line" class="go-greeks-line"></div>
+            <div id="go-payoff-wrap"></div>
+            <div class="go-session-block">
+              <div id="go-ritual-chips" class="go-ritual-chips" role="group" aria-label="Session ritual">
+                <button type="button" class="go-ritual-chip" data-ritual="prebell" title="Optional · does not block FIRE">Pre-bell</button>
+                <button type="button" class="go-ritual-chip" data-ritual="firstblock" title="Optional · does not block FIRE">First block</button>
+                <button type="button" class="go-ritual-chip" data-ritual="eod" title="Optional · does not block FIRE">EOD</button>
+                <label class="go-muted go-pref-label" title="Paper journal only — not broker execution">
+                  <input type="checkbox" id="go-auto-stage-toggle"> Auto-stage
+                </label>
+                <label class="go-muted go-pref-label">
+                  <input type="checkbox" id="go-fire-webhook-toggle"> Webhook
+                </label>
+              </div>
+              <div id="go-digest" class="go-digest" aria-live="polite">
+                <div id="go-digest-bites" class="go-digest-bites">${state.goDigestBitesHtml || ""}</div>
+              </div>
+            </div>
+          </details>
+          <details class="go-why"${state.goWhyOpen ? " open" : ""}>
+            <summary>Why</summary>
+            <table><thead><tr><th>Factor</th><th>Value</th><th>Threshold</th><th>Result</th><th>Source</th></tr></thead>
+            <tbody>${whyRows || "<tr><td colspan='5'>No evidence</td></tr>"}</tbody></table>
+          </details>
+        </div>
       </div>
-      ${legsHtml}
-      <div class="go-metrics">
-        <div class="go-metric"><small>Credit / debit</small><b>${creditLabel}</b></div>
-        <div class="go-metric"><small>BEs lo / hi</small><b>${beLine}</b></div>
-        <div class="go-metric"><small>Max loss</small><b>${maxLossLabel}</b></div>
-        <div class="go-metric"><small>Max profit</small><b>${maxProfitLabel}</b></div>
-        <div class="go-metric"><small>T1</small><b>${goT1}</b></div>
-        <div class="go-metric"><small>T2</small><b>${goT2}</b></div>
-        <div class="go-metric"><small>Spot inval</small><b>${inval.spot_level != null ? Number(inval.spot_level).toFixed(0) : "—"}</b></div>
-        <div class="go-metric"><small>Trail</small><b>${tgt.trail_rule || "—"}</b></div>
-        <div class="go-metric"><small>EV / touch</small><b>${tgt.ev != null ? Number(tgt.ev).toFixed(1) : "—"} / ${tgt.touch_p != null ? Number(tgt.touch_p).toFixed(2) : "—"}</b></div>
-        ${ivRv != null ? `<div class="go-metric"><small>IV−RV</small><b>${ivRv}</b></div>` : ""}
-        ${risk.margin_est_inr != null ? `<div class="go-metric"><small>Margin (proxy)</small><b>₹${Number(risk.margin_est_inr).toLocaleString("en-IN")}</b></div>` : ""}
-      </div>
-      ${soft}${hard}
-      <div id="go-greeks-line" class="go-greeks-line"></div>
-      <div id="go-payoff-wrap"></div>
-      <div class="go-actions">
-        <button type="button" class="btn btn-primary" id="go-stage-btn">Stage journal</button>
-        <button type="button" class="btn btn-secondary" id="go-skip-btn">Skip FIRE</button>
-      </div>
-      <div id="go-manage-row" class="go-manage-row"></div>
-      <details class="go-why"${state.goWhyOpen ? " open" : ""}>
-        <summary>Why — evidence pack (double-check)</summary>
-        <table><thead><tr><th>Factor</th><th>Value</th><th>Threshold</th><th>Result</th><th>Source</th></tr></thead>
-        <tbody>${whyRows || "<tr><td colspan='5'>No evidence</td></tr>"}</tbody></table>
-      </details>
     `;
 
     const stageBtn = document.getElementById("go-stage-btn");
@@ -4370,13 +4409,26 @@
         state.goWhyOpen = !!whyEl.open;
       });
     }
+    const moreEl = card.querySelector("details.go-more");
+    if (moreEl) {
+      moreEl.addEventListener("toggle", () => {
+        state.goMoreOpen = !!moreEl.open;
+      });
+    }
+    const digestEl = document.getElementById("go-digest-summary");
+    if (digestEl) {
+      digestEl.textContent = String(state.goDigestSummary || "15m…").replace(/^15m · /, "");
+    }
+    syncGoRitualChips();
+    syncGoAutoStageToggle();
+    syncGoWebhookToggle();
     enrichGoManagePanel(decision);
   }
 
   function renderGoPayoffSvg(payoff) {
     const pts = (payoff && payoff.points) || [];
     if (pts.length < 2) return "";
-    const w = 400, h = 110, pad = 8;
+    const w = 360, h = 72, pad = 6;
     const xs = pts.map((p) => p.spot);
     const ys = pts.map((p) => p.pnl_inr);
     const xmin = Math.min(...xs), xmax = Math.max(...xs);
@@ -4590,7 +4642,6 @@
     syncGoRitualChips();
     syncGoAutoStageToggle();
     syncGoWebhookToggle();
-    syncGoRawTapeToggle();
     loadGoDigest();
     loadGoOpenPanel();
     const sym = (state.symbol || "").toUpperCase();
@@ -4705,26 +4756,32 @@
   }
 
   async function loadGoDigest() {
-    const sumEl = document.getElementById("go-digest-summary");
-    const bitesEl = document.getElementById("go-digest-bites");
-    if (!sumEl) return;
     try {
       const res = await fetch(`/api/go/digest?symbol=${encodeURIComponent(state.symbol)}&minutes=15`);
       const data = await res.json();
       if (!res.ok) {
-        sumEl.textContent = "Digest unavailable";
-        return;
-      }
-      sumEl.textContent = data.summary || "Quiet";
-      if (bitesEl) {
+        state.goDigestSummary = "15m · unavailable";
+        state.goDigestBitesHtml = "";
+      } else {
+        state.goDigestSummary = "15m · " + (data.summary || "Quiet");
         const bites = data.bites || [];
-        bitesEl.innerHTML = bites.length
+        state.goDigestBitesHtml = bites.length
           ? bites.map((b) => `<span class="go-digest-bite">${b}</span>`).join("")
           : "";
       }
     } catch (e) {
-      sumEl.textContent = "Digest unavailable";
+      state.goDigestSummary = "15m · unavailable";
+      state.goDigestBitesHtml = "";
     }
+    const sumEl = document.getElementById("go-digest-summary");
+    if (sumEl) {
+      const bare = String(state.goDigestSummary || "").replace(/^15m · /, "");
+      sumEl.textContent = sumEl.closest(".go-digest-inline")
+        ? bare
+        : (state.goDigestSummary || "15m…");
+    }
+    const bitesEl = document.getElementById("go-digest-bites");
+    if (bitesEl) bitesEl.innerHTML = state.goDigestBitesHtml || "";
   }
 
   async function loadGoOpenPanel() {
@@ -4769,22 +4826,6 @@
         btn.onclick = () => closeGoOpen(btn.getAttribute("data-decision-id"));
       });
     } catch (e) { /* non-fatal */ }
-  }
-
-  function syncGoRawTapeToggle() {
-    const btn = document.getElementById("go-digest-toggle-raw");
-    const row = document.getElementById("cockpit-tape-row");
-    if (!btn || !row) return;
-    const key = "cubera_go_show_raw_tapes";
-    const show = localStorage.getItem(key) === "1";
-    row.classList.toggle("is-raw-collapsed", !show);
-    btn.textContent = show ? "Hide raw tapes" : "Show raw tapes";
-    btn.onclick = () => {
-      const next = localStorage.getItem(key) !== "1";
-      localStorage.setItem(key, next ? "1" : "0");
-      row.classList.toggle("is-raw-collapsed", !next);
-      btn.textContent = next ? "Hide raw tapes" : "Show raw tapes";
-    };
   }
 
   async function loadGoScorecard() {
@@ -5004,7 +5045,9 @@
       state.goMode = t.getAttribute("data-go-mode");
       localStorage.setItem("cubera_go_mode", state.goMode);
       state.goWhyOpen = false;
+      state.goMoreOpen = false;
       state.goDeskWhyOpen = {};
+      state.goDeskMoreOpen = {};
       fetch("/api/go/prefs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -7773,18 +7816,30 @@
       feed.innerHTML = `<div class="go-muted">No GO items. Refresh after the book loads.</div>`;
       return;
     }
-    // Capture open Why packs before wipe (refresh otherwise collapses them).
-    const prevOpen = {};
+    // Capture open packs before wipe (refresh otherwise collapses them).
+    const prevWhy = {};
+    const prevMore = {};
     feed.querySelectorAll("article.go-desk-card").forEach((art) => {
       const idx = art.getAttribute("data-go-idx");
+      if (idx == null) return;
       const why = art.querySelector("details.go-why");
-      if (idx != null && why) prevOpen[idx] = !!why.open;
+      const more = art.querySelector("details.go-more");
+      if (why) prevWhy[idx] = !!why.open;
+      if (more) prevMore[idx] = !!more.open;
     });
-    state.goDeskWhyOpen = Object.assign({}, state.goDeskWhyOpen || {}, prevOpen);
+    state.goDeskWhyOpen = Object.assign({}, state.goDeskWhyOpen || {}, prevWhy);
+    state.goDeskMoreOpen = Object.assign({}, state.goDeskMoreOpen || {}, prevMore);
     feed.innerHTML = list.map((d, idx) => {
       const st = d.state || "HOLD";
       const cls = st === "FIRE" ? "is-fire" : (st === "SCOUT" ? "is-scout" : "");
-      const legs = (d.contracts || []).map((L) =>
+      const contracts = d.contracts || [];
+      const strikeLine = contracts.length
+        ? contracts.map((L) =>
+            `${L.action || ""} ${L.opt_type || L.type || ""} ${L.strike}`
+            + (L.expiry ? ` (${L.expiry})` : "")
+          ).join(" · ").replace(/\s+/g, " ").trim()
+        : "—";
+      const legsDetail = contracts.map((L) =>
         `${L.action} ${L.opt_type} ${L.strike}${L.expiry ? " (" + L.expiry + ")" : ""}${L.ltp != null ? " @₹" + Number(L.ltp).toFixed(1) : ""}`
       ).join(" · ") || "—";
       const evidence = (d.evidence || []).slice(0, 6).map((e) => {
@@ -7794,6 +7849,13 @@
       }).join("");
       const risk = d.risk || {};
       const tgt = d.targets || {};
+      const inval = d.invalidation || {};
+      const fmtPrem = (v) => (v != null && Number(v) > 0) ? ("₹" + Number(v).toFixed(1)) : null;
+      const fmtSpot = (v) => (v != null && Number(v) > 0) ? ("spot " + Number(v).toFixed(0)) : null;
+      const t1 = fmtPrem(tgt.t1) || fmtSpot(tgt.spot_t1) || "—";
+      const t2 = fmtPrem(tgt.t2) || fmtSpot(tgt.spot_t2) || "—";
+      const sl = fmtPrem(tgt.sl) || fmtSpot(tgt.spot_sl)
+        || (inval.spot_level != null ? ("spot " + Number(inval.spot_level).toFixed(0)) : "—");
       const maxLoss = risk.max_loss_inr != null
         ? `₹${Number(risk.max_loss_inr).toLocaleString("en-IN")}`
         : (risk.margin_est_inr != null ? `marg ₹${Number(risk.margin_est_inr).toLocaleString("en-IN")}` : "—");
@@ -7810,32 +7872,45 @@
         ? `${Number(risk.iv_rv) >= 0 ? "+" : ""}${Number(risk.iv_rv).toFixed(1)}` : null;
       return `
         <article class="go-desk-card ${cls}" data-go-idx="${idx}">
-          <div class="go-card-head">
-            <span class="go-state-pill">${st} ${d.score != null ? Number(d.score).toFixed(0) : ""}</span>
-            <span class="go-card-title">${d.mode || ""} · ${d.strategy_key || ""}</span>
-            <span class="go-enter-badge">${d.enter_rule || ""} · ${d.size_tier || ""}</span>
+          <div class="go-blotter">
+            <div class="go-blotter-top">
+              <span class="go-state-pill">${st} ${d.score != null ? Number(d.score).toFixed(0) : ""}</span>
+              <span class="go-card-title">${d.mode || "—"}</span>
+              <span class="go-enter-badge">${d.strategy_key || "GO"}</span>
+              <div class="go-kv-row">
+                <span class="go-kv"><i>Strike</i><b>${strikeLine}</b></span>
+                <span class="go-kv"><i>Tgt</i><b>${t1}${t2 !== "—" ? " / " + t2 : ""}</b></span>
+                <span class="go-kv"><i>SL</i><b>${sl}</b></span>
+                <span class="go-kv"><i>Trail</i><b>${tgt.trail_rule || "—"}</b></span>
+              </div>
+              <div class="go-actions">
+                ${String(st).toUpperCase() === "FIRE" ? `
+                <button type="button" class="btn btn-primary go-desk-stage" data-go-idx="${idx}">Stage</button>
+                <button type="button" class="btn btn-secondary go-desk-skip" data-go-idx="${idx}">Skip</button>
+                ` : ""}
+              </div>
+            </div>
+            <div class="go-blotter-links">
+              <details class="go-more"${state.goDeskMoreOpen && state.goDeskMoreOpen[String(idx)] ? " open" : ""}>
+                <summary>Details</summary>
+                ${d.thesis ? `<div class="go-muted go-thesis-one">${d.thesis}</div>` : ""}
+                <div class="go-legs-line">${legsDetail}</div>
+                <div class="go-kv-row go-kv-wrap">
+                  <span class="go-kv"><i>Enter</i><b>${d.enter_rule || "—"} · ${d.size_tier || "—"}</b></span>
+                  <span class="go-kv"><i>Cr/Db</i><b>${credit}</b></span>
+                  <span class="go-kv"><i>MaxL</i><b>${maxLoss}</b></span>
+                  <span class="go-kv"><i>MaxP</i><b>${maxProfit}</b></span>
+                  <span class="go-kv"><i>BE</i><b>${beLine}</b></span>
+                  ${ivRv != null ? `<span class="go-kv"><i>IV−RV</i><b>${ivRv}</b></span>` : ""}
+                </div>
+              </details>
+              <details class="go-why"${state.goDeskWhyOpen && state.goDeskWhyOpen[String(idx)] ? " open" : ""}>
+                <summary>Why</summary>
+                <table><thead><tr><th>Factor</th><th>Value</th><th>Threshold</th><th>Result</th></tr></thead>
+                <tbody>${evidence || "<tr><td colspan='4'>No evidence</td></tr>"}</tbody></table>
+              </details>
+            </div>
           </div>
-          <div class="go-muted">${d.thesis || ""}</div>
-          <div style="font-family:var(--mono);font-size:0.78rem">${legs}</div>
-          <div class="go-metrics">
-            <div class="go-metric"><small>Credit / debit</small><b>${credit}</b></div>
-            <div class="go-metric"><small>BEs lo / hi</small><b>${beLine}</b></div>
-            <div class="go-metric"><small>Max loss / margin</small><b>${maxLoss}</b></div>
-            <div class="go-metric"><small>Max profit</small><b>${maxProfit}</b></div>
-            <div class="go-metric"><small>T1</small><b>${(tgt.t1 != null && Number(tgt.t1) > 0) ? ("₹" + Number(tgt.t1).toFixed(1)) : ((tgt.spot_t1 != null && Number(tgt.spot_t1) > 0) ? ("spot " + Number(tgt.spot_t1).toFixed(0)) : "—")}</b></div>
-            <div class="go-metric"><small>Spot inval</small><b>${(d.invalidation && d.invalidation.spot_level) != null ? Number(d.invalidation.spot_level).toFixed(0) : "—"}</b></div>
-            ${ivRv != null ? `<div class="go-metric"><small>IV−RV</small><b>${ivRv}</b></div>` : ""}
-            <div class="go-metric"><small>Trail</small><b>${tgt.trail_rule || "—"}</b></div>
-          </div>
-          <div class="go-actions">
-            <button type="button" class="btn btn-primary go-desk-stage" data-go-idx="${idx}">Stage journal</button>
-            <button type="button" class="btn btn-secondary go-desk-skip" data-go-idx="${idx}">Skip FIRE</button>
-          </div>
-          <details class="go-why"${state.goDeskWhyOpen && state.goDeskWhyOpen[String(idx)] ? " open" : ""}>
-            <summary>Why — evidence pack</summary>
-            <table><thead><tr><th>Factor</th><th>Value</th><th>Threshold</th><th>Result</th></tr></thead>
-            <tbody>${evidence || "<tr><td colspan='4'>No evidence</td></tr>"}</tbody></table>
-          </details>
         </article>`;
     }).join("");
     state.goDeskItems = list;
@@ -7864,6 +7939,15 @@
         if (idx == null) return;
         if (!state.goDeskWhyOpen) state.goDeskWhyOpen = {};
         state.goDeskWhyOpen[idx] = !!why.open;
+      });
+    });
+    feed.querySelectorAll("article.go-desk-card details.go-more").forEach((more) => {
+      more.addEventListener("toggle", () => {
+        const art = more.closest("article.go-desk-card");
+        const idx = art && art.getAttribute("data-go-idx");
+        if (idx == null) return;
+        if (!state.goDeskMoreOpen) state.goDeskMoreOpen = {};
+        state.goDeskMoreOpen[idx] = !!more.open;
       });
     });
   }

@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.47">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.53">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -603,12 +603,6 @@
               <p id="chop-line">Waiting for enough bars to describe the path.</p>
             </article>
           </div>
-          <div id="cockpit-expiry-link" class="gamma-blast-row" style="display:none">
-            <small>Expiry session</small>
-            <div class="gamma-blast-desc">The blast card and the crossover watch are on the Expiry tab.</div>
-            <button type="button" class="btn btn-secondary" onclick="window.switchTab('tab-expiry')">Open Expiry</button>
-          </div>
-
           <div id="session-desk" class="ladder-card">
             <div class="session-desk-head">
               <span class="session-desk-title">Session map</span>
@@ -617,15 +611,6 @@
             <div id="session-desk-body" class="session-desk-sub">Waiting for the session strip.</div>
           </div>
 
-          <div class="ladder-card" id="book-structure-expiry-link" style="display:none">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-              <div>
-                <h3 style="font-size:1.05rem;font-weight:800;margin:0 0 4px">Illustrative structure</h3>
-                <p style="font-size:0.82rem;color:var(--ink-mute);margin:0">Expiry session. The blast verdict and the study model are on the Expiry tab. This card is not copied there.</p>
-              </div>
-              <button type="button" class="btn btn-secondary" onclick="window.switchTab('tab-expiry')">Open Expiry</button>
-            </div>
-          </div>
           <div class="ladder-card" id="book-structure-card">
             <div
               style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
@@ -667,34 +652,18 @@
               <span id="go-posture-levels" class="go-posture-levels"></span>
             </div>
             <div id="go-working-banner" class="go-working-banner" hidden aria-live="polite"></div>
-            <div id="go-ritual-chips" class="go-ritual-chips" role="group" aria-label="Session ritual">
-              <button type="button" class="go-ritual-chip" data-ritual="prebell">Pre-bell</button>
-              <button type="button" class="go-ritual-chip" data-ritual="firstblock">First block</button>
-              <button type="button" class="go-ritual-chip" data-ritual="eod">EOD review</button>
-              <span class="go-muted" style="font-size:0.68rem;margin-left:4px">optional · does not block FIRE</span>
-              <label class="go-muted" style="font-size:0.68rem;margin-left:auto;display:flex;align-items:center;gap:4px" title="Paper journal only — not broker execution">
-                <input type="checkbox" id="go-auto-stage-toggle" checked> Auto-stage FIRE
-              </label>
-              <label class="go-muted" style="font-size:0.68rem;margin-left:8px;display:flex;align-items:center;gap:4px">
-                <input type="checkbox" id="go-fire-webhook-toggle"> FIRE webhook
-              </label>
-            </div>
             <div id="go-alerts-strip" class="go-alerts-strip" aria-live="polite"></div>
-            <div id="go-digest" class="go-digest" aria-live="polite">
-              <div class="go-digest-head">
-                <span class="go-lane-label">15m digest</span>
-                <span id="go-digest-summary" class="go-digest-summary">Loading…</span>
-                <button type="button" class="btn btn-secondary" id="go-digest-toggle-raw" style="margin-left:auto;font-size:0.68rem">Show raw tapes</button>
-              </div>
-              <div id="go-digest-bites" class="go-digest-bites"></div>
-            </div>
             <div id="go-open-panel" class="go-open-panel" aria-label="Open staged GOs"></div>
             <div id="go-primary-card" class="go-primary-card">
-              <div class="go-muted">Loading firing lane…</div>
+              <div class="go-blotter">
+                <div class="go-blotter-top">
+                  <span id="go-digest-summary" class="go-digest-summary">15m…</span>
+                </div>
+              </div>
             </div>
           </section>
 
-          <div class="cockpit-tape-row is-raw-collapsed" id="cockpit-tape-row">
+          <div class="cockpit-tape-row" id="cockpit-tape-row">
             <div id="cockpit-alert-tape" class="alert-tape alert-tape-warn">
               <div class="alert-tape-anchor-left">
                 <span class="alert-live-pulse-dot"></span>
@@ -3446,7 +3415,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=6.79"></script>
+  <script src="/static/js/cockpit.js?v=6.86"></script>
 </body>
 
 </html>

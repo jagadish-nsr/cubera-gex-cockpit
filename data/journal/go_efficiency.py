@@ -1260,10 +1260,14 @@ def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
             by_strategy[sk] = by_strategy.get(sk, 0) + 1
             emit_ts[r["decision_id"]] = r["ts"]
             try:
+                from analytics.go_desk import evidence_pack_complete
+
                 dj = json.loads(r["decision_json"] or "{}")
                 emit_with_json += 1
                 ev = dj.get("evidence") or []
-                if ev and all(("pass" in e or "pass_" in e) for e in ev):
+                # Count packs that actually pass the FIRE evidence gate, not
+                # rows that merely contain a ``pass`` key (Bugbot 02-Dec).
+                if evidence_pack_complete(ev, strategy_key=sk):
                     complete_evidence += 1
                 soft = dj.get("soft_flags") or []
                 if "lunch_chop" in soft:

@@ -4271,12 +4271,12 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 /* Decisive GO firing lane (Phase 0) */
 .go-firing-lane {
   display: grid;
-  gap: 8px;
-  margin: 0 0 12px;
-  padding: 12px;
+  gap: 3px;
+  margin: 0 0 6px;
+  padding: 6px 8px;
   background: var(--surface-2);
   border: 1px solid var(--line-strong);
-  border-radius: 10px;
+  border-radius: 8px;
 }
 .go-lane-toolbar {
   display: flex;
@@ -4315,26 +4315,36 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 .go-posture-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 4px 10px;
   align-items: center;
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--surface-3);
 }
 .go-state-pill {
   font-family: var(--mono);
-  font-size: 0.72rem;
+  font-size: 0.68rem;
   font-weight: 800;
   letter-spacing: 0.04em;
-  padding: 3px 8px;
-  border-radius: 4px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  white-space: nowrap;
 }
 .go-state-fire .go-state-pill { background: var(--go-bg); color: var(--go); }
 .go-state-scout .go-state-pill { background: var(--warn-bg); color: var(--warn); }
 .go-state-hold .go-state-pill { background: var(--surface-1); color: var(--ink-mute); border: 1px solid var(--line); }
-.go-posture-thesis { font-weight: 650; flex: 1 1 200px; font-size: 0.82rem; }
-.go-posture-levels { font-family: var(--mono); font-size: 0.68rem; color: var(--ink-mute); }
+.go-posture-thesis {
+  font-weight: 650;
+  flex: 1 1 160px;
+  font-size: 0.74rem;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.go-posture-levels { font-family: var(--mono); font-size: 0.64rem; color: var(--ink-mute); }
 .go-working-banner {
   margin-top: 8px;
   padding: 8px 10px;
@@ -4362,26 +4372,75 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 .go-primary-card {
   background: var(--surface-1);
   border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px;
-  display: grid;
-  gap: 10px;
+  border-radius: 6px;
+  padding: 5px 8px;
 }
-.go-card-head {
+.go-blotter {
+  display: grid;
+  gap: 3px;
+}
+.go-blotter-top {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  align-items: baseline;
+  align-items: center;
+  gap: 6px 8px;
 }
-.go-card-title { font-weight: 800; font-size: 0.95rem; }
+.go-card-title {
+  font-weight: 800;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
 .go-enter-badge {
   font-family: var(--mono);
-  font-size: 0.68rem;
+  font-size: 0.62rem;
   font-weight: 750;
-  padding: 2px 7px;
-  border-radius: 4px;
+  padding: 1px 5px;
+  border-radius: 3px;
   background: var(--go-bg);
   color: var(--go);
+  white-space: nowrap;
+}
+.go-kv-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+}
+.go-kv-wrap { margin-top: 4px; }
+.go-kv {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+}
+.go-kv i {
+  font-style: normal;
+  font-size: 0.58rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  letter-spacing: 0.02em;
+}
+.go-kv b {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: normal;
+}
+.go-blotter-top .go-kv-row {
+  flex: 1 1 220px;
+}
+.go-legs-line {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  line-height: 1.25;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .go-metrics {
   display: grid;
@@ -4390,30 +4449,99 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 }
 .go-metric {
   background: var(--surface-2);
-  border-radius: 6px;
-  padding: 7px 9px;
+  border-radius: 5px;
+  padding: 4px 7px;
 }
 .go-metric small {
   display: block;
-  font-size: 0.62rem;
+  font-size: 0.58rem;
   color: var(--ink-faint);
   text-transform: uppercase;
   font-weight: 700;
 }
-.go-metric b { font-family: var(--mono); font-size: 0.85rem; }
+.go-metric b { font-family: var(--mono); font-size: 0.78rem; }
 .go-muted { color: var(--ink-mute); font-size: 0.78rem; line-height: 1.45; }
-.go-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.go-why {
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
+.go-thesis-one {
+  font-size: 0.7rem;
+  line-height: 1.25;
+  margin: 2px 0 4px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
-.go-why summary {
+.go-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.go-flag {
+  font-size: 0.6rem;
+  font-family: var(--mono);
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--ink-mute);
+  border: 1px solid var(--line);
+}
+.go-flag.is-hard {
+  color: var(--stop);
+  border-color: var(--stop);
+}
+.go-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.go-actions .btn,
+.go-manage-row .btn {
+  font-size: 0.68rem;
+  padding: 2px 8px;
+  line-height: 1.2;
+}
+.go-manage-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.go-blotter-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  align-items: flex-start;
+}
+.go-why,
+.go-more {
+  border-top: none;
+  padding-top: 0;
+  flex: 0 1 auto;
+}
+.go-why[open],
+.go-more[open] {
+  flex: 1 1 100%;
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+  margin-top: 2px;
+}
+.go-why summary,
+.go-more summary {
   cursor: pointer;
-  font-size: 0.75rem;
+  font-size: 0.66rem;
   font-weight: 750;
   color: var(--spark);
   list-style: none;
+  display: inline;
 }
+.go-greeks-line {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  margin-top: 4px;
+  color: var(--ink-mute);
+}
+.go-payoff-wrap { margin-top: 4px; }
+.go-payoff-svg { max-height: 72px; width: 100%; }
 .go-why table {
   width: 100%;
   border-collapse: collapse;
@@ -4443,15 +4571,13 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 
 .go-desk-feed {
   display: grid;
-  gap: 10px;
+  gap: 6px;
 }
 .go-desk-card {
   background: var(--surface-2);
   border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px;
-  display: grid;
-  gap: 8px;
+  border-radius: 6px;
+  padding: 5px 8px;
 }
 .go-desk-card.is-fire {
   border-color: var(--go);
@@ -4462,19 +4588,39 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
   box-shadow: inset 3px 0 0 var(--warn);
 }
 
+.go-digest-inline {
+  opacity: 0.85;
+  max-width: 42%;
+}
+.go-digest-inline b {
+  font-weight: 650;
+  font-size: 0.66rem;
+  color: var(--ink-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-block;
+  max-width: 28ch;
+  vertical-align: bottom;
+}
+.go-session-block {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
 .go-ritual-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin: 6px 0 10px;
+  gap: 3px 6px;
+  margin: 0 0 4px;
 }
 .go-ritual-chip {
   font-family: var(--font);
-  font-size: 0.68rem;
+  font-size: 0.62rem;
   font-weight: 700;
-  padding: 4px 10px;
-  border-radius: 4px;
+  padding: 1px 6px;
+  border-radius: 3px;
   border: 1px solid var(--line);
   background: transparent;
   color: var(--ink-mute);
@@ -4485,59 +4631,48 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
   color: var(--go);
   background: color-mix(in srgb, var(--go) 12%, transparent);
 }
+.go-pref-label {
+  font-size: 0.62rem !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 4px;
+}
 .go-payoff-svg {
   width: 100%;
-  max-width: 420px;
-  height: 120px;
+  max-width: 360px;
+  height: 72px;
   display: block;
-  margin-top: 6px;
-}
-.go-manage-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-}
-.go-greeks-line {
-  font-family: var(--mono);
-  font-size: 0.72rem;
-  color: var(--ink-mute);
-  margin-top: 6px;
+  margin-top: 4px;
 }
 .go-greeks-legs {
-  margin-top: 6px;
+  margin-top: 4px;
 }
 .go-digest {
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  border-radius: 6px;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-}
-.go-digest-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  border: none;
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
 }
 .go-digest-summary {
   font-family: var(--mono);
-  font-size: 0.74rem;
+  font-size: 0.66rem;
   color: var(--ink);
 }
 .go-digest-bites {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
+  gap: 4px;
+  margin: 0;
 }
 .go-digest-bite {
-  font-size: 0.68rem;
+  font-size: 0.62rem;
   color: var(--ink-mute);
   border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 2px 6px;
-  background: var(--surface-1);
+  border-radius: 3px;
+  padding: 1px 5px;
+  background: var(--surface-2);
 }
 .go-open-panel {
   margin-bottom: 8px;
@@ -4589,13 +4724,6 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 .go-smile-pt small {
   color: var(--ink-faint);
   font-size: 0.62rem;
-}
-.cockpit-tape-row.is-raw-collapsed {
-  max-height: 0;
-  overflow: hidden;
-  opacity: 0;
-  margin: 0;
-  pointer-events: none;
 }
 .go-alerts-strip {
   display: grid;

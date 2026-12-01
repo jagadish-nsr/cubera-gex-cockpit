@@ -856,3 +856,110 @@ def test_index_lot_sizes_never_substring():
     assert config.get_index("BANKNIFTY").lot_size == 30
     assert config.get_index("SENSEX").lot_size == 20
     assert config.index_key("BANKNIFTY-FUT") == "BANKNIFTY"
+
+
+def test_go_stage_refuses_non_fire(monkeypatch):
+    d = _stub_compose(monkeypatch)
+    payload = d.to_dict()
+    payload["state"] = "SCOUT"
+    st, _, body = asyncio.run(asgi_request("POST", "/api/go/stage", body={"decision": payload}))
+    assert st == 400
+    assert "FIRE" in (json.loads(body).get("detail") or "")
+    assert go_eff.list_open("NIFTY") == []
+
+
+def test_go_stage_refuses_missing_ltp(monkeypatch):
+    d = _stub_compose(monkeypatch)
+    payload = d.to_dict()
+    payload["contracts"] = [{"action": "BUY", "opt_type": "CE", "strike": 25500, "ltp": None}]
+    st, _, body = asyncio.run(asgi_request("POST", "/api/go/stage", body={"decision": payload}))
+    assert st == 400
+    assert "LTP" in (json.loads(body).get("detail") or "").upper() or "premium" in (json.loads(body).get("detail") or "").lower()
+    assert go_eff.list_open("NIFTY") == []
+
+
+def test_go_skip_refuses_non_fire():
+    st, _, body = asyncio.run(asgi_request(
+        "POST", "/api/go/skip",
+        body={"decision": {"id": "s1", "state": "HOLD", "symbol": "NIFTY", "mode": "directional",
+                           "strategy_key": "X", "score": 10, "contracts": [], "evidence": [], "context": {}}},
+    ))
+    assert st == 400
+    assert "FIRE" in (json.loads(body).get("detail") or "")
+
+
+def test_go_action_flatten_refuses_ambiguous_open(monkeypatch):
+    a = _fire_decision("directional").to_dict()
+    a["id"] = "open-a"
+    a["contracts"] = [{"action": "BUY", "opt_type": "CE", "strike": 25500, "ltp": 72}]
+    b = _fire_decision("directional").to_dict()
+    b["id"] = "open-b"
+    b["strategy_key"] = "OTHER"
+    b["contracts"] = [{"action": "BUY", "opt_type": "CE", "strike": 25600, "ltp": 55}]
+    go_eff.record_event("STAGE", a, trade_id="pt_a")
+    go_eff.record_event("STAGE", b, trade_id="pt_b")
+    # Strip id matches neither; fingerprints differ; two directional OPENs → refuse.
+    strip = dict(a)
+    strip["id"] = "unrelated-strip"
+    strip["strategy_key"] = "UNRELATED"
+    strip["contracts"] = [{"action": "BUY", "opt_type": "CE", "strike": 25700, "ltp": 40}]
+    st, _, body = asyncio.run(asgi_request(
+        "POST", "/api/go/action",
+        body={"decision": strip, "action": "flatten"},
+    ))
+    assert st == 409
+    assert go_eff.list_open("NIFTY")  # both still open
+    assert len(go_eff.list_open("NIFTY")) == 2
+
+
+def test_go_mark_api_holds_single_tick_jump(monkeypatch):
+    payload = _fire_decision().to_dict()
+    payload["contracts"] = [{"action": "BUY", "opt_type": "CE", "strike": 25500, "ltp": 72}]
+    go_eff.record_event("STAGE", payload, trade_id="pt_mj")
+    go_eff.mark_open(payload["id"], mark_premium=-72.0, mark_spot=25400)
+    web_server._PENDING_MARK_JUMP.clear()
+    st, _, body = asyncio.run(asgi_request(
+        "POST", "/api/go/mark",
+        body={"decision_id": payload["id"], "mark_premium": -200.0, "mark_spot": 25410},
+    ))
+    assert st == 409
+    opens = go_eff.list_open("NIFTY")
+    assert opens and abs(float(opens[0]["mark_premium"]) - (-72.0)) < 0.01
+    # Confirm on second identical submit
+    st2, _, body2 = asyncio.run(asgi_request(
+        "POST", "/api/go/mark",
+        body={"decision_id": payload["id"], "mark_premium": -200.0, "mark_spot": 25410},
+    ))
+    assert st2 == 200
+    assert abs(float(json.loads(body2)["open"]["mark_premium"]) - (-200.0)) < 0.01
+
+
+def test_auto_stage_fails_closed_when_evidence_check_throws(monkeypatch):
+    d = _fire_decision().to_dict()
+    monkeypatch.setattr(
+        "analytics.go_desk.evidence_pack_complete",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    out = web_server._go_auto_stage_fire_decide(d)
+    assert out["status"] == "skipped"
+    assert out["detail"] == "incomplete_evidence"
+    assert go_eff.list_open("NIFTY") == []
+
+
+def test_wall_threat_requires_short_near_wall(tmp_path, monkeypatch):
+    """Spot through a wall without a short there is not a wall_threat."""
+    credit_d = _fire_decision("structure").to_dict()
+    credit_d["id"] = "no-wall-short"
+    # Move shorts far from walls
+    credit_d["contracts"] = [
+        {"action": "SELL", "opt_type": "CE", "strike": 26000.0, "ltp": 10.0},
+        {"action": "BUY", "opt_type": "CE", "strike": 26100.0, "ltp": 5.0},
+        {"action": "SELL", "opt_type": "PE", "strike": 24800.0, "ltp": 10.0},
+        {"action": "BUY", "opt_type": "PE", "strike": 24700.0, "ltp": 5.0},
+    ]
+    go_eff.record_event("STAGE", credit_d, trade_id="pt_nw")
+    go_eff.mark_open(credit_d["id"], mark_premium=15.0)
+    levels = SimpleNamespace(spot=25610.0, call_wall=25600.0, put_wall=25200.0)
+    dash = SimpleNamespace(levels=levels, contracts=None)
+    kinds = {a["kind"] for a in web_server._go_position_alerts("NIFTY", dash)}
+    assert "wall_threat" not in kinds
