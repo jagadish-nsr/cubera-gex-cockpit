@@ -24,4 +24,7 @@ def test_value_area_line_says_whether_spot_is_inside():
     assert "inside" in inside["text"]
     assert outside["inside"] is False
     assert "outside" in outside["text"]
-    assert value_area_line(None, 1, None)["text"] == "No prior value area."
+    assert inside["source"] == "prior_session_profile"
+    empty = value_area_line(None, 1, None)
+    assert empty["text"] == "No prior value area."
+    assert empty["source"] == "prior_session_profile"

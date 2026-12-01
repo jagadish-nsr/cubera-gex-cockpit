@@ -69,6 +69,8 @@
     blastSpotSpikeEma: 0,
     blastLastScore: null,
     spot: 0,
+    chainSpot: 0,
+    spotSource: null,
     ws: null,
     wsReconnectTimer: null,
     wsReconnectAttempt: 0,
@@ -96,6 +98,25 @@
   function isLiveOrPreBellSession() {
     if (state.isMarketOpen === undefined) return true;
     return Boolean(state.isMarketOpen) || isClientPreBellWindow();
+  }
+
+  /** Remember spot SoT fields from any tab payload without inventing a print. */
+  function rememberSpotSot(data) {
+    if (!data || typeof data !== "object") return;
+    if (Number(data.chain_spot) > 0) state.chainSpot = Number(data.chain_spot);
+    if (data.spot_source) state.spotSource = data.spot_source;
+    if (data.spot_stale != null) state.spotStale = Boolean(data.spot_stale);
+    if (data.spot_held_s != null) state.spotHeldS = Number(data.spot_held_s) || 0;
+  }
+
+  /** Tab/book display spot from its own payload — never borrow header WS state. */
+  function bookSpotFrom(data, fallback) {
+    const px = Number(data && data.spot);
+    if (Number.isFinite(px) && px > 0) return px;
+    const chain = Number(data && data.chain_spot);
+    if (Number.isFinite(chain) && chain > 0) return chain;
+    const fb = Number(fallback);
+    return Number.isFinite(fb) && fb > 0 ? fb : 0;
   }
 
   function shouldSkipVisualPoll(key, offSessionMinGapMs) {
@@ -3209,9 +3230,11 @@
       syncGammaBlastAudio(state.lastCockpitDash.gamma_blast, tick.spot);
     }
     // Sub-second wall / premium-cross edges from the live tick tape (expiry afternoon).
-    if (tick.wall_event === "call_wall_cross") {
+    // Ignore edges when the tick is a held chain/snapshot print (quote gap).
+    const tickLive = !tick.spot_stale && tick.spot_source !== "chain" && tick.spot_source !== "snapshot";
+    if (tickLive && tick.wall_event === "call_wall_cross") {
       showToast(`Spot through call wall ${Number(tick.call_wall || 0).toLocaleString("en-IN")}`, "⚡");
-    } else if (tick.wall_event === "put_wall_cross") {
+    } else if (tickLive && tick.wall_event === "put_wall_cross") {
       showToast(`Spot through put wall ${Number(tick.put_wall || 0).toLocaleString("en-IN")}`, "⚡");
     }
     const cross = tick.blast_live && tick.blast_live.last_cross;
@@ -3249,12 +3272,32 @@
     }
 
     state.spot = tick.spot;
+    rememberSpotSot(tick);
     const spotEl = document.getElementById("spot-price-display");
     if (spotEl) {
-      spotEl.textContent = tick.spot == null
-        ? "—"
-        : `₹${Number(tick.spot).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`;
+      const staleTag = tick.spot_stale || tick.spot_source === "chain" || tick.spot_source === "snapshot";
+      if (tick.spot == null) {
+        spotEl.textContent = "—";
+      } else {
+        const px = `₹${Number(tick.spot).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`;
+        spotEl.textContent = staleTag ? `${px} · held` : px;
+        spotEl.title = staleTag
+          ? `Quote gap — showing ${tick.spot_source || "held"} print, not a live LTP`
+          : "";
+      }
     }
+    // Keep exec strip spot aligned with the WS-driven header LTP.
+    // Isolated so a bad last book cannot abort the rest of the tick paint.
+    try {
+      if (state.lastCockpitDash) {
+        paintHeaderSession(
+          headerExecFromBook(state.lastCockpitDash),
+          headerCountdown(state.lastCockpitDash),
+          true,
+          marketOpenFrom(state.lastCockpitDash),
+        );
+      }
+    } catch (_) { /* keep spot/fut/vix paint alive */ }
     const futEl = document.getElementById("futures-price-display");
     if (futEl) {
       futEl.textContent = tick.future_price == null
@@ -3482,6 +3525,7 @@
         requestedSym !== (state.symbol || "").toUpperCase()) {
         return;
       }
+      rememberSpotSot(data);
       if (data.readiness) applyDegradeMode(data.readiness);
       ReliabilityController.setMarketOpen(Boolean(data.is_market_open));
       const wsLive = state.ws && state.ws.readyState === 1 && data.is_market_open;
@@ -3730,9 +3774,11 @@
     if (pwEl && Number.isFinite(pw) && pw > 0) {
       pwEl.textContent = `₹${Math.round(pw).toLocaleString("en-IN")}`;
     }
+    // Always refresh flip from the published book tick — the "—" gate left stale
+    // flip on screen after the first cockpit poll painted a value.
     const gfEl = document.getElementById("kpi-gamma-flip");
     const gf = Number(tick.gamma_flip);
-    if (gfEl && Number.isFinite(gf) && gf > 0 && (gfEl.textContent || "").trim() === "—") {
+    if (gfEl && Number.isFinite(gf) && gf > 0) {
       gfEl.textContent = `₹${Math.round(gf).toLocaleString("en-IN")}`;
     }
   }
@@ -5105,7 +5151,14 @@
       // Share coalesce with signal-driven refreshes (absorb poll+signal bursts).
       requestGoDeskRefresh("cockpit_poll", { immediate: true });
       paintHeaderSession(headerExecFromBook(data), headerCountdown(data), true, marketOpenFrom(data));
-      if (state.spot > 0) data.spot = state.spot;
+      // Spot SoT: quote/WS owns the header LTP. Do not overwrite the book payload's
+      // spot (ladder/KPI distances were computed server-side). Only seed state.spot
+      // from the book when the telemetry socket is not already driving it.
+      rememberSpotSot(data);
+      const wsDrivingSpot = state.ws && state.ws.readyState === 1 && marketOpenFrom(data);
+      if (!wsDrivingSpot && Number(data.spot) > 0) {
+        state.spot = Number(data.spot);
+      }
       const valueLine = document.getElementById("value-area-line");
       if (valueLine) valueLine.textContent = (data.value_area && data.value_area.text) || "No prior value area.";
       paintStructuralMap(data.structural_map);
@@ -5235,8 +5288,9 @@
         }
         const wallsEl = document.getElementById("pm-walls");
         if (wallsEl) {
-          const cw = Number(pm.call_wall || (data.kpis && data.kpis.call_wall && data.kpis.call_wall.val) || 0);
-          const pw = Number(pm.put_wall || (data.kpis && data.kpis.put_wall && data.kpis.put_wall.val) || 0);
+          // Premarket seal only — never borrow live KPI walls into the discovery card.
+          const cw = Number(pm.call_wall || 0);
+          const pw = Number(pm.put_wall || 0);
           wallsEl.textContent = cw > 0 && pw > 0
             ? (Math.abs(cw - pw) < 1
               ? `${cw.toLocaleString("en-IN")} shared gamma strike`
@@ -6525,6 +6579,8 @@
   function patchCockpitDashFromTick(tick) {
     if (!state.lastCockpitDash || !tick) return;
     const dash = state.lastCockpitDash;
+    // Quote lane may refresh display spot. Walls/flip only update when the tick
+    // carries a positive chain value (server omits SQLite stand-ins).
     if (tick.spot) dash.spot = tick.spot;
     if (tick.ist_time) dash.as_of_time = tick.ist_time;
     dash.kpis = dash.kpis || {};
@@ -7434,6 +7490,7 @@
         }
         renderRankedCandidates(data.candidates || [], data.features || []);
         state.teData = data;
+        rememberSpotSot(data);
 
         // Update Preset Buttons with active target levels
         const btnBull = document.getElementById("te-btn-preset-bull");
@@ -7561,7 +7618,8 @@
     const defTgtOffset = isSensex ? 250.0 : (isBnf ? 180.0 : 70.0);
     const defSlOffset = isSensex ? 150.0 : (isBnf ? 100.0 : 40.0);
 
-    const baseSpot = (state.teData && state.teData.spot) ? state.teData.spot : (state.spot > 0 ? state.spot : 0);
+    // Target Engine SoT: use the TE payload spot only — do not borrow header WS LTP.
+    const baseSpot = bookSpotFrom(state.teData, 0);
     if (!(baseSpot > 0)) {
       if (typeof showToast === "function") showToast("TE preset needs live spot — no index fallback fill");
       return;
@@ -7673,17 +7731,18 @@
 
       const customStrikeEl = document.getElementById("te-calc-custom-strike");
       const customStrike = customStrikeEl && customStrikeEl.value !== "" ? parseFloat(customStrikeEl.value) : NaN;
+      const teSpot = bookSpotFrom(state.teData, 0);
       const strike = Number.isFinite(customStrike)
         ? customStrike
-        : (strikeSel ? parseFloat(strikeSel.value) : state.spot);
+        : (strikeSel ? parseFloat(strikeSel.value) : teSpot);
       const expiry = expSel ? expSel.value : "current_week";
       const side = typeRadio ? typeRadio.value : "CE";
       const targetSpot = (tgtInput && Number.isFinite(parseFloat(tgtInput.value)))
         ? parseFloat(tgtInput.value)
-        : (state.spot + defTgtOffset);
+        : (teSpot + defTgtOffset);
       const slSpot = (slInput && Number.isFinite(parseFloat(slInput.value)))
         ? parseFloat(slInput.value)
-        : (state.spot - defSlOffset);
+        : (teSpot - defSlOffset);
       const horizonMins = hSlider ? parseInt(hSlider.value) : 60;
       const ivShock = ivSelect ? ivSelect.value : "Auto (Regime-Conditioned)";
 
@@ -7963,6 +8022,7 @@
         feed.innerHTML = `<div class="go-muted">${data.detail || "GO Desk unavailable"}</div>`;
         return;
       }
+      rememberSpotSot(data);
       renderGoDeskFeed(data.items || []);
       const effEl = document.getElementById("go-desk-eff-strip");
       if (effEl) {
@@ -8079,6 +8139,7 @@
       const res = await fetch(`/api/recommendations?symbol=${state.symbol}&window=${state.window}&capital=${state.capital}&risk=${state.riskPct}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Recommendations", res, data))) return;
+      rememberSpotSot(data);
       const lotEl = document.getElementById("hud-lot-size");
       const lot = data.hud && data.hud.lot_size;
       if (lotEl && lot) lotEl.textContent = `${lot} Qty/lot`;
@@ -9277,6 +9338,7 @@
         (data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase())) {
         return;
       }
+      rememberSpotSot(data);
       state.sentinelData = data;
       const show = (v) => (v == null || v === "" ? "—" : v);
 
@@ -10516,6 +10578,7 @@
       if (!(await noteFetchResult("Market Intel", res, data))) return;
       if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
         requestedSym !== (state.symbol || "").toUpperCase()) return;
+      rememberSpotSot(data);
 
       // Macro Verdict & Narrative
       const verdictEl = document.getElementById("intel-verdict");
@@ -10752,6 +10815,7 @@
       if (!(await noteFetchResult("Options Analytics", res, data))) return;
       if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
         requestedSym !== (state.symbol || "").toUpperCase()) return;
+      rememberSpotSot(data);
 
       // Top 6-Card KPI Strip
       if (data.kpis) {
@@ -11306,6 +11370,7 @@
       if (!(await noteFetchResult("Commentary", res, data))) return;
       if ((data.symbol && data.symbol.toUpperCase() !== (state.symbol || "").toUpperCase()) ||
         requestedSym !== (state.symbol || "").toUpperCase()) return;
+      rememberSpotSot(data);
       state.commentaryData = data;
 
       const titleEl = document.getElementById("commentary-phase-title");
@@ -11366,7 +11431,8 @@
         const openLabel = morning
           ? (pm.snapshot_stale ? "Close withheld" : (pm.snapshot_session_label ? `${pm.snapshot_session_label} close` : "Previous NSE close"))
           : "Discovered Open";
-        const openPx = morning ? Number(pm.prev_close || 0) : Number(pm.discovered_spot || state.spot || 0);
+        // Premarket open: sealed discovery / prior close only — never header WS spot.
+        const openPx = morning ? Number(pm.prev_close || 0) : Number(pm.discovered_spot || 0);
         const openTxt = openPx > 0 ? `₹${openPx.toLocaleString("en-IN", { minimumFractionDigits: 1 })}` : "—";
         const gapTxt = morning
           ? "No auction print yet"
@@ -11397,7 +11463,7 @@
             </div>
             <div class="pre-bell-item">
               <small style="font-size:0.64rem;color:var(--ink-mute);text-transform:uppercase;font-weight:700;display:block">Gamma strikes</small>
-              <b style="font-size:1.0rem;font-family:var(--mono);color:var(--spark)">${pm.walls || "24,600 / 24,400"}</b>
+              <b style="font-size:1.0rem;font-family:var(--mono);color:var(--spark)">${pm.walls || "unavailable"}</b>
             </div>
             <div class="pre-bell-item">
               <small style="font-size:0.64rem;color:var(--ink-mute);text-transform:uppercase;font-weight:700;display:block">Favored Opening Play</small>
@@ -11426,7 +11492,12 @@
         const isSettled = post && (post.is_post_market || post.post_market_settled);
         if (isSettled) {
           postCard.style.display = "block";
-          const settleSpot = (post.settlement_spot && post.settlement_spot > 0) ? post.settlement_spot : state.spot;
+          // Settlement print from the post-market seal only — never invent from tab/WS spot.
+          const settleRaw = Number(post.settlement_spot);
+          const hasSettle = Number.isFinite(settleRaw) && settleRaw > 0;
+          const settleTxt = hasSettle
+            ? `₹${settleRaw.toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 2 })}`
+            : "—";
           const dateTag = post.date ? ` · ${post.date}` : "";
           postCard.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
@@ -11439,7 +11510,7 @@
             <div class="pre-bell-grid" style="margin-bottom:12px">
               <div class="pre-bell-item">
                 <small style="font-size:0.64rem;color:var(--ink-mute);text-transform:uppercase;font-weight:700;display:block">Settlement Spot</small>
-                <b style="font-size:1.1rem;font-family:var(--mono);color:var(--ink)">₹${Number(settleSpot).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 2 })}</b>
+                <b style="font-size:1.1rem;font-family:var(--mono);color:var(--ink)">${settleTxt}</b>
               </div>
               <div class="pre-bell-item">
                 <small style="font-size:0.64rem;color:var(--ink-mute);text-transform:uppercase;font-weight:700;display:block">Session Range (H / L)</small>
@@ -12268,8 +12339,18 @@
   }
 
   function headerExecFromBook(data) {
-    if (data.exec_session_status) return data.exec_session_status;
-    const spotNum = Number(data.spot);
+    if (data.exec_session_status) {
+      // Live: WS owns the LTP print. Rewrite book exec text so the strip matches
+      // #spot-price-display instead of a poll-age spot embedded in exec_session_status.
+      const wsDriving = state.ws && state.ws.readyState === 1 && marketOpenFrom(data);
+      if (wsDriving && Number(state.spot) > 0) {
+        const liveTxt = `₹${Number(state.spot).toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`;
+        return String(data.exec_session_status).replace(/Spot ₹[\d,]+\.?\d*/g, `Spot ${liveTxt}`);
+      }
+      return data.exec_session_status;
+    }
+    const wsDriving = state.ws && state.ws.readyState === 1 && marketOpenFrom(data);
+    const spotNum = Number(wsDriving && Number(state.spot) > 0 ? state.spot : data.spot);
     const spotTxt = Number.isFinite(spotNum) && spotNum > 0 ? `₹${spotNum.toLocaleString("en-IN")}` : "";
     const reg = data.kpis && data.kpis.regime && data.kpis.regime.val ? data.kpis.regime.val : "";
     if (!marketOpenFrom(data)) {

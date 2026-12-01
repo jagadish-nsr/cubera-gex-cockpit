@@ -1214,14 +1214,26 @@ def _overlay_sqlite_kpis(dash, sym: str):
 
 
 def _overlay_live_spot(dash, sym: str):
-    """Stamp live index/futures prints onto a published GEX snapshot. No network."""
+    """Stamp live index/futures prints onto a published GEX snapshot. No network.
+
+    Preserves ``chain_spot`` (book geometry) before overwriting ``levels.spot`` with
+    the quote-lane LTP. Quote and chain are different books; walls stay on the chain.
+    """
     if dash is None or getattr(dash, "levels", None) is None:
         return dash
+    book_px = float(getattr(dash.levels, "spot", 0) or 0)
+    if getattr(dash, "chain_spot", None) is None and book_px > 0:
+        dash = copy.copy(dash)
+        dash.chain_spot = book_px
+        if not getattr(dash, "spot_source", None):
+            dash.spot_source = "chain"
     try:
         from app.spot_ticker import latest as spot_latest
         ohlc = spot_latest(sym)
+        overlay_src = "quote"
     except Exception:
         ohlc = None
+        overlay_src = "quote"
     if not ohlc:
         # EXTERNAL serve has an empty in-process store; ingest may have written
         # today's LTP to SQLite during cash pre-open (09:00) or live hours.
@@ -1232,6 +1244,7 @@ def _overlay_live_spot(dash, sym: str):
                 snap_ltp = snap.get("spot")
                 if snap_ltp is not None and float(snap_ltp) > 0:
                     ohlc = {"ltp": float(snap_ltp)}
+                    overlay_src = "snapshot"
         except Exception:
             ohlc = None
     if not ohlc:
@@ -1240,9 +1253,11 @@ def _overlay_live_spot(dash, sym: str):
     if not ltp or float(ltp) <= 0:
         return dash
     dash = copy.copy(dash)
+    if getattr(dash, "chain_spot", None) is None and book_px > 0:
+        dash.chain_spot = book_px
     dash.levels = copy.copy(dash.levels)
     dash.levels.spot = float(ltp)
-    fut = None
+    dash.spot_source = overlay_src
     try:
         from app import spot_ticker as _st
         rec = _st._STORE.get(sym) or {}
@@ -1668,31 +1683,16 @@ def _level_pcr(dash: Any, name: str) -> float | None:
 def _extract_active_pcr(dash: Any) -> float | None:
     """Put open interest over call open interest for every strike in the selected window.
 
-    The 21-strike band stays on the caption. It is not the headline.
-    A missing book is missing. It is not a PCR of 1.00.
+    Single source: ``levels.pcr_oi`` (legacy alias ``levels.pcr`` on older pickles).
+    The 21-strike band (``pcr_near``) stays on the caption — never the headline.
+    Missing stays missing. Never recompute from contracts or raw_agg here.
     """
     if not dash:
         return None
-    full = _level_pcr(dash, "pcr_oi") or _level_pcr(dash, "pcr")
+    full = _level_pcr(dash, "pcr_oi")
     if full is not None:
         return full
-    near = _level_pcr(dash, "pcr_near")
-    if near is not None:
-        return near
-    raw = getattr(dash, "raw_agg", None) or getattr(dash, "oi_volume", None) or {}
-    pcr = _positive_pcr(raw.get("pcr_oi")) or _positive_pcr(raw.get("pcr"))
-    if pcr is not None:
-        return pcr
-    if hasattr(dash, "contracts") and isinstance(dash.contracts, pd.DataFrame) and not dash.contracts.empty:
-        try:
-            df = dash.contracts
-            c_oi = float(df[df["type"] == "C"]["oi"].sum())
-            p_oi = float(df[df["type"] == "P"]["oi"].sum())
-            if c_oi > 0:
-                return round(p_oi / c_oi, 4)
-        except Exception:
-            pass
-    return None
+    return _level_pcr(dash, "pcr")
 
 
 def _single_expiry_window(window: str) -> bool:
@@ -1760,23 +1760,120 @@ def _extract_active_atm_iv(dash: Any) -> float | None:
 
 
 def _extract_active_spot(dash: Any, sym: str = "NIFTY") -> float:
-    """Extract authentic spot price with index-aware fallback."""
+    """Display spot from the book after quote overlay. Never invent from OHLC or strikes.
+
+    After ``_overlay_live_spot``, ``levels.spot`` is the quote-lane LTP. The GEX
+    geometry print is ``dash.chain_spot``. Day OHLC and median strike are not spot.
+    """
+    del sym
     if dash and hasattr(dash, "levels") and dash.levels:
         s = getattr(dash.levels, "spot", None)
-        if s and float(s) > 100.0:
-            return float(s)
-    if dash and hasattr(dash, "day_ohlc") and dash.day_ohlc:
-        c = dash.day_ohlc.get("close") or dash.day_ohlc.get("ltp") or dash.day_ohlc.get("open")
-        if c and float(c) > 100.0:
-            return float(c)
-    if dash and hasattr(dash, "contracts") and isinstance(dash.contracts, pd.DataFrame) and not dash.contracts.empty:
         try:
-            med = float(dash.contracts["strike"].median())
-            if med > 100.0:
-                return med
-        except Exception:
+            if s is not None and float(s) > 0:
+                return float(s)
+        except (TypeError, ValueError):
             pass
-    return 0.0
+    try:
+        cs = float(getattr(dash, "chain_spot", 0) or 0) if dash else 0.0
+    except (TypeError, ValueError):
+        cs = 0.0
+    return cs if cs > 0 else 0.0
+
+
+def _extract_chain_spot(dash: Any) -> float:
+    """Spot the GEX book was computed at. Independent of quote overlay.
+
+    Never fall back to ``levels.spot`` after a quote overlay — that print is LTP,
+    not book geometry. Un-overlaid books (``spot_source`` in {None, \"chain\"}) may
+    still read ``levels.spot`` as the book print.
+    """
+    if dash is None:
+        return 0.0
+    try:
+        cs = float(getattr(dash, "chain_spot", 0) or 0)
+    except (TypeError, ValueError):
+        cs = 0.0
+    if cs > 0:
+        return cs
+    source = str(getattr(dash, "spot_source", None) or "chain")
+    if source not in ("chain",):
+        # Quote/snapshot overlay already moved levels.spot — chain_spot missing is loud.
+        return 0.0
+    lv = getattr(dash, "levels", None)
+    if lv is None:
+        return 0.0
+    try:
+        return float(getattr(lv, "spot", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _spot_sot_pack(dash: Any, sym: str = "NIFTY") -> dict:
+    """Canonical spot fields for every tab payload. One display print, one book print.
+
+    Missing chain_spot stays 0 — never collapsed onto the display LTP (that hid
+    quote-vs-book divergence). Staleness flags ride the pack when the chain held.
+    """
+    spot = _extract_active_spot(dash, sym)
+    chain = _extract_chain_spot(dash)
+    source = getattr(dash, "spot_source", None) if dash is not None else None
+    if not source and spot > 0:
+        source = "chain"
+    spot_stale = bool(getattr(dash, "spot_stale", False)) if dash is not None else False
+    try:
+        spot_held_s = float(getattr(dash, "spot_held_s", 0) or 0) if dash is not None else 0.0
+    except (TypeError, ValueError):
+        spot_held_s = 0.0
+    return {
+        "spot": spot,
+        "chain_spot": chain if chain > 0 else 0.0,
+        "spot_source": source,
+        "spot_stale": spot_stale,
+        "spot_held_s": round(spot_held_s, 1) if spot_held_s > 0 else 0.0,
+        "chain_spot_missing": bool(spot > 0 and chain <= 0 and source in ("quote", "snapshot")),
+    }
+
+
+def _attach_spot_sot(payload: dict, dash: Any, sym: str = "NIFTY") -> dict:
+    """Stamp spot / chain_spot / spot_source onto any tab response.
+
+    Never raises into a tab handler — a bad dash must not 500 the whole payload.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    try:
+        payload.update(_spot_sot_pack(dash, sym))
+    except Exception as exc:
+        log.debug("spot SoT attach skipped for %s: %s", sym, exc)
+        payload.setdefault("spot", 0.0)
+        payload.setdefault("chain_spot", 0.0)
+        payload.setdefault("spot_source", None)
+        payload.setdefault("spot_stale", False)
+        payload.setdefault("spot_held_s", 0.0)
+        payload.setdefault("chain_spot_missing", False)
+    return payload
+
+
+def _fill_pm_walls_from_book(pm_state: dict, dash: Any) -> dict:
+    """Discovery seal owns walls/flip. Live book fills gaps only — never overwrites."""
+    if not isinstance(pm_state, dict):
+        return pm_state
+    lv = getattr(dash, "levels", None) if dash is not None else None
+    if lv is None:
+        return pm_state
+    if not float(pm_state.get("call_wall") or 0):
+        cw = float(getattr(lv, "call_wall", 0) or 0)
+        if cw > 0:
+            pm_state["call_wall"] = cw
+    if not float(pm_state.get("put_wall") or 0):
+        pw = float(getattr(lv, "put_wall", 0) or 0)
+        if pw > 0:
+            pm_state["put_wall"] = pw
+    if not float(pm_state.get("gamma_flip") or 0):
+        flip = _extract_active_gamma_flip(dash, getattr(dash, "symbol", "") or "NIFTY")
+        if flip:
+            pm_state["gamma_flip"] = flip
+    return pm_state
 
 
 def _extract_active_dte(dash: Any, default_days: float | None = None) -> float | None:
@@ -2306,8 +2403,10 @@ def _price(*vals) -> float:
 
 
 def _status_day_ohlc(dash, quote: dict | None, snap: dict | None, spot: float, market_open: bool) -> dict:
-    """Day range for /api/status.
+    """Day range for /api/status from one complete source — never mix fields.
 
+    Live session → quote lane. Sealed / off-market → chain ``day_ohlc``, else
+    snapshot SQLite. Missing fields stay 0; they are not filled from another book.
     While the session is open, Dhan's OHLC ``close`` is the previous session and is
     stored as ``prev_close``. After the close, the last trade is the session close.
     """
@@ -2316,23 +2415,58 @@ def _status_day_ohlc(dash, quote: dict | None, snap: dict | None, spot: float, m
         raw = {}
     q = quote or {}
     db = snap or {}
-    ltp = _price(raw.get("ltp"), q.get("spot"), spot)
-    prev = _price(raw.get("prev_close"), q.get("prev_close"), db.get("prev_close"))
-    close = _price(raw.get("close"))
-    if close <= 0 and not market_open:
-        close = _price(ltp, prev, spot)
-    out = {
-        "open": _price(raw.get("open"), q.get("open"), db.get("open"), spot),
-        "high": _price(raw.get("high"), q.get("high"), db.get("high"), spot),
-        "low": _price(raw.get("low"), q.get("low"), db.get("low"), spot),
-        "close": close,
-        "ltp": ltp,
-    }
-    if prev > 0:
-        out["prev_close"] = prev
-    if raw.get("as_of"):
-        out["as_of"] = raw["as_of"]
-    return out
+
+    def _pack(src: dict, *, ltp_keys: tuple, prev_keys: tuple, close_keys: tuple, source: str) -> dict | None:
+        ltp = _price(*(src.get(k) for k in ltp_keys))
+        open_px = _price(src.get("open"))
+        high_px = _price(src.get("high"))
+        low_px = _price(src.get("low"))
+        # A usable day pack needs an LTP or an open. Empty dicts are not a source.
+        if ltp <= 0 and open_px <= 0:
+            return None
+        prev = _price(*(src.get(k) for k in prev_keys))
+        close = _price(*(src.get(k) for k in close_keys))
+        if close <= 0 and not market_open:
+            close = _price(ltp, prev)
+        out = {
+            "open": open_px,
+            "high": high_px,
+            "low": low_px,
+            "close": close,
+            "ltp": ltp if ltp > 0 else _price(spot),
+            "source": source,
+        }
+        if prev > 0:
+            out["prev_close"] = prev
+        if src.get("as_of"):
+            out["as_of"] = src["as_of"]
+        return out
+
+    chosen = None
+    if market_open:
+        chosen = _pack(
+            q, ltp_keys=("spot", "ltp"), prev_keys=("prev_close",), close_keys=("close",), source="quote",
+        )
+        if chosen is None:
+            chosen = _pack(
+                raw, ltp_keys=("ltp", "close"), prev_keys=("prev_close",), close_keys=("close",), source="chain",
+            )
+    else:
+        chosen = _pack(
+            raw, ltp_keys=("ltp", "close"), prev_keys=("prev_close",), close_keys=("close",), source="chain",
+        )
+        if chosen is None:
+            chosen = _pack(
+                db, ltp_keys=("spot",), prev_keys=("prev_close",), close_keys=("close", "spot"), source="snapshot",
+            )
+        if chosen is None:
+            chosen = _pack(
+                q, ltp_keys=("spot", "ltp"), prev_keys=("prev_close",), close_keys=("close",), source="quote",
+            )
+    if chosen is None:
+        px = _price(spot)
+        return {"open": 0.0, "high": 0.0, "low": 0.0, "close": px, "ltp": px, "source": "none"}
+    return chosen
 
 
 # --------------------------------------------------------------------------
@@ -2476,16 +2610,10 @@ async def get_status(symbol: Optional[str] = None, window: Optional[str] = None)
             feed_subtext = (
                 f"Chain spot unchanged for {held_m}m. This print is not a live tick."
             )
-    pm_st = dict(get_pre_market_state(sym) or {})
-    if lv is not None:
-        if not pm_st.get("call_wall"):
-            pm_st["call_wall"] = float(getattr(lv, "call_wall", 0) or 0)
-        if not pm_st.get("put_wall"):
-            pm_st["put_wall"] = float(getattr(lv, "put_wall", 0) or 0)
-        flip_st = float(getattr(lv, "flip", 0) or 0)
-        if flip_st > 0 and not pm_st.get("gamma_flip"):
-            pm_st["gamma_flip"] = flip_st
-    _attach_opening_watch(pm_st, symbol=sym, dash=dash)
+    # Prefer the loaded book for status (may be off-market sealed). Fill seal gaps only.
+    status_dash = dash if dash is not None else offmarket_book
+    pm_st = _fill_pm_walls_from_book(dict(get_pre_market_state(sym) or {}), status_dash)
+    _attach_opening_watch(pm_st, symbol=sym, dash=status_dash)
     is_pre_bell_ephemeral = _is_pre_bell_ephemeral(now_ist, sess_phase, pm_st)
 
     from data.dhan import token_status
@@ -2520,46 +2648,75 @@ async def get_status(symbol: Optional[str] = None, window: Optional[str] = None)
             from app.dhan_sync import offmarket_refresh_line
             feed_subtext = offmarket_refresh_line(data_refreshed_at, morning=is_morning_briefing)
     real_ohlc = _status_day_ohlc(dash, q, db_snap, spot, is_live)
+    # India VIX: one source. Live → quote lane; off-market → chain, else snapshot.
     vix_from_dash = getattr(dash, "india_vix", None) if dash is not None else None
     vix_last = None
-    vix_candidates = [
-        q.get("vix"),
-        (vix_from_dash or {}).get("last") if isinstance(vix_from_dash, dict) else None,
-        db_snap.get("vix"),
-    ]
-    if not is_live:
-        vix_candidates = [
-            (vix_from_dash or {}).get("last") if isinstance(vix_from_dash, dict) else None,
-            db_snap.get("vix"),
-            q.get("vix"),
-        ]
-    for candidate in vix_candidates:
+    vix_pct = None
+    vix_source = None
+
+    def _vix_num(val):
         try:
-            n = float(candidate)
+            n = float(val)
         except (TypeError, ValueError):
-            continue
-        if n == n and n > 0:
-            vix_last = n
-            break
-    vix_chg = q.get("vix_chg")
-    try:
-        vix_pct = float(vix_chg) if vix_chg is not None else None
-    except (TypeError, ValueError):
-        vix_pct = None
+            return None
+        if n != n or n <= 0:
+            return None
+        return n
+
+    if is_live:
+        vix_last = _vix_num(q.get("vix"))
+        if vix_last is not None:
+            vix_source = "quote"
+            try:
+                vix_pct = float(q["vix_chg"]) if q.get("vix_chg") is not None else None
+            except (TypeError, ValueError):
+                vix_pct = None
+        else:
+            vix_last = _vix_num((vix_from_dash or {}).get("last") if isinstance(vix_from_dash, dict) else None)
+            if vix_last is not None:
+                vix_source = "chain"
+    else:
+        vix_last = _vix_num((vix_from_dash or {}).get("last") if isinstance(vix_from_dash, dict) else None)
+        if vix_last is not None:
+            vix_source = "chain"
+        else:
+            vix_last = _vix_num(db_snap.get("vix"))
+            if vix_last is not None:
+                vix_source = "snapshot"
     real_vix = {
         "last": vix_last,
         "change": None,
         "pct_change": vix_pct,
+        "source": vix_source,
     }
 
     sched = compute_session_schedule_info(now_ist)
+    sot_dash = status_dash if status_dash is not None else dash
+    sot = _spot_sot_pack(sot_dash, sym) if sot_dash is not None else {
+        "spot": spot,
+        "chain_spot": 0.0,
+        "spot_source": "quote" if spot > 0 else None,
+        "spot_stale": False,
+        "spot_held_s": 0.0,
+        "chain_spot_missing": bool(spot > 0),
+    }
+    # Header display spot stays on the quote lane when live; book geometry is chain_spot.
+    if spot > 0:
+        sot["spot"] = spot
+        if not sot.get("spot_source") or (is_live and q.get("spot")):
+            sot["spot_source"] = "quote" if (is_live and _px(q.get("spot"))) else sot.get("spot_source")
 
     return {
         "symbol": sym,
         "label": idx.label,
         "exchange": idx.exchange,
         "lot_size": idx.lot_size,
-        "spot": spot,
+        "spot": sot["spot"],
+        "chain_spot": sot["chain_spot"],
+        "spot_source": sot["spot_source"],
+        "spot_stale": bool(sot.get("spot_stale")),
+        "spot_held_s": sot.get("spot_held_s") or 0.0,
+        "chain_spot_missing": bool(sot.get("chain_spot_missing")),
         "future_price": fut,
         "basis": basis,
         "day_ohlc": real_ohlc,
@@ -2885,7 +3042,10 @@ async def expiry_freeze(symbol: Optional[str] = None):
 
 
 def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) -> dict:
-    spot = _extract_active_spot(dash, sym)
+    sot = _spot_sot_pack(dash, sym)
+    spot = float(sot["spot"] or 0)
+    chain_spot = float(sot["chain_spot"] or 0)
+    spot_source = sot["spot_source"]
 
     if config.is_market_open():
         _kick_commentary_eval(sym, dash)
@@ -3100,12 +3260,8 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             # Column is call-minus-put balance, not the stored call+put total.
             net_stk_gex = _strike_balance_gex(call_gex, put_gex)
             net_stk_dex = float(prow.get("net_dex") or 0.0)
-        elif stk in strike_oi_map:
-            call_gex = strike_oi_map[stk]["C"]
-            put_gex = strike_oi_map[stk]["P"]
-            net_stk_gex = call_gex - put_gex
-            net_stk_dex = 0.0
         else:
+            # OI is not GEX. A missing per-strike greek row stays zero — never paint OI as gamma.
             call_gex = 0.0
             put_gex = 0.0
             net_stk_gex = 0.0
@@ -3403,14 +3559,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     total_cockpit_cards = pinned_count + fresh_count
 
     # Pre-Market Discovery Summary (09:07:30 Equilibrium & Opening Shock)
-    pm_state = dict(get_pre_market_state(sym) or {})
-    lv_pm = getattr(dash, "levels", None)
-    if lv_pm is not None:
-        pm_state["call_wall"] = float(getattr(lv_pm, "call_wall", 0) or 0)
-        pm_state["put_wall"] = float(getattr(lv_pm, "put_wall", 0) or 0)
-        flip_lv = float(getattr(lv_pm, "flip", 0) or 0)
-        if flip_lv > 0:
-            pm_state["gamma_flip"] = flip_lv
+    pm_state = _fill_pm_walls_from_book(dict(get_pre_market_state(sym) or {}), dash)
     if pm_state.get("is_morning_briefing") and not pm_state.get("is_discovered"):
         from data.pre_post_market import stamp_morning_briefing
         if not pm_state.get("snapshot_stale") and not pm_state.get("oi_as_of_display"):
@@ -3522,6 +3671,11 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     payload = {
         "symbol": sym,
         "spot": spot,
+        "chain_spot": chain_spot,
+        "spot_source": spot_source,
+        "spot_stale": bool(sot.get("spot_stale")),
+        "spot_held_s": sot.get("spot_held_s") or 0.0,
+        "chain_spot_missing": bool(sot.get("chain_spot_missing")),
         "gamma_flip": flip_val or 0.0,
         "kpis": kpis,
         "gamma_blast": gamma_blast,
@@ -4161,6 +4315,7 @@ def _wall_chase_watch_sync(sym: str, idx: Any, dash: DashboardData, empty: dict)
             magnet=magnet,
             flip=flip,
         )
+        sot = _spot_sot_pack(dash, sym)
         row = {
             "symbol": sym,
             "active": active,
@@ -4180,7 +4335,9 @@ def _wall_chase_watch_sync(sym: str, idx: Any, dash: DashboardData, empty: dict)
             "kill": str(alert.get("kill") or ""),
             "signal_type": str(alert.get("signal_type") or ""),
             "signal_score": int(alert.get("signal_score") or 0),
-            "spot": round(spot, 2),
+            "spot": round(float(sot["spot"] or spot), 2),
+            "chain_spot": round(float(sot["chain_spot"] or 0), 2),
+            "spot_source": sot["spot_source"],
             "call_wall": cw,
             "put_wall": pw,
             "magnet": magnet,
@@ -4292,7 +4449,7 @@ async def get_target_engine(
             "ladder": [],
             "scenario_set": None,
         }
-    spot = float(dash.levels.spot or 0.0)
+    spot = _extract_active_spot(dash, sym)
 
     sc_set = res.scenario_set
     dial = compose_confluence_dial(sc_set, getattr(res, "feature_vector", None))
@@ -4457,9 +4614,8 @@ async def get_target_engine(
     atm_stk = round(spot / stk_step) * stk_step
     nearby_21_strikes = [int(atm_stk + i * stk_step) for i in range(-10, 11)]
 
-    return {
+    return _attach_spot_sot({
         "symbol": sym,
-        "spot": spot,
         "base_fut": float(getattr(dash.levels, "future_price", spot) or spot),
         "lot_size": idx.lot_size,
         "atm_strike": atm_stk,
@@ -4480,7 +4636,7 @@ async def get_target_engine(
         },
         "candidates": ranked_candidates,
         "features": feat_rows,
-    }
+    }, dash, sym)
 
 
 @app.post("/api/target-engine/reprice")
@@ -4491,8 +4647,9 @@ async def reprice_target_engine(payload: dict = Body(...)):
     dash = _dash_or_503(await _aload_active_dashboard(sym, win), sym)
     idx = config.get_index(sym)
     lot_sz = idx.lot_size
+    sot = _spot_sot_pack(dash, sym)
+    spot = float(sot["spot"] or 0)
     base_fut = float(getattr(dash.levels, "future_price", None) or 0.0)
-    spot = float(getattr(dash.levels, "spot", None) or 0.0)
     if spot <= 0 and base_fut <= 0:
         raise HTTPException(status_code=503, detail="No live spot for this book")
     if spot <= 0:
@@ -4813,16 +4970,22 @@ def _get_recommendations_sync(
     eff_metrics = get_strategy_effectiveness_metrics(sym)
     eff_summary = summarize_effectiveness(eff_metrics if isinstance(eff_metrics, list) else [])
 
+    # Spot SoT: published/overlaid book. Never SQLite KPI rows or a stale recs.spot mix.
+    dash = _load_active_dashboard(sym, win)
+    sot = _spot_sot_pack(dash, sym) if dash is not None else {
+        "spot": 0.0, "chain_spot": 0.0, "spot_source": None,
+    }
+    spot = float(sot["spot"] or 0)
+
     if not is_open:
-        from data.market_snapshot import get_snapshot
-        snap = get_snapshot(sym) or {}
-        spot = float(snap.get("spot") or 0)
-        pm_closed = dict(get_pre_market_state(sym) or {})
-        _attach_opening_watch(pm_closed, symbol=sym, dash=None)
+        pm_closed = _fill_pm_walls_from_book(dict(get_pre_market_state(sym) or {}), dash)
+        _attach_opening_watch(pm_closed, symbol=sym, dash=dash)
         opening_watch = pm_closed.get("opening_watch") or {}
         return {
             "symbol": sym,
             "spot": spot,
+            "chain_spot": sot["chain_spot"],
+            "spot_source": sot["spot_source"],
             "hud": hud,
             "is_market_closed": True,
             "opening_watch": opening_watch,
@@ -4850,9 +5013,13 @@ def _get_recommendations_sync(
         }
 
     recs = _latest_rec_batch(sym, win)
-    from app.spot_ticker import latest_quote
-    q = latest_quote(sym) or {}
-    spot = float((recs.spot if recs is not None else 0) or q.get("spot") or 0)
+    if spot <= 0:
+        from app.spot_ticker import latest_quote
+        q = latest_quote(sym) or {}
+        spot = float(q.get("spot") or 0)
+        if spot > 0:
+            sot["spot"] = spot
+            sot["spot_source"] = "quote"
     if recs is None:
         _ensure_rec_publisher()
         from analytics.trade_ideas import RecommendationBatch
@@ -4883,6 +5050,8 @@ def _get_recommendations_sync(
     return {
         "symbol": sym,
         "spot": spot,
+        "chain_spot": sot["chain_spot"],
+        "spot_source": sot["spot_source"],
         "hud": hud,
         "is_market_closed": not is_open,
         "top_recommended_side": recs.top_recommended_side,
@@ -6295,7 +6464,8 @@ def _finalize_go_decision_sync(sym: str, win: str, decision) -> dict:
     wu = str(prefs_out.get("webhook_url") or "")
     if wu:
         prefs_out["webhook_url"] = wu[:24] + "…" if len(wu) > 24 else wu
-    return {
+    dash = _load_active_dashboard(sym, win)
+    return _attach_spot_sot({
         "symbol": sym,
         "window": win,
         "prefs": prefs_out,
@@ -6303,7 +6473,7 @@ def _finalize_go_decision_sync(sym: str, win: str, decision) -> dict:
         "notify": notify,
         "auto_stage": auto_stage,
         "working": working,
-    }
+    }, dash, sym)
 
 
 @app.get("/api/go/feed")
@@ -6350,13 +6520,13 @@ async def get_go_feed(
                 log.debug("go feed EMIT ledger: %s", exc)
             if items[0].get("state") == "FIRE":
                 auto_stage = _go_maybe_auto_stage_fire(items[0])
-        return {
+        return _attach_spot_sot({
             "symbol": sym,
             "window": win,
             "mode": md,
             "items": items,
             "auto_stage": auto_stage,
-        }
+        }, dash, sym)
 
     return await asyncio.to_thread(_finalize_feed_sync)
 
@@ -6382,8 +6552,8 @@ async def get_go_open(symbol: Optional[str] = None, window: Optional[str] = None
     iv, _rv = _go_iv_rv(dash, sym)
     iv_dec = (float(iv) / 100.0) if iv is not None and float(iv) > 0 else None
     idx = config.get_index(sym)
-    levels = getattr(dash, "levels", None) if dash else None
-    spot_live = float(getattr(levels, "spot", 0) or 0) if levels is not None else 0.0
+    sot = _spot_sot_pack(dash, sym) if dash is not None else {"spot": 0.0, "chain_spot": 0.0, "spot_source": None}
+    spot_live = float(sot["spot"] or 0)
 
     for row in rows:
         row["trail"] = {
@@ -6413,7 +6583,11 @@ async def get_go_open(symbol: Optional[str] = None, window: Optional[str] = None
         )
         row["contracts"] = contracts_raw
         row["strategy_type"] = decision.get("strategy_type") or row.get("strategy_key")
-    return {"symbol": sym, "open": rows, "spot": spot_live or None, "iv_pct": iv}
+    return _attach_spot_sot({
+        "symbol": sym,
+        "open": rows,
+        "iv_pct": iv,
+    }, dash, sym)
 
 
 @app.post("/api/go/mark")
@@ -7469,7 +7643,8 @@ def _to_ist_chart_timestamp(dt_val) -> int:
 
 def _build_sentinel_tape(sym: str, tf: str, dash) -> dict:
     """SQLite and bar math for the tape. Runs off the event loop."""
-    spot = float(getattr(getattr(dash, "levels", None), "spot", 0.0) or 0.0)
+    sot = _spot_sot_pack(dash, sym) if dash is not None else {"spot": 0.0, "chain_spot": 0.0, "spot_source": None}
+    spot = float(sot["spot"] or 0)
     cw = float(getattr(getattr(dash, "levels", None), "call_wall", 0) or 0)
     pw = float(getattr(getattr(dash, "levels", None), "put_wall", 0) or 0)
 
@@ -7705,12 +7880,13 @@ def _build_sentinel_tape(sym: str, tf: str, dash) -> dict:
         regime_label = None
         regime_color = "var(--ink-mute)"
 
-    return {
+    return _attach_spot_sot({
         "symbol": sym,
         "timeframe": tf,
-        "call_wall": float(getattr(getattr(dash, "levels", None), "call_wall", 0.0) or 0),
-        "put_wall": float(getattr(getattr(dash, "levels", None), "put_wall", 0.0) or 0),
+        "call_wall": cw,
+        "put_wall": pw,
         "gamma_flip": _extract_active_gamma_flip(dash, sym),
+        "magnet": float(getattr(getattr(dash, "levels", None), "magnet", 0.0) or 0) or None,
         "kpis": {
             "cvd_regime": session_regime,
             "net_cvd": None if session_net is None else f"{session_net:+,.0f}",
@@ -7738,15 +7914,20 @@ def _build_sentinel_tape(sym: str, tf: str, dash) -> dict:
         "daily_suite": daily_suite_items,
         "signals": signal_feed,
         "block_tape": tape,
-    }
+    }, dash, sym)
 
 
 @app.get("/api/sentinel-tape")
 @app.get("/api/sentinel/tape")
-async def get_sentinel_tape(symbol: Optional[str] = None, timeframe: Optional[str] = "1m"):
+async def get_sentinel_tape(
+    symbol: Optional[str] = None,
+    timeframe: Optional[str] = "1m",
+    window: Optional[str] = None,
+):
     """Sentinel tape. The dashboard read stays on the loop. Bar math runs on a worker thread."""
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
-    dash = await _aload_active_dashboard(sym, "weekly")
+    win = window or _ACTIVE_STATE["window"]
+    dash = await _aload_active_dashboard(sym, win)
     return await asyncio.to_thread(_build_sentinel_tape, sym, timeframe or "1m", dash)
 
 
@@ -7872,8 +8053,10 @@ async def get_signal_efficiency(
         eff_report = None
 
     if eff_report and eff_report.total_signals > 0:
-        dash = await _aload_active_dashboard(sym, "weekly")
-        spot = float(getattr(getattr(dash, "levels", None), "spot", 0.0) or 0.0)
+        win = _ACTIVE_STATE["window"]
+        dash = await _aload_active_dashboard(sym, win)
+        sot = _spot_sot_pack(dash, sym)
+        spot = float(sot["spot"] or 0.0)
         atm_iv = _extract_active_atm_iv(dash)
         dte_raw = getattr(dash, "dte_now", None) if dash is not None else None
         try:
@@ -7985,10 +8168,11 @@ async def get_signal_efficiency(
 
 
 @app.get("/api/market-intel")
-async def get_market_intel(symbol: Optional[str] = None):
+async def get_market_intel(symbol: Optional[str] = None, window: Optional[str] = None):
     """Market Intelligence Tab: Macro verdict, Pre-Open Digest, sectors, heavyweights, news."""
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
-    dash = await _aload_active_dashboard(sym, "weekly")
+    win = window or _ACTIVE_STATE["window"]
+    dash = await _aload_active_dashboard(sym, win)
     return await asyncio.to_thread(_build_market_intel_sync, sym, dash)
 
 
@@ -8008,15 +8192,37 @@ def _build_market_intel_sync(sym: str, dash: Optional[DashboardData]) -> dict:
             news_snap = dict(news_snap)
             news_snap["headlines"] = enrich_headlines_with_tags(news_snap.get("headlines") or [])
 
-        # Compute authentic spot change pct from dashboard day_ohlc / levels
-        spot = _extract_active_spot(dash, sym)
+        # Spot % change: one lane end-to-end. Live → quote spot vs quote prev_close.
+        # Off-market → sealed day_ohlc (or book spot vs day_ohlc prev_close).
+        sot = _spot_sot_pack(dash, sym)
+        spot = float(sot["spot"] or 0)
         spot_chg = 0.0
-        ref_px = None
-        if dash and hasattr(dash, "day_ohlc") and dash.day_ohlc:
-            ref_px = float(dash.day_ohlc.get("prev_close") or dash.day_ohlc.get("open") or 0.0)
-        if (not ref_px or ref_px <= 0) and dash and hasattr(dash, "levels") and dash.levels:
-            ref_px = float(getattr(dash.levels, "prev_close", 0.0) or getattr(dash.levels, "day_open", 0.0) or 0.0)
-        if spot > 0 and ref_px and ref_px > 0:
+        ref_px = 0.0
+        try:
+            from app.spot_ticker import latest_quote
+            q = latest_quote(sym) or {}
+        except Exception:
+            q = {}
+        if config.is_market_open() and float(q.get("spot") or 0) > 0:
+            spot = float(q["spot"])
+            try:
+                ref_px = float(q.get("prev_close") or 0.0)
+            except (TypeError, ValueError):
+                ref_px = 0.0
+            sot["spot"] = spot
+            sot["spot_source"] = "quote"
+        else:
+            if dash and isinstance(getattr(dash, "day_ohlc", None), dict):
+                try:
+                    ref_px = float(dash.day_ohlc.get("prev_close") or 0.0)
+                except (TypeError, ValueError):
+                    ref_px = 0.0
+            if ref_px <= 0:
+                try:
+                    ref_px = float(q.get("prev_close") or 0.0)
+                except (TypeError, ValueError):
+                    ref_px = 0.0
+        if spot > 0 and ref_px > 0:
             spot_chg = round(((spot - ref_px) / ref_px) * 100.0, 2)
 
         intel = compute_market_intelligence(sec_snap, news_snap, spot_chg_pct=spot_chg)
@@ -8084,7 +8290,7 @@ def _build_market_intel_sync(sym: str, dash: Optional[DashboardData]) -> dict:
         sent_color = "var(--go)" if news.sentiment_label == "BULLISH" else ("var(--stop)" if news.sentiment_label == "BEARISH" else "var(--ink-mute)")
         align_color = "var(--go)" if "BULLISH" in intel.alignment else ("var(--stop)" if "BEARISH" in intel.alignment else "var(--warn)")
 
-        return {
+        payload = {
             "symbol": sym,
             "session_phase": phase_code,
             "macro_verdict": intel.macro_verdict,
@@ -8128,6 +8334,12 @@ def _build_market_intel_sync(sym: str, dash: Optional[DashboardData]) -> dict:
             "news_headlines": headlines,
             "news_categories": categories,
         }
+        # Preserve quote-lane spot chosen above for %chg; stamp full SoT pack.
+        out = _attach_spot_sot(payload, dash, sym)
+        out["spot"] = spot
+        out["spot_source"] = sot.get("spot_source") or out.get("spot_source")
+        out["spot_chg_pct"] = spot_chg
+        return out
     except Exception as e:
         log.exception("Error in get_market_intel: %s", e)
         return {
@@ -8186,7 +8398,9 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     win = window or _ACTIVE_STATE["window"]
     dash = _dash_or_503(await _aload_active_dashboard(sym, win), sym)
-    spot = _extract_active_spot(dash, sym)
+    sot = _spot_sot_pack(dash, sym)
+    spot = float(sot["spot"] or 0)
+    idx = config.get_index(sym)
 
     # Expected move calculation
     atm_iv = _extract_active_atm_iv(dash)
@@ -8200,7 +8414,7 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
 
     # Authentic Strike Buildup Matrix derived from snapshot oi_strikes
     from analytics.buildup import build_strike_matrix
-    step = 50 if sym == "NIFTY" else 100
+    step = float(idx.strike_step)
     center = round(spot / step) * step
     buildup_rows = []
 
@@ -8347,9 +8561,8 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
     if term_diff is not None:
         term_label = "Near expiry IV above the next" if term_diff < 0 else "Next expiry IV above the near"
 
-    return {
+    return _attach_spot_sot({
         "symbol": sym,
-        "spot": spot,
         "kpis": kpis,
         "bias_rows": bias_rows,
         "expected_move": {
@@ -8375,19 +8588,21 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
         "shift_events": location_alerts,
         "location_alerts": location_alerts,
         "parity_monitor": parity_pack,
-    }
+    }, dash, sym)
 
 
 @app.get("/api/journal")
 @app.get("/api/journal/positions")
-async def get_journal(symbol: Optional[str] = None):
+async def get_journal(symbol: Optional[str] = None, window: Optional[str] = None):
     """Journal Tab: Open positions with live MTM, Risk HUD, Close position action, Manual entry."""
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     open_trades = journal_store.list_open_trades(symbol=sym if sym != "ALL" else None)
     closed_trades = journal_store.list_closed_trades(symbol=sym if sym != "ALL" else None)
 
-    dash = await _aload_active_dashboard(sym, "weekly")
-    spot = float(getattr(getattr(dash, "levels", None), "spot", 0.0) or 0.0)
+    win = window or _ACTIVE_STATE["window"]
+    dash = await _aload_active_dashboard(sym, win)
+    sot = _spot_sot_pack(dash, sym) if dash is not None else {"spot": 0.0, "chain_spot": 0.0, "spot_source": None}
+    spot = float(sot["spot"] or 0)
     default_lot = int(config.get_index(sym).lot_size) if sym != "ALL" else 0
 
     # Format open positions with simulated live tick MTM
@@ -8417,7 +8632,7 @@ async def get_journal(symbol: Optional[str] = None):
 
     tot_capital = sum(float(t.entry_net_premium or 0.0) * int(t.lot_size or default_lot or 0) for t in open_trades)
 
-    return {
+    return _attach_spot_sot({
         "symbol": sym,
         "open_positions": pos_list,
         "total_unrealized_mtm": round(total_unrealized_mtm, 0),
@@ -8427,7 +8642,7 @@ async def get_journal(symbol: Optional[str] = None):
             "total_capital_deployed": round(tot_capital, 0),
             "max_portfolio_drawdown_limit": "2.5%",
         },
-    }
+    }, dash, sym)
 
 
 @app.post("/api/journal/close-position")
@@ -8510,7 +8725,8 @@ async def paper_trade_structure(payload: dict = Body(...)):
             detail=f"No chain last price for {', '.join(missing)}. Nothing was booked.",
         )
 
-    spot = float(getattr(getattr(dash, "levels", None), "spot", 0) or 0)
+    sot = _spot_sot_pack(dash, sym)
+    spot = float(sot["spot"] or 0)
     levels = getattr(dash, "levels", None)
     view = getattr(dash, "view", None)
     try:
@@ -8521,6 +8737,8 @@ async def paper_trade_structure(payload: dict = Body(...)):
         entry_spot=spot,
         entry_levels={
             "spot": spot,
+            "chain_spot": sot["chain_spot"],
+            "spot_source": sot["spot_source"],
             "call_wall": float(getattr(levels, "call_wall", 0) or 0),
             "put_wall": float(getattr(levels, "put_wall", 0) or 0),
             "flip": float(getattr(levels, "flip", 0) or 0),
@@ -9059,10 +9277,11 @@ async def post_session_qa(request: Request):
 
 
 @app.get("/api/session-commentary")
-async def get_session_commentary(symbol: Optional[str] = None):
+async def get_session_commentary(symbol: Optional[str] = None, window: Optional[str] = None):
     """Session Commentary Tab: Strictly single trading session date narrative, Morning Anchor pre-market card, and post-market scorecard."""
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
-    dash = await _aload_active_dashboard(sym, "weekly")
+    win = window or _ACTIVE_STATE["window"]
+    dash = await _aload_active_dashboard(sym, win)
     return await asyncio.to_thread(_get_session_commentary_sync, sym, dash)
 
 
@@ -9111,37 +9330,33 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
             log.warning("Commentary synthesis error: %s", ex)
 
     # Pre-market state & projected shocks for Morning Anchor (whole day on commentary tab)
-    pm_state = dict(get_pre_market_state(sym) or {})
-    d_levels = getattr(dash, "levels", None) if dash is not None else None
-    disc_spot = float(pm_state.get("discovered_spot") or _extract_active_spot(dash, sym))
-    gap_pts = float(pm_state.get("gap_pts") or 0.0)
-    cw = getattr(d_levels, "call_wall", None) if d_levels is not None else None
-    pw = getattr(d_levels, "put_wall", None) if d_levels is not None else None
+    # Discovery seal owns walls/flip; live book fills gaps only.
+    pm_state = _fill_pm_walls_from_book(dict(get_pre_market_state(sym) or {}), dash)
+    # Discovered open is the seal only. Never use live auction LTP as the open.
     try:
-        cw = float(cw) if cw is not None and float(cw) > 0 else None
-        pw = float(pw) if pw is not None and float(pw) > 0 else None
+        disc_spot = float(pm_state.get("discovered_spot") or 0)
     except (TypeError, ValueError):
-        cw = pw = None
-    # Fall back to sealed pre_market walls when the loaded book has no levels yet.
-    if cw is None:
+        disc_spot = 0.0
+    if disc_spot <= 0 and pm_state.get("is_morning_briefing"):
         try:
-            cw_pm = float(pm_state.get("call_wall") or 0)
-            cw = cw_pm if cw_pm > 0 else None
+            disc_spot = float(pm_state.get("prev_close") or 0)
         except (TypeError, ValueError):
-            cw = None
-    if pw is None:
-        try:
-            pw_pm = float(pm_state.get("put_wall") or 0)
-            pw = pw_pm if pw_pm > 0 else None
-        except (TypeError, ValueError):
-            pw = None
-    flip = _extract_active_gamma_flip(dash, sym)
+            disc_spot = 0.0
+    gap_pts = float(pm_state.get("gap_pts") or 0.0)
+    try:
+        cw = float(pm_state.get("call_wall") or 0) or None
+    except (TypeError, ValueError):
+        cw = None
+    try:
+        pw = float(pm_state.get("put_wall") or 0) or None
+    except (TypeError, ValueError):
+        pw = None
+    try:
+        flip = float(pm_state.get("gamma_flip") or 0) or None
+    except (TypeError, ValueError):
+        flip = None
     if not flip:
-        try:
-            flip_pm = float(pm_state.get("gamma_flip") or 0)
-            flip = flip_pm if flip_pm > 0 else None
-        except (TypeError, ValueError):
-            flip = None
+        flip = _extract_active_gamma_flip(dash, sym)
 
     empty_shocks = {
         "atm_strike": None,
@@ -9200,13 +9415,16 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
         pm_state["straddle_shock_pct"] = shocks.get("straddle_shock_pct")
         pm_state["projected_strikes"] = list(shocks.get("projected_strikes") or [])
         pm_state["shocks_sealed"] = True
-    pm_state["call_wall"] = cw
-    pm_state["put_wall"] = pw
+    if cw and not float(pm_state.get("call_wall") or 0):
+        pm_state["call_wall"] = cw
+    if pw and not float(pm_state.get("put_wall") or 0):
+        pm_state["put_wall"] = pw
     cw_txt = f"{cw:,.0f}" if cw else "unavailable"
     pw_txt = f"{pw:,.0f}" if pw else "unavailable"
     pm_state["walls"] = f"{cw_txt} / {pw_txt}"
     if pm_state.get("is_morning_briefing") and not pm_state.get("is_discovered"):
-        pm_state["gamma_flip"] = flip
+        if flip and not float(pm_state.get("gamma_flip") or 0):
+            pm_state["gamma_flip"] = flip
         from data.pre_post_market import stamp_morning_briefing
         stamp_morning_briefing(pm_state)
     pm_state["favored_play"] = pm_state.get("favored_play") or "MAP ONLY"
@@ -9214,12 +9432,16 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
     if not pm_state.get("briefing") and pm_state.get("regime_briefing"):
         pm_state["briefing"] = pm_state["regime_briefing"]
     if not pm_state.get("briefing"):
-        if gap_pts > 0:
-            pm_state["briefing"] = f"Indicative open at ₹{disc_spot:,.0f} (+{gap_pts:,.1f} pts). Call-gamma strike {cw_txt}. Put-gamma strike {pw_txt}. Neither strike is a floor or a ceiling."
-        elif gap_pts < 0:
-            pm_state["briefing"] = f"Indicative open at ₹{disc_spot:,.0f} ({gap_pts:,.1f} pts). Put-gamma strike {pw_txt}. Call-gamma strike {cw_txt}. Neither strike is a floor or a ceiling."
+        # Never invent an open print. Wait for discovery seal (or prev_close proxy).
+        if disc_spot > 0:
+            if gap_pts > 0:
+                pm_state["briefing"] = f"Indicative open at ₹{disc_spot:,.0f} (+{gap_pts:,.1f} pts). Call-gamma strike {cw_txt}. Put-gamma strike {pw_txt}. Neither strike is a floor or a ceiling."
+            elif gap_pts < 0:
+                pm_state["briefing"] = f"Indicative open at ₹{disc_spot:,.0f} ({gap_pts:,.1f} pts). Put-gamma strike {pw_txt}. Call-gamma strike {cw_txt}. Neither strike is a floor or a ceiling."
+            else:
+                pm_state["briefing"] = f"Flat open at ₹{disc_spot:,.0f}. Call-gamma strike {cw_txt}. Put-gamma strike {pw_txt}."
         else:
-            pm_state["briefing"] = f"Flat open at ₹{disc_spot:,.0f}. Call-gamma strike {cw_txt}. Put-gamma strike {pw_txt}."
+            pm_state["briefing"] = f"Open not sealed yet. Call-gamma strike {cw_txt}. Put-gamma strike {pw_txt}."
     _attach_opening_watch(pm_state, symbol=sym, dash=dash)
 
     post_state = dict(get_post_market_state(sym, session_date=active_session_date) or {})
@@ -9363,7 +9585,7 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
             },
         ]
 
-    return {
+    return _attach_spot_sot({
         "symbol": sym,
         "phase": phase,
         "session_date": active_session_date,
@@ -9373,7 +9595,7 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
         "pre_market": pm_state,
         "post_market": post_state,
         "cards": cards,
-    }
+    }, dash, sym)
 
 
 @app.get("/chart/tradingview", response_class=HTMLResponse)
@@ -10365,8 +10587,21 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
             if isinstance(iv, dict):
                 chain_vix = iv.get("last")
 
-            if quote and quote.get("spot"):
-                spot = float(quote["spot"])
+            # Parse spots through _ws_px so a mangled quote/chain value cannot
+            # throw and tear down this client's telemetry socket.
+            quote_px = _ws_px((quote or {}).get("spot")) if quote else None
+            levels_px = _ws_px(getattr(lv, "spot", None)) if lv is not None else None
+            snap_px = _ws_px((snap or {}).get("spot")) if snap else None
+            spot_source = None
+            spot_stale = False
+            try:
+                spot_held_s = float(getattr(dash, "spot_held_s", 0) or 0) if dash is not None else 0.0
+            except (TypeError, ValueError):
+                spot_held_s = 0.0
+            quote_live = quote_px is not None
+            if quote_live:
+                spot = float(quote_px)
+                spot_source = "quote"
                 fut = _ws_px(quote.get("fut_px")) or _ws_px(getattr(lv, "future_price", None) if lv is not None else None)
                 vix_last = _ws_px(quote.get("vix")) or _ws_px(chain_vix) or _ws_px((snap or {}).get("vix"))
                 try:
@@ -10374,12 +10609,19 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 except (TypeError, ValueError):
                     vix_pct = None
                 real_vix = {"last": vix_last, "change": None, "pct_change": vix_pct}
-            elif lv is not None:
-                spot = float(lv.spot or 0.0)
+                # Chain-held flag still rides along so the client can de-weight geometry.
+                spot_stale = bool(getattr(dash, "spot_stale", False)) if dash is not None else False
+            elif levels_px is not None:
+                # No quote: this is the published book print, not a live LTP.
+                spot = float(levels_px)
+                spot_source = "chain"
+                spot_stale = True if is_live else bool(getattr(dash, "spot_stale", False))
                 fut = _ws_px(getattr(lv, "future_price", None))
                 real_vix = {"last": _ws_px(chain_vix), "change": None, "pct_change": None}
-            elif snap and snap.get("spot"):
-                spot = float(snap["spot"])
+            elif snap_px is not None:
+                spot = float(snap_px)
+                spot_source = "snapshot"
+                spot_stale = True if is_live else False
                 fut = None
                 real_vix = {"last": _ws_px(snap.get("vix")), "change": None, "pct_change": None}
             else:
@@ -10387,12 +10629,12 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 continue
 
             basis = (fut - spot) if (fut is not None and spot > 0) else None
-            cw = float(getattr(lv, "call_wall", 0) or 0) if lv is not None else (float(snap.get("call_wall") or 0.0) if snap else 0.0)
-            pw = float(getattr(lv, "put_wall", 0) or 0) if lv is not None else (float(snap.get("put_wall") or 0.0) if snap else 0.0)
-            if dash is not None:
-                flip = _extract_active_gamma_flip(dash, sym)
-            else:
-                flip = _ws_px(snap.get("gamma_flip")) if snap else None
+            # Walls/flip: published chain book only. SQLite KPI rows are a different
+            # book and must not paint the header when the live chain is missing.
+            cw = float(getattr(lv, "call_wall", 0) or 0) if lv is not None else 0.0
+            pw = float(getattr(lv, "put_wall", 0) or 0) if lv is not None else 0.0
+            flip = _extract_active_gamma_flip(dash, sym) if dash is not None else None
+            chain_spot = _extract_chain_spot(dash) if dash is not None else 0.0
 
             now_t = time.time()
 
@@ -10402,15 +10644,17 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     (q.get("rec_id"), q.get("ltp"), q.get("target_1"), q.get("stop_loss"))
                     for q in rec_quotes
                 )
-                # Expiry-day blast edge: wall breach + live CE/PE parity from the Full tick tape.
+                # Wall-cross edges require a live quote lane. Chain-held prints must
+                # never fire call/put wall toasts during a quote gap.
                 wall_event = None
-                prev_spot = client_prev_spot.get(sym)
-                if prev_spot is not None:
-                    if cw and prev_spot < cw <= spot:
-                        wall_event = "call_wall_cross"
-                    elif pw and prev_spot > pw >= spot:
-                        wall_event = "put_wall_cross"
-                client_prev_spot[sym] = spot
+                if quote_live and not spot_stale:
+                    prev_spot = client_prev_spot.get(sym)
+                    if prev_spot is not None:
+                        if cw and prev_spot < cw <= spot:
+                            wall_event = "call_wall_cross"
+                        elif pw and prev_spot > pw >= spot:
+                            wall_event = "put_wall_cross"
+                    client_prev_spot[sym] = spot
                 blast_live = None
                 try:
                     from app.blast_ticks import live_state as _blast_live_state
@@ -10427,6 +10671,8 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     opt_sig,
                     wall_event,
                     cross_sig,
+                    spot_source,
+                    spot_stale,
                 )
                 if sig == last_sig and (now_t - last_send) < _WS_HEARTBEAT_S:
                     await asyncio.sleep(_WS_LIVE_SLEEP_S)
@@ -10437,6 +10683,10 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     "ist_time": _fmt_ist_clock(),
                     "symbol": sym,
                     "spot": spot,
+                    "chain_spot": chain_spot if chain_spot > 0 else None,
+                    "spot_source": spot_source,
+                    "spot_stale": spot_stale,
+                    "spot_held_s": round(spot_held_s, 1) if spot_held_s > 0 else 0.0,
                     "future_price": fut,
                     "basis": basis,
                     "india_vix": real_vix,
@@ -10462,6 +10712,10 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     "ist_time": _fmt_ist_clock(),
                     "symbol": sym,
                     "spot": spot,
+                    "chain_spot": chain_spot if chain_spot > 0 else None,
+                    "spot_source": spot_source,
+                    "spot_stale": spot_stale,
+                    "spot_held_s": round(spot_held_s, 1) if spot_held_s > 0 else 0.0,
                     "future_price": fut,
                     "basis": basis,
                     "india_vix": real_vix,

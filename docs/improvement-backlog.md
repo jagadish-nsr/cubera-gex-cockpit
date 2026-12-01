@@ -3,37 +3,9 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 7, PROPOSED 11, DEFERRED 2, VERIFIED 11
+Status counts: REGRESSION 1, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 14, VERIFIED 11
 
 ## REGRESSION
-
-### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
-
-- Workflow: topology; category: latency
-- Seen 3 time(s), first 2026-11-26, last 2026-12-01
-- Fingerprint: `aedfdabb73cc79db`
-- Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
-- Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
-- Test plan: Add tests/test_live_fetcher_chain_phase.py with a unit test for the new phase-offset helper: for interval 30 the three index symbols return distinct offsets and the span between smallest and largest is at least 18 seconds. The test fails on the current aligned grid and passes after the stagger is wired into _loop.
-- Target files: `app/live_fetcher.py`
-- Success metric: dhan_gate_ms p50 (ingest chain.timing gate_ms) (baseline 29.9, expect down, min sample 2)
-- Plan hash: `b6a6ecc5f855`
-- Approved by admin at 2026-11-30T06:19:23+05:30 (fixer cursor_sdk/composer-2.5)
-- Promoted as admin at 2026-11-30T06:23:33+05:30
-
-### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
-
-- Workflow: order_flow; category: reliability
-- Seen 4 time(s), first 2026-11-26, last 2026-12-01
-- Fingerprint: `89562c25104b18c5`
-- Root cause: The silence poll treated an older hole inside the window as a live gap while ticks were fresh, so SENSEX-FUT was resynced over and over.
-- Fix plan: Resync only when the latest 1-minute bar is stale, or when ticks themselves go quiet. Already on dev; this promote ships it.
-- Test plan: sentinel/feed/live.py trailing_1m_gap_minutes; a fresh tick with an older hole does not schedule a resync.
-- Target files: `sentinel/feed/live.py`
-- Success metric: SENSEX-FUT silence resyncs in one session (baseline 20, expect down, min sample 1)
-- Plan hash: `f0227f680476`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
 
@@ -48,21 +20,6 @@ Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 7, PROPOSED 11, DEFERR
 - Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-## READY_FOR_PROMOTE
-
-### CI-0019 [P2] Burst of slow HTTP responses
-
-- Workflow: topology; category: live-PERFORMANCE
-- Seen 2 time(s), first 2026-11-30, last 2026-12-01
-- Fingerprint: `211ae4683a799215`
-- Root cause: The root cause is not established yet. E1 shows one burst of slow responses (LIVE|ops.http-slow). It spans 09:03:03 to 11:18:45 IST, lasts 11 ticks with 1 flap, and was RESOLVED by eval time. Three routes with unrelated code paths were slow together: /api/cockpit-data (p95 2712.1 ms), /api/go/decision (p95 1601.4 ms) and /api/admin/status (p95 1375.3 ms). The first two do their work on asyncio.to_thread workers in web_server.py (_aload_active_dashboard, then _build_cockpit_data_sync or _finalize_decision_sync). /api/admin/status is a plain sync route in app/admin/routes.py that runs on the Starlette threadpool and reads SQLite plus WAL file sizes. Because unrelated handlers slowed down at the same moment, the likely cause is contention on a shared resource: the GIL, worker-thread saturation, or SQLite/WAL. A single slow handler would not explain it. E1 cannot tell these apart, and nothing records which stage of a request used the time. So any code change aimed at a guessed cause would be speculation. The first gap to close is that a slow request leaves no per-stage timing.
-- Fix plan: Diagnose first, and do not tune guessed code paths. In web_server.py, time the two stages of get_cockpit_data and get_go_decision: (a) the dashboard load from _aload_active_dashboard, including time spent waiting for a worker thread, and (b) the sync build or finalize step. Return them as a standard Server-Timing response header, for example 'load;dur=..., build;dur=...'. Also log them on the existing slow-request log line so the post-session audit can group slow requests by stage. Do not change business logic, response bodies, caching, the GEX sign convention or the stale-data handling. The 503 dashboard_unavailable path must keep failing loudly, and it gets the header too. When the next burst happens, its stage breakdown names the real cause, and the actual fix goes in a follow-up item backed by that evidence. Before merging, cross-check E1 against the post-session topology audit for 2026-11-30, as the backlog item's suggested check says.
-- Test plan: Add a test to tests/test_web_server_endpoints.py. Monkeypatch _aload_active_dashboard so it returns a fixture DashboardData after a short deterministic delay, and monkeypatch _build_cockpit_data_sync with its own short delay. Call GET /api/cockpit-data?symbol=NIFTY through the TestClient. Assert that the response has a Server-Timing header with both 'load' and 'build' entries, each dur at least the injected delay. Assert the same for GET /api/go/decision with its load and finalize stages. Add a second case where the patched loader returns None: assert status 503 with error=dashboard_unavailable, and that the header still carries the load stage. Before the fix there is no Server-Timing header, so both tests fail. After the fix they pass. Run the existing cockpit-data and GO tests unchanged to show the response bodies did not change.
-- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
-- Success metric: p95_ms of /api/cockpit-data in top_slow_routes during LIVE|ops.http-slow incidents (baseline 2712.1, expect down, min sample 5)
-- Plan hash: `b9bb4f6d6c0a`
-- Approved by admin at 2026-11-30T23:02:07+05:30 (fixer manual/dev-session)
 
 ## PLANNED
 
@@ -114,18 +71,6 @@ Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 7, PROPOSED 11, DEFERR
 - Success metric: BANKNIFTY-FUT in-session 1m bar completeness (bars present / expected in-session bars), measured at end of session (baseline 0.766, expect up, min sample 3)
 - Plan hash: `8369e259082b`
 
-### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `15bc424756d8756f`
-- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
-- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
-- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
-- Target files: `sentinel/feed/live.py`
-- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
-- Plan hash: `2a935cf9132a`
-
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -152,71 +97,11 @@ Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 7, PROPOSED 11, DEFERR
 
 ## PROPOSED
 
-### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `185f236b86f8393f`
-
-### CI-0025 [P1] 483 recommendation cycles refused for a missing VWAP after the open
-
-- Workflow: recommendations; category: availability
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `073d966de52f87aa`
-
 ### CI-0029 [P1] Spot WebSocket feed is silent or disconnected
 
 - Workflow: market_data; category: live-RELIABILITY
 - Seen 1 time(s), first 2026-12-01, last 2026-12-01
 - Fingerprint: `b1b3b3d6d4411855`
-
-### CI-0031 [P1] Ideas are blocked by a missing session VWAP
-
-- Workflow: recommendations; category: live-CORRECTNESS
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `065afd616eb67e11`
-
-### CI-0026 [P2] sentinel.feed.live logged 79 errors: Failed to sync live session bars for NIFTY-FUT: Sentinel write refused (connect): COCKPIT_
-
-- Workflow: log_errors; category: errors
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `60c37c336c106d72`
-
-### CI-0027 [P2] sentinel.feed.live logged 79 errors: Failed to sync live session bars for SENSEX-FUT: Sentinel write refused (connect): COCKPIT
-
-- Workflow: log_errors; category: errors
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `a499fdc146f879dc`
-
-### CI-0028 [P2] sentinel.feed.live logged 78 errors: Failed to sync live session bars for BANKNIFTY-FUT: Sentinel write refused (connect): COCK
-
-- Workflow: log_errors; category: errors
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `acc8cdc5454c1a77`
-
-### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
-
-- Workflow: order_flow; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `d8bed0f1710f3203`
-
-### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `1479d9e91fc845fb`
-
-### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `c29bb666a3fc7b85`
-
-### CI-0035 [P2] SENSEX chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `ca5cedb600ab6444`
 
 ## DEFERRED
 
@@ -231,6 +116,204 @@ Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 7, PROPOSED 11, DEFERR
 - Workflow: topology; category: latency
 - Seen 1 time(s), first 2026-11-26, last 2026-11-26
 - Fingerprint: `ed5b41d44d1b751f`
+
+## PROMOTED
+
+### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
+
+- Workflow: topology; category: latency
+- Seen 3 time(s), first 2026-11-26, last 2026-12-01
+- Fingerprint: `aedfdabb73cc79db`
+- Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
+- Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
+- Test plan: Add tests/test_live_fetcher_chain_phase.py with a unit test for the new phase-offset helper: for interval 30 the three index symbols return distinct offsets and the span between smallest and largest is at least 18 seconds. The test fails on the current aligned grid and passes after the stagger is wired into _loop.
+- Target files: `app/live_fetcher.py`
+- Success metric: dhan_gate_ms p50 (ingest chain.timing gate_ms) (baseline 29.9, expect down, min sample 2)
+- Plan hash: `b6a6ecc5f855`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `15bc424756d8756f`
+- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
+- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
+- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
+- Target files: `sentinel/feed/live.py`
+- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
+- Plan hash: `2a935cf9132a`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+
+### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `185f236b86f8393f`
+- Root cause: SENSEX-FUT logged tick_age=0 and trailing_gap=3, and the silence watchdog resynced it 34 times up to 14:02. Each resync reset the live aggregator, so the tip never caught the clock.
+- Fix plan: When ticks are fresh and the aggregator is live, a tip lag under 8 minutes does not schedule a resync. A silent feed, a missing aggregator, or a tip lag of 8 minutes or more still resyncs.
+- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag and test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck.
+- Target files: `sentinel/feed/live.py`
+- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.763, expect up, min sample 1)
+- Plan hash: `cb9afa14dc43`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0025 [P1] 483 recommendation cycles refused for a missing VWAP after the open
+
+- Workflow: recommendations; category: availability
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `073d966de52f87aa`
+- Root cause: 483 after-open idea cycles refused for a missing session VWAP between 09:15 and 10:38. The publisher was right to refuse. The bars were absent because the read-only process held the ticks and could not write them.
+- Fix plan: Serve no longer opens the Dhan socket or writes the sentinel tape. sync_live_session, on_tick, and the reseed route return without an error when this process is read-only. Ideas still refuse when latest_bar.vwap is missing. No VWAP is invented from spot.
+- Test plan: tests/test_sentinel.py::test_read_only_process_does_not_sync_or_accept_ticks. The VWAP refuse in analytics/trade_ideas.py is unchanged.
+- Target files: `app/ws_spot_feed.py`, `sentinel/feed/live.py`
+- Success metric: recommendation cycles refused for missing session VWAP after the open (baseline 483, expect down, min sample 1)
+- Plan hash: `219be052d486`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0031 [P1] Ideas are blocked by a missing session VWAP
+
+- Workflow: recommendations; category: live-CORRECTNESS
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `065afd616eb67e11`
+- Root cause: The live monitor raised a missing-session-VWAP block while the read-only server was failing to write the futures bars the ideas need.
+- Fix plan: Serve no longer opens the Dhan socket or writes the sentinel tape. sync_live_session, on_tick, and the reseed route return without an error when this process is read-only. The idea gate still refuses loudly when the session VWAP is missing.
+- Test plan: tests/test_sentinel.py::test_read_only_process_does_not_sync_or_accept_ticks
+- Target files: `app/ws_spot_feed.py`, `sentinel/feed/live.py`
+- Success metric: live incidents of ideas blocked by a missing session VWAP (baseline 1, expect down, min sample 1)
+- Plan hash: `70500872ee14`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
+
+- Workflow: order_flow; category: reliability
+- Seen 4 time(s), first 2026-11-26, last 2026-12-01
+- Fingerprint: `89562c25104b18c5`
+- Root cause: The silence poll treated an older hole inside the window as a live gap while ticks were fresh, so SENSEX-FUT was resynced over and over.
+- Fix plan: Resync only when the latest 1-minute bar is stale, or when ticks themselves go quiet. Already on dev; this promote ships it.
+- Test plan: sentinel/feed/live.py trailing_1m_gap_minutes; a fresh tick with an older hole does not schedule a resync.
+- Target files: `sentinel/feed/live.py`
+- Success metric: SENSEX-FUT silence resyncs in one session (baseline 20, expect down, min sample 1)
+- Plan hash: `f0227f680476`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0019 [P2] Burst of slow HTTP responses
+
+- Workflow: topology; category: live-PERFORMANCE
+- Seen 2 time(s), first 2026-11-30, last 2026-12-01
+- Fingerprint: `211ae4683a799215`
+- Root cause: The root cause is not established yet. E1 shows one burst of slow responses (LIVE|ops.http-slow). It spans 09:03:03 to 11:18:45 IST, lasts 11 ticks with 1 flap, and was RESOLVED by eval time. Three routes with unrelated code paths were slow together: /api/cockpit-data (p95 2712.1 ms), /api/go/decision (p95 1601.4 ms) and /api/admin/status (p95 1375.3 ms). The first two do their work on asyncio.to_thread workers in web_server.py (_aload_active_dashboard, then _build_cockpit_data_sync or _finalize_decision_sync). /api/admin/status is a plain sync route in app/admin/routes.py that runs on the Starlette threadpool and reads SQLite plus WAL file sizes. Because unrelated handlers slowed down at the same moment, the likely cause is contention on a shared resource: the GIL, worker-thread saturation, or SQLite/WAL. A single slow handler would not explain it. E1 cannot tell these apart, and nothing records which stage of a request used the time. So any code change aimed at a guessed cause would be speculation. The first gap to close is that a slow request leaves no per-stage timing.
+- Fix plan: Diagnose first, and do not tune guessed code paths. In web_server.py, time the two stages of get_cockpit_data and get_go_decision: (a) the dashboard load from _aload_active_dashboard, including time spent waiting for a worker thread, and (b) the sync build or finalize step. Return them as a standard Server-Timing response header, for example 'load;dur=..., build;dur=...'. Also log them on the existing slow-request log line so the post-session audit can group slow requests by stage. Do not change business logic, response bodies, caching, the GEX sign convention or the stale-data handling. The 503 dashboard_unavailable path must keep failing loudly, and it gets the header too. When the next burst happens, its stage breakdown names the real cause, and the actual fix goes in a follow-up item backed by that evidence. Before merging, cross-check E1 against the post-session topology audit for 2026-11-30, as the backlog item's suggested check says.
+- Test plan: Add a test to tests/test_web_server_endpoints.py. Monkeypatch _aload_active_dashboard so it returns a fixture DashboardData after a short deterministic delay, and monkeypatch _build_cockpit_data_sync with its own short delay. Call GET /api/cockpit-data?symbol=NIFTY through the TestClient. Assert that the response has a Server-Timing header with both 'load' and 'build' entries, each dur at least the injected delay. Assert the same for GET /api/go/decision with its load and finalize stages. Add a second case where the patched loader returns None: assert status 503 with error=dashboard_unavailable, and that the header still carries the load stage. Before the fix there is no Server-Timing header, so both tests fail. After the fix they pass. Run the existing cockpit-data and GO tests unchanged to show the response bodies did not change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: p95_ms of /api/cockpit-data in top_slow_routes during LIVE|ops.http-slow incidents (baseline 2712.1, expect down, min sample 5)
+- Plan hash: `b9bb4f6d6c0a`
+- Approved by admin at 2026-11-30T23:02:07+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0026 [P2] sentinel.feed.live logged 79 errors: Failed to sync live session bars for NIFTY-FUT: Sentinel write refused (connect): COCKPIT_
+
+- Workflow: log_errors; category: errors
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `60c37c336c106d72`
+- Root cause: The read-only serve process received NIFTY futures ticks and called sync_live_session. The write guard refused every attempt and logged an error about once a minute.
+- Fix plan: Serve no longer opens the Dhan socket or writes the sentinel tape. sync_live_session, on_tick, and the reseed route return without an error when this process is read-only.
+- Test plan: tests/test_sentinel.py::test_read_only_process_does_not_sync_or_accept_ticks and tests/test_snap_mirror_and_token_heal.py::test_request_reconnect_on_serve_does_not_open_a_socket. With COCKPIT_INGEST_EXTERNAL=1, sync returns False without a broker fetch and request_reconnect does not start the socket.
+- Target files: `app/ws_spot_feed.py`, `sentinel/feed/live.py`, `web_server.py`
+- Success metric: NIFTY sentinel write-refused error lines per session (baseline 79, expect down, min sample 1)
+- Plan hash: `923a48936881`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0027 [P2] sentinel.feed.live logged 79 errors: Failed to sync live session bars for SENSEX-FUT: Sentinel write refused (connect): COCKPIT
+
+- Workflow: log_errors; category: errors
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `a499fdc146f879dc`
+- Root cause: The read-only serve process received SENSEX futures ticks and called sync_live_session. The write guard refused every attempt and logged an error about once a minute.
+- Fix plan: Serve no longer opens the Dhan socket or writes the sentinel tape. sync_live_session, on_tick, and the reseed route return without an error when this process is read-only.
+- Test plan: tests/test_sentinel.py::test_read_only_process_does_not_sync_or_accept_ticks and tests/test_snap_mirror_and_token_heal.py::test_request_reconnect_on_serve_does_not_open_a_socket. With COCKPIT_INGEST_EXTERNAL=1, sync returns False without a broker fetch and request_reconnect does not start the socket.
+- Target files: `app/ws_spot_feed.py`, `sentinel/feed/live.py`, `web_server.py`
+- Success metric: SENSEX sentinel write-refused error lines per session (baseline 79, expect down, min sample 1)
+- Plan hash: `a2ce2cbec5f5`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0028 [P2] sentinel.feed.live logged 78 errors: Failed to sync live session bars for BANKNIFTY-FUT: Sentinel write refused (connect): COCK
+
+- Workflow: log_errors; category: errors
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `acc8cdc5454c1a77`
+- Root cause: The read-only serve process received BANKNIFTY futures ticks and called sync_live_session. The write guard refused every attempt and logged an error about once a minute.
+- Fix plan: Serve no longer opens the Dhan socket or writes the sentinel tape. sync_live_session, on_tick, and the reseed route return without an error when this process is read-only.
+- Test plan: tests/test_sentinel.py::test_read_only_process_does_not_sync_or_accept_ticks and tests/test_snap_mirror_and_token_heal.py::test_request_reconnect_on_serve_does_not_open_a_socket. With COCKPIT_INGEST_EXTERNAL=1, sync returns False without a broker fetch and request_reconnect does not start the socket.
+- Target files: `app/ws_spot_feed.py`, `sentinel/feed/live.py`, `web_server.py`
+- Success metric: BANKNIFTY sentinel write-refused error lines per session (baseline 78, expect down, min sample 1)
+- Plan hash: `c24dfb3a0e1f`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
+
+- Workflow: order_flow; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `d8bed0f1710f3203`
+- Root cause: on_tick held the non-reentrant feed lock and called _schedule_gap_resync, which takes the same lock. A completed bar whose tip was at least 3 minutes behind froze the ingest thread with no error, so the 1m tape stopped.
+- Fix plan: on_tick records that a resync is needed and calls _schedule_gap_resync only after the lock block exits. The lock stays a plain Lock.
+- Test plan: tests/test_sentinel_live_gap_resync_lock.py sends a 14:08 Nifty tick against a 14:04 bar and asserts the resync runs once with the lock free.
+- Target files: `sentinel/feed/live.py`
+- Success metric: sessions where the sentinel 1m tape stops before the close (baseline 1, expect down, min sample 1)
+- Plan hash: `ed21d31a4826`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+
+### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `1479d9e91fc845fb`
+- Root cause: BANKNIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
+- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
+- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
+- Target files: `app/live_fetcher.py`
+- Success metric: BANKNIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
+- Plan hash: `963b74413692`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `c29bb666a3fc7b85`
+- Root cause: NIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
+- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
+- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
+- Target files: `app/live_fetcher.py`
+- Success metric: NIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
+- Plan hash: `c53fe5a1e68d`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0035 [P2] SENSEX chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `ca5cedb600ab6444`
+- Root cause: SENSEX chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
+- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
+- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
+- Target files: `app/live_fetcher.py`
+- Success metric: SENSEX chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
+- Plan hash: `922f0487b6dc`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ## VERIFIED
 

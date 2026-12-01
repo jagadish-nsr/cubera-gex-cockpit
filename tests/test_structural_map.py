@@ -128,6 +128,11 @@ def test_build_structural_map_includes_vp_and_supply_demand():
     assert "supply_0" in ids
     assert "volume-profile" in out["summary"]
     assert "supply/demand" in out["summary"]
+    by_id = {lv["id"]: lv for lv in out["levels"]}
+    assert by_id["vpoc"]["label"] == "Prior VPOC"
+    assert by_id["vpoc"]["source"] == "VP·prior"
+    assert by_id["session_vpoc"]["label"] == "Session VPOC"
+    assert by_id["session_vpoc"]["source"] == "VP·today"
     chips = {c["id"]: c for c in out["chips"]}
     assert chips["demand_0"]["lo"] == 25040.0
     assert chips["supply_0"]["hi"] == 25310.0

@@ -244,6 +244,9 @@ def test_get_cockpit_data_levels_and_tape():
     assert status == 200
     data = json.loads(content)
     assert "spot" in data
+    assert "chain_spot" in data
+    assert "spot_source" in data
+    assert float(data["chain_spot"] or 0) > 0 or float(data["spot"] or 0) == 0
     assert "kpis" in data
     assert "call_wall" in data["kpis"]
     assert "put_wall" in data["kpis"]
@@ -364,6 +367,25 @@ def test_pcr_headline_is_the_full_expiry_and_the_band_is_the_caption():
         levels = Wide()
 
     assert _pcr_caption(WideDash()) == "All strikes in the selected window"
+
+
+def test_pcr_near_alone_is_never_the_headline():
+    """Near-band PCR is caption-only. Missing pcr_oi stays missing."""
+    from web_server import _extract_active_pcr, _pcr_caption
+
+    class Levels:
+        pcr_oi = None
+        pcr = None
+        pcr_near = 0.96
+        expiry_window = "current_week"
+
+    class Dash:
+        levels = Levels()
+        contracts = None
+        oi_volume = {"pcr_oi": 1.5}
+
+    assert _extract_active_pcr(Dash()) is None
+    assert _pcr_caption(Dash()) == "21 strikes around spot 0.96"
 
 
 def test_missing_atm_iv_is_not_replaced_by_vix_or_fourteen_percent():
