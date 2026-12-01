@@ -1903,6 +1903,39 @@ def _expiry_ord(value) -> int:
     return 10**12
 
 
+def _normalize_leg_expiry_tag(expiry) -> str:
+    """Map staged expiry tags to near/next; leave ISO (and other literals) alone."""
+    tag = str(expiry or "").strip().lower()
+    if tag in ("", "near", "front", "week", "weekly"):
+        return "near"
+    if tag in ("next", "next_week", "far"):
+        return "next"
+    return str(expiry).strip()
+
+
+def _chain_source_for_leg(contracts_df, expiry, *, next_df=None):
+    """(chain_df, expiry_for_lookup) for one staged leg.
+
+    Compose prices calendars with the next-week book for ``next`` and the
+    front book for ``near``. Mark refresh must do the same — a literal
+    ``\"next\"`` never matches an ISO chain expiry, so both legs used to fall
+    back to the front book (Bugbot 02-Dec).
+    """
+    tag = _normalize_leg_expiry_tag(expiry)
+    if tag == "next":
+        if next_df is not None and hasattr(next_df, "empty") and not next_df.empty:
+            return next_df, None  # front of the next-week book
+        # Same frame may already hold both expiries (tests / multi-expiry snaps).
+        if contracts_df is not None and hasattr(contracts_df, "columns") and "expiry" in contracts_df.columns:
+            exps = sorted(contracts_df["expiry"].dropna().unique(), key=_expiry_ord)
+            if len(exps) >= 2:
+                return contracts_df, str(exps[1])
+        return None, None
+    if tag == "near":
+        return contracts_df, None  # _chain_leg_row picks the front expiry
+    return contracts_df, str(expiry)
+
+
 def _chain_leg_row(
     contracts_df,
     strike: float,
@@ -5056,14 +5089,41 @@ def _go_stage_decision(decision: dict, *, notes: str | None = None) -> dict[str,
     """Open paper journal + STAGE ledger row. Never sends to broker.
 
     Refuses outside the F&O session window so post-close FIRE polls cannot open
-    paper ``go_open`` rows (session-eval 2026-11-13).
+    paper ``go_open`` rows (session-eval 2026-11-13). Manual stage matches the
+    FIRE auto-stage gates: FIRE only, every leg a live premium at/above the
+    floor, evidence pack complete (Bugbot 02-Dec).
     """
     from data.journal import go_efficiency as go_eff
+    from analytics.go_desk import evidence_pack_complete
 
     if not config.is_market_open():
         raise ValueError("GO stage refused: F&O session closed")
     if not isinstance(decision, dict) or not (decision.get("contracts") or []):
         raise ValueError("decision.contracts required")
+    if str(decision.get("state") or "").upper() != "FIRE":
+        raise ValueError("GO stage refused: only FIRE decisions may be staged")
+    cheap = _go_auto_stage_late_or_cheap(decision)
+    if cheap == "premium_below_floor":
+        raise ValueError("GO stage refused: premium below floor")
+    # Manual stage ignores the clock cutoff (user is confirming), but never
+    # invents a zero-premium book from a missing LTP.
+    for leg in decision.get("contracts") or []:
+        try:
+            ltp = float(leg.get("ltp"))
+        except (TypeError, ValueError):
+            raise ValueError("GO stage refused: every leg needs a live LTP") from None
+        if ltp < _GO_AUTO_STAGE_MIN_PREMIUM:
+            raise ValueError("GO stage refused: premium below floor")
+    try:
+        if not evidence_pack_complete(
+            decision.get("evidence") or [],
+            strategy_key=str(decision.get("strategy_key") or ""),
+        ):
+            raise ValueError("GO stage refused: incomplete evidence")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("GO stage refused: incomplete evidence") from exc
     sym = str(decision.get("symbol") or _ACTIVE_STATE["symbol"]).upper()
     idx = config.get_index(sym)
     legs = []
@@ -5072,7 +5132,7 @@ def _go_stage_decision(decision: dict, *, notes: str | None = None) -> dict[str,
         action = str(leg.get("action") or "BUY").upper()
         opt = str(leg.get("opt_type") or "CE").upper()
         strike = float(leg.get("strike") or 0)
-        ltp = float(leg.get("ltp") or 0)
+        ltp = float(leg.get("ltp"))
         if action == "SELL":
             net += ltp
         else:
@@ -5177,7 +5237,9 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
         ):
             return {"status": "skipped", "detail": "incomplete_evidence"}
     except Exception as exc:
-        log.debug("go auto-stage evidence check: %s", exc)
+        # Fail closed: a thrown check must not paper-stage an incomplete FIRE.
+        log.warning("go auto-stage evidence check failed closed: %s", exc)
+        return {"status": "skipped", "detail": "incomplete_evidence"}
 
     # CONT alone: size-off already applied; do not paper-stage until ABS/CVD confirms.
     soft = decision.get("soft_flags") or []
@@ -5268,13 +5330,18 @@ def _go_position_alerts(sym: str, dash=None) -> list[dict]:
     from analytics.go_desk import evaluate_trail
 
     alerts: list[dict] = []
-    opens = go_eff.list_open(sym)
+    opens = go_eff.list_open(sym, include_decision=True)
     if not opens:
         return alerts
     levels = getattr(dash, "levels", None) if dash is not None else None
     spot = float(getattr(levels, "spot", 0) or 0) if levels else 0.0
     cw = float(getattr(levels, "call_wall", 0) or 0) if levels else 0.0
     pw = float(getattr(levels, "put_wall", 0) or 0) if levels else 0.0
+    try:
+        step = float(config.get_index(sym).strike_step)
+    except Exception:
+        step = 50.0
+    wall_band = max(step * 2.0, 1.0)
 
     for row in opens:
         did = row["decision_id"]
@@ -5311,15 +5378,29 @@ def _go_position_alerts(sym: str, dash=None) -> list[dict]:
                     "message": f"~{pct:.0f}% of credit captured (MFE path) — consider flatten",
                 })
         if spot and (cw or pw) and mode in ("writer", "structure"):
-            # wall proximity: within 1 step of short strikes from strategy_key only — use entry spot delta
-            if pw and spot <= pw * 1.002:
+            # Wall threat only when a short sits near that wall — index spot alone
+            # is not a position risk (Bugbot 02-Dec).
+            contracts = (row.get("decision") or {}).get("contracts") or []
+            short_puts = [
+                float(c.get("strike") or 0)
+                for c in contracts
+                if str(c.get("action") or "").upper() == "SELL"
+                and str(c.get("opt_type") or c.get("type") or "").upper().startswith("P")
+            ]
+            short_calls = [
+                float(c.get("strike") or 0)
+                for c in contracts
+                if str(c.get("action") or "").upper() == "SELL"
+                and str(c.get("opt_type") or c.get("type") or "").upper().startswith("C")
+            ]
+            if pw and spot <= pw * 1.002 and any(abs(k - pw) <= wall_band for k in short_puts):
                 alerts.append({
                     "severity": "high",
                     "kind": "wall_threat",
                     "decision_id": did,
                     "message": f"Spot {spot:.0f} near/through put wall {pw:.0f}",
                 })
-            if cw and spot >= cw * 0.998:
+            if cw and spot >= cw * 0.998 and any(abs(k - cw) <= wall_band for k in short_calls):
                 alerts.append({
                     "severity": "high",
                     "kind": "wall_threat",
@@ -5402,8 +5483,21 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
     if contracts_df is None:
         return 0
     spot = float(getattr(getattr(dash, "levels", None), "spot", 0) or 0) or None
+    opens = go_eff.list_open(sym, include_decision=True)
+    needs_next = any(
+        _normalize_leg_expiry_tag(leg.get("expiry")) == "next"
+        for row in opens
+        for leg in ((row.get("decision") or {}).get("contracts") or [])
+    )
+    next_df = None
+    if needs_next:
+        try:
+            next_dash = await _aload_active_dashboard(sym, "next_week")
+            next_df = getattr(next_dash, "contracts", None) if next_dash is not None else None
+        except Exception as exc:
+            log.warning("go mark refresh next_week chain for %s: %s", sym, exc)
     updated = 0
-    for row in go_eff.list_open(sym, include_decision=True):
+    for row in opens:
         legs = (row.get("decision") or {}).get("contracts") or []
         if not legs:
             continue
@@ -5413,7 +5507,12 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
         for leg in legs:
             opt = str(leg.get("opt_type") or leg.get("type") or "CE")
             strike = float(leg.get("strike") or 0)
-            px, used_expiry = _chain_leg_row(contracts_df, strike, opt, expiry=leg.get("expiry") or None)
+            src, resolved = _chain_source_for_leg(
+                contracts_df, leg.get("expiry"), next_df=next_df,
+            )
+            px, used_expiry = (None, None)
+            if src is not None:
+                px, used_expiry = _chain_leg_row(src, strike, opt, expiry=resolved)
             audit_legs.append({
                 "action": str(leg.get("action") or ""),
                 "opt": opt,
@@ -5429,7 +5528,16 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
                 net += float(px)
             else:
                 net -= float(px)
-        if priced == 0:
+        # Partial book = wrong mark. Wait until every leg has a live print.
+        if priced != len(legs):
+            if priced > 0:
+                _record_mark_audit_safe(
+                    row["decision_id"], "held_partial", round(net, 2), spot, audit_legs,
+                )
+                log.warning(
+                    "GO mark held: %s priced %s/%s legs; waiting for a full book",
+                    row["decision_id"], priced, len(legs),
+                )
             continue
         if _mark_jump_check(row["decision_id"], row.get("mark_premium"), round(net, 2)) == "hold":
             _record_mark_audit_safe(row["decision_id"], "held_jump", round(net, 2), spot, audit_legs)
@@ -6322,6 +6430,20 @@ async def post_go_mark(payload: dict = Body(...)):
     mark_spot = payload.get("mark_spot")
     mark_spot_f = float(mark_spot) if mark_spot is not None else None
 
+    opens = {str(r["decision_id"]): r for r in go_eff.list_open()}
+    prev = opens.get(decision_id)
+    if prev is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No markable GO: not OPEN, opened on an earlier session, or outside the continuous session",
+        )
+    if _mark_jump_check(decision_id, prev.get("mark_premium"), mark_premium) == "hold":
+        _record_mark_audit_safe(decision_id, "held_jump", mark_premium, mark_spot_f, [])
+        raise HTTPException(
+            status_code=409,
+            detail="Mark jump held — resubmit the same mark to confirm",
+        )
+
     updated = go_eff.mark_open(
         decision_id,
         mark_premium=mark_premium,
@@ -6530,6 +6652,12 @@ async def post_go_action(payload: dict = Body(...)):
     idx = config.get_index(sym)
     # UUID changes every poll — resolve OPEN by id, then fingerprint / sole mode.
     open_row = _go_find_open_row(sym, decision)
+    if action == "flatten" and open_row is None:
+        # Two same-mode OPENs used to stage a reverse trade without closing either.
+        raise HTTPException(
+            status_code=409,
+            detail="No unique OPEN GO to flatten — match by decision id or fingerprint first",
+        )
 
     if action == "trail":
         # Mark trail intent on open row if present; else journal note via skip-style event
@@ -6838,6 +6966,8 @@ async def post_go_skip(payload: dict = Body(...)):
     decision = payload.get("decision") or {}
     if not isinstance(decision, dict) or not decision.get("id"):
         raise HTTPException(status_code=400, detail="decision.id required")
+    if str(decision.get("state") or "").upper() != "FIRE":
+        raise HTTPException(status_code=400, detail="skip is for FIRE decisions only")
     skip_id = journal_store.record_go_skip(decision)
     try:
         from data.journal import go_efficiency as go_eff

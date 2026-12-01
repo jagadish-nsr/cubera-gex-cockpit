@@ -525,3 +525,28 @@ def test_recommendations_expire_active_at_session_end(tmp_path, monkeypatch):
     # Second call same day -> no-op
     assert rs.expire_active_at_session_end(now=datetime(2026, 11, 25, 15, 45, tzinfo=ist)) == 0
 
+
+
+def test_evidence_complete_pct_requires_actual_pass():
+    """A pack with pass:false must not inflate evidence_complete_pct."""
+    from data.journal.go_efficiency import record_event, summarize
+
+    bad = {
+        "id": "d_bad_ev",
+        "symbol": "NIFTY",
+        "mode": "directional",
+        "state": "FIRE",
+        "score": 80,
+        "strategy_key": "MOMENTUM",
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": False, "weight": 2.0},
+            {"factor": "corridor", "pass": True, "weight": 1.0},
+        ],
+        "soft_flags": [],
+        "contracts": [],
+        "risk": {},
+        "context": {},
+    }
+    record_event("EMIT", bad)
+    summary = summarize("NIFTY")
+    assert summary["process"]["evidence_complete_pct"] == 0.0

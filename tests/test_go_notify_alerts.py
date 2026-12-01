@@ -105,7 +105,12 @@ def test_position_alerts_credit_and_wall(tmp_path, monkeypatch):
         "state": "FIRE",
         "score": 80,
         "strategy_key": "IRON_CONDOR",
-        "contracts": [],
+        "contracts": [
+            {"action": "SELL", "opt_type": "CE", "strike": 25600.0, "ltp": 38.0},
+            {"action": "BUY", "opt_type": "CE", "strike": 25700.0, "ltp": 22.0},
+            {"action": "SELL", "opt_type": "PE", "strike": 25200.0, "ltp": 41.0},
+            {"action": "BUY", "opt_type": "PE", "strike": 25100.0, "ltp": 19.0},
+        ],
         "risk": {"credit_or_debit": 40},
         "context": {"spot": 25400},
     }
@@ -119,6 +124,8 @@ def test_position_alerts_credit_and_wall(tmp_path, monkeypatch):
     kinds = {a["kind"] for a in alerts}
     assert "credit_50pct" in kinds
     assert "wall_threat" in kinds
+    # Spot through call wall with a short CE near that wall → call threat only.
+    assert any("call wall" in a["message"] for a in alerts if a["kind"] == "wall_threat")
 
 
 def test_position_alerts_trail_arm(monkeypatch):
