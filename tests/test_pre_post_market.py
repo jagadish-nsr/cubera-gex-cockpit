@@ -1258,6 +1258,72 @@ class TestPrePostMarket(unittest.TestCase):
         mock_ensure.assert_called()
 
 
+
+    def test_sealed_shocks_survive_cache_wipe(self):
+        """First usable matrix is frozen; a later empty attach must not blank the card."""
+        from data import pre_post_market as ppm
+        ppm._PRE_MARKET_CACHE.clear()
+        init_pre_post_db()
+        sym, day = "NIFTY", "2026-12-01"
+        state = {
+            "symbol": sym, "date": day, "is_discovered": True,
+            "discovered_spot": 26000.0, "prev_close": 25900.0,
+            "gap_pts": 100.0, "gap_pct": 0.39, "gap_regime": "MODERATE_DRIFT",
+            "favored_play": "MAP ONLY", "regime_badge": "test",
+            "regime_briefing": "test", "discovered_at": "09:08:20",
+            "status_text": "discovered", "gap_fill_status": "UNFILLED",
+        }
+        shocks = {
+            "straddle_shock_pct": -12.5,
+            "atm_straddle_prev": 200.0,
+            "atm_straddle_projected": 175.0,
+            "projected_strikes": [
+                {"strike": 26000.0, "side": "CE", "prev_ltp": 100.0,
+                 "projected_open_ltp": 120.0, "shock_pts": 20.0, "shock_pct": 20.0, "is_atm": True},
+                {"strike": 26000.0, "side": "PE", "prev_ltp": 100.0,
+                 "projected_open_ltp": 55.0, "shock_pts": -45.0, "shock_pct": -45.0, "is_atm": True},
+            ],
+        }
+        save_pre_market_state(sym, state, shocks)
+        self.assertTrue(ppm.shocks_usable(get_persisted_auction_record(sym, day)))
+
+        # Cache holds a discovered state with the matrix wiped (upgrade / recompute miss).
+        bare = dict(state)
+        bare["projected_strikes"] = []
+        bare["atm_straddle_prev"] = None
+        bare["atm_straddle_projected"] = None
+        bare["straddle_shock_pct"] = None
+        with ppm._CACHE_LOCK:
+            ppm._PRE_MARKET_CACHE[sym] = bare
+
+        restored = ppm.apply_sealed_shocks(bare, day)
+        self.assertTrue(ppm.shocks_usable(restored))
+        self.assertEqual(restored["atm_straddle_prev"], 200.0)
+        self.assertEqual(len(restored["projected_strikes"]), 2)
+
+        # attach without IV must keep the seal, not invent blanks.
+        out = ppm.attach_pre_market_shocks(dict(bare), dte_days=None, atm_iv=None)
+        self.assertTrue(ppm.shocks_usable(out))
+        self.assertEqual(out["straddle_shock_pct"], -12.5)
+
+        # Empty / zero payloads must not overwrite the seal.
+        save_option_shocks(sym, {"atm_straddle_prev": 0, "projected_strikes": []}, trade_date=day)
+        rec = get_persisted_auction_record(sym, day)
+        self.assertEqual(rec["atm_straddle_prev"], 200.0)
+        self.assertEqual(len(rec["projected_strikes"]), 2)
+
+    def test_shocks_usable_rejects_blank_matrix(self):
+        from data.pre_post_market import shocks_usable
+        self.assertFalse(shocks_usable(None))
+        self.assertFalse(shocks_usable({}))
+        self.assertFalse(shocks_usable({"atm_straddle_prev": 0, "projected_strikes": [{"x": 1}]}))
+        self.assertFalse(shocks_usable({"atm_straddle_prev": 100.0, "projected_strikes": []}))
+        self.assertTrue(shocks_usable({
+            "atm_straddle_prev": 100.0,
+            "projected_strikes": [{"strike": 1, "side": "CE"}],
+        }))
+
+
 if __name__ == "__main__":
     unittest.main()
 

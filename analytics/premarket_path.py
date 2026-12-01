@@ -689,6 +689,22 @@ def score_path(symbol: str, trade_date: str | None = None) -> dict | None:
     e_comp = _excursion_component(regime, mfe, mae, open_px)
     g_comp = _gap_component(regime, str(auction.get("gap_fill_status") or ""))
     eff = None if unscored else round(0.60 * t_comp + 0.25 * e_comp + 0.15 * g_comp, 1)
+    # Sealed pre-bell ATM straddle shock — cross-ref only; not in the efficiency weights yet.
+    # The card used to lose this mid-session; score detail keeps the first seal with the path.
+    try:
+        straddle_prev = float(auction.get("atm_straddle_prev") or 0) or None
+        straddle_proj = float(auction.get("atm_straddle_projected") or 0) or None
+        straddle_shock = (
+            None if auction.get("straddle_shock_pct") is None
+            else float(auction.get("straddle_shock_pct"))
+        )
+        shocks_n = 0
+        raw_shocks = auction.get("option_shocks_json")
+        if raw_shocks:
+            shocks_n = len(json.loads(raw_shocks) if isinstance(raw_shocks, str) else raw_shocks)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        straddle_prev = straddle_proj = straddle_shock = None
+        shocks_n = 0
     detail = {
         "unscored": "no usable book at discovery" if unscored else "",
         "thesis_state": last_thesis,
@@ -698,6 +714,10 @@ def score_path(symbol: str, trade_date: str | None = None) -> dict | None:
         "mfe_pts": round(mfe, 2),
         "mae_pts": round(mae, 2),
         "n_events": len(events),
+        "atm_straddle_prev": straddle_prev,
+        "atm_straddle_projected": straddle_proj,
+        "straddle_shock_pct": straddle_shock,
+        "option_shocks_n": shocks_n,
     }
     path_json = json.dumps(
         [{"checkpoint": e.get("checkpoint"), "spot": e.get("spot"),

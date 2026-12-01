@@ -5243,20 +5243,24 @@
           watchSlot.innerHTML = renderOpeningWatchHtml(pm.opening_watch, { marginTop: "0" });
         }
 
-        // Straddle badge
+        // Straddle badge + shock matrix. Empty [] used to wipe the table; only redraw
+        // when a usable seal is present. Keep the last good DOM otherwise.
         const straddleEl = document.getElementById("pm-straddle-badge");
-        if (straddleEl && pm.atm_straddle_prev) {
-          const straddleClr = (pm.straddle_shock_pct || 0) >= 0 ? "var(--go)" : "var(--stop)";
-          straddleEl.innerHTML = `ATM Straddle: ₹${pm.atm_straddle_prev.toFixed(1)} ➔ <b>₹${pm.atm_straddle_projected.toFixed(1)}</b> (<span style="color:${straddleClr};font-weight:700">${(pm.straddle_shock_pct >= 0 ? "+" : "")}${pm.straddle_shock_pct.toFixed(1)}%</span>)`;
-        }
-
-        // Shocks Table (5 Strikes around ATM)
         const shockBody = document.getElementById("pm-shocks-body");
-        if (shockBody && pm.projected_strikes) {
+        const shockRows = Array.isArray(pm.projected_strikes) ? pm.projected_strikes : [];
+        const straddlePrev = Number(pm.atm_straddle_prev);
+        const shocksUsable = Number.isFinite(straddlePrev) && straddlePrev > 0 && shockRows.length > 0;
+        if (straddleEl && shocksUsable) {
+          const straddleProj = Number(pm.atm_straddle_projected) || 0;
+          const straddlePct = Number(pm.straddle_shock_pct) || 0;
+          const straddleClr = straddlePct >= 0 ? "var(--go)" : "var(--stop)";
+          const sealedTag = pm.shocks_sealed ? ' <span style="color:var(--ink-faint);font-size:0.62rem">sealed</span>' : "";
+          straddleEl.innerHTML = `ATM Straddle: ₹${straddlePrev.toFixed(1)} ➔ <b>₹${straddleProj.toFixed(1)}</b> (<span style="color:${straddleClr};font-weight:700">${(straddlePct >= 0 ? "+" : "")}${straddlePct.toFixed(1)}%</span>)${sealedTag}`;
+        }
+        if (shockBody && shocksUsable) {
           shockBody.innerHTML = "";
-          // Group projected strikes by strike price
           const strikesMap = {};
-          pm.projected_strikes.forEach((s) => {
+          shockRows.forEach((s) => {
             strikesMap[s.strike] = strikesMap[s.strike] || {};
             strikesMap[s.strike][s.side] = s;
           });
@@ -5275,13 +5279,13 @@
               const atmStar = isAtm ? ' <span class="atm-star">ATM</span>' : "";
 
               tr.innerHTML = `
-                <td style="color:var(--ink-mute)">₹${ce.prev_ltp.toFixed(1)}</td>
-                <td style="color:var(--go);font-weight:700">₹${ce.projected_open_ltp.toFixed(1)}</td>
-                <td style="color:${ceClr};font-weight:700">${ce.shock_pct >= 0 ? "+" : ""}${ce.shock_pct.toFixed(0)}%</td>
+                <td style="color:var(--ink-mute)">₹${Number(ce.prev_ltp || 0).toFixed(1)}</td>
+                <td style="color:var(--go);font-weight:700">₹${Number(ce.projected_open_ltp || 0).toFixed(1)}</td>
+                <td style="color:${ceClr};font-weight:700">${Number(ce.shock_pct || 0) >= 0 ? "+" : ""}${Number(ce.shock_pct || 0).toFixed(0)}%</td>
                 <td style="font-weight:800;color:var(--ink);font-family:var(--mono)">${parseFloat(sk).toLocaleString("en-IN")}${atmStar}</td>
-                <td style="color:var(--ink-mute)">₹${pe.prev_ltp.toFixed(1)}</td>
-                <td style="color:var(--stop);font-weight:700">₹${pe.projected_open_ltp.toFixed(1)}</td>
-                <td style="color:${peClr};font-weight:700">${pe.shock_pct >= 0 ? "+" : ""}${pe.shock_pct.toFixed(0)}%</td>
+                <td style="color:var(--ink-mute)">₹${Number(pe.prev_ltp || 0).toFixed(1)}</td>
+                <td style="color:var(--stop);font-weight:700">₹${Number(pe.projected_open_ltp || 0).toFixed(1)}</td>
+                <td style="color:${peClr};font-weight:700">${Number(pe.shock_pct || 0) >= 0 ? "+" : ""}${Number(pe.shock_pct || 0).toFixed(0)}%</td>
               `;
               shockBody.appendChild(tr);
             });
