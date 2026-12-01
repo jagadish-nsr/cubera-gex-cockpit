@@ -25,6 +25,32 @@ from app.obs import bind, book_fields, event, new_trace_id
 
 DEFAULT_INTERVAL_S = 60
 DEFAULT_LEAD_S = 15.0
+
+# Stable slot order — exact symbols only; never substring-match index names.
+_CHAIN_PHASE_SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX")
+
+
+def chain_fetch_phase_offset_s(symbol: str, interval_s: int) -> float:
+    """Seconds to shift this symbol's fetch grid so index pulls don't burst the Dhan gate."""
+    import config
+
+    sym = (symbol or "").upper().strip()
+    try:
+        idx = config.get_index(sym)
+    except ValueError:
+        return 0.0
+    if idx.symbol not in _CHAIN_PHASE_SYMBOLS:
+        return 0.0
+    slot = _CHAIN_PHASE_SYMBOLS.index(idx.symbol)
+    interval = max(1, int(interval_s))
+    return float(slot * interval / len(_CHAIN_PHASE_SYMBOLS))
+
+
+def _grid_boundary(now: float, interval: int, phase: float) -> float:
+    """Largest phase-aligned tick at or before ``now``."""
+    return int((now - phase) // interval) * interval + phase
+
+
 _SNAP_DIR = Path("data") / "journal"
 
 _STORE: dict = {}          # key -> {"data", "as_of", "fetched", "err", "window"}
@@ -389,11 +415,12 @@ def _loop(store_key) -> None:
 
         interval = max(30, int(cfg.get("interval", DEFAULT_INTERVAL_S)))
         lead = float(cfg.get("lead", DEFAULT_LEAD_S))
+        phase = chain_fetch_phase_offset_s(symbol, interval)
         now = time.time()
         if served < 0:
-            stamp, wait = (now // interval) * interval, 0.0
+            stamp, wait = _grid_boundary(now, interval, phase), 0.0
         else:
-            nb = (int(now // interval) + 1) * interval
+            nb = _grid_boundary(now, interval, phase) + interval
             if nb <= served:
                 nb += interval
             stamp, wait = nb, max(0.0, nb - lead - now)

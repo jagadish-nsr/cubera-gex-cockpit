@@ -1100,6 +1100,21 @@ class TestZeroSyntheticNoiseOutsideSimulator:
         assert sync.called
         assert "simulator" not in data.get("message", "").lower()
 
+    def test_reseed_on_serve_does_not_sync(self, monkeypatch):
+        monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+        with patch("sentinel.feed.live.sync_live_sentinel_if_needed") as sync:
+            status, _, content = asyncio.run(
+                asgi_request(
+                    "POST",
+                    "/api/sentinel-tape/reseed",
+                    body={"symbol": "NIFTY", "action": "sync_live"},
+                )
+            )
+        assert status == 200
+        data = json.loads(content)
+        assert data.get("status") == "refused"
+        assert sync.called is False
+
     def test_spot_quote_stability_zero_decimal_flicker(self):
         """Verify spot prices across consecutive calls are 100% deterministic with zero artificial jitter."""
         # Make 5 rapid consecutive calls to /api/status

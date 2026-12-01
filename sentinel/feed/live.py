@@ -39,6 +39,10 @@ _LOCK = threading.Lock()
 # Tape completeness: a hole ≥ this many minutes forces a broker resync (rate-limited).
 _GAP_RESYNC_MINUTES = 3
 _GAP_RESYNC_COOLDOWN_SEC = 180.0
+# Fresh ticks plus a live aggregator own the tip. A history lag of a few
+# minutes (Sensex 1 Dec: tick_age=0, trailing_gap=3, 34 resyncs) must not
+# reset that aggregator. A much larger lag means the writer itself is stuck.
+_GAP_RESYNC_STUCK_MINUTES = 8
 # Tick silence: if no futures tick arrives for this long during session, resync
 # even when no bar completed (Sensex 9-Nov dropped 106 minutes while Nifty lived —
 # gap detection only ran on completed bars, so a silent feed never self-healed).
@@ -273,6 +277,15 @@ class LiveSentinelManager:
         Fetches real historical 1m bars from 09:15 up to now, computes true VWAP and CVD,
         and runs the SignalClassifierEngine to generate real signals.
         """
+        from sentinel.storage.db import sentinel_writes_allowed
+        if not sentinel_writes_allowed():
+            # Serve is read-only. A sync here cannot heal the tape and the
+            # write guard would log an error on every attempt.
+            log.debug(
+                "Sentinel sync skipped for %s: this process does not own the ledger",
+                instrument_id,
+            )
+            return False
         now_epoch = time.time()
 
         # Fill missing walls from the last published book / pending push.
@@ -565,6 +578,9 @@ class LiveSentinelManager:
 
     def on_tick(self, pkt: dict, symbol: str) -> None:
         """Process incoming WebSocket tick for futures contract in real time."""
+        from sentinel.storage.db import sentinel_writes_allowed
+        if not sentinel_writes_allowed():
+            return
         ltp = pkt.get("ltp")
         if not ltp or ltp <= 0:
             return
@@ -767,9 +783,19 @@ class LiveSentinelManager:
                 session_only=True, _auto_populate=False,
             )
             trail_gap = trailing_1m_gap_minutes(bars, now_ist=now_ist) if bars else 0
+            ticks_fresh = last_tick > 0 and silent_sec < _TICK_SILENCE_SEC
+            aggregator_live = instrument_id in self._aggregators
             # Boot with today's bars already on disk but no tick yet this process:
             # trailing_gap heals the prod-style hard stop. Cold start (no bars)
             # waits for the normal session sync — do not spam.
+            # A live aggregator with fresh ticks owns the tip. Resetting it
+            # because history lags a few minutes loops (Sensex 1 Dec).
+            if (
+                ticks_fresh
+                and aggregator_live
+                and trail_gap < _GAP_RESYNC_STUCK_MINUTES
+            ):
+                continue
             if silent_sec >= _TICK_SILENCE_SEC or trail_gap >= _GAP_RESYNC_MINUTES:
                 log.warning(
                     "Sentinel silence/gap on %s: tick_age=%.0fs trailing_gap=%dm — scheduling resync",

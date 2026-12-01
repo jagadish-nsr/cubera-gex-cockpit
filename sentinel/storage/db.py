@@ -387,7 +387,7 @@ def list_recent_bars(
                         ORDER BY start_ts DESC LIMIT 1
                     """, (instrument_id, now_max)).fetchone()
                     target_date = latest_row["dt"] if latest_row and latest_row["dt"] else today_str
-                elif _auto_populate:
+                elif _auto_populate and sentinel_writes_allowed():
                     # Today's bars not generated/synced yet: attempt live sync then EOD snapshot.
                     # Zero-Fabrication Contract: never generate synthetic bars here.
                     try:
@@ -409,7 +409,7 @@ def list_recent_bars(
                     ORDER BY start_ts DESC LIMIT 1
                 """, (instrument_id, now_max)).fetchone()
                 target_date = latest_row["dt"] if latest_row and latest_row["dt"] else None
-                if not target_date and _auto_populate:
+                if not target_date and _auto_populate and sentinel_writes_allowed():
                     try:
                         conn.close()
                         from sentinel.feed.demo import seed_sentinel_demo_if_needed

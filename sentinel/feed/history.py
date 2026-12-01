@@ -301,6 +301,9 @@ def ensure_sentinel_session_data(
         True  -- authentic bars are now available in the DB.
         False -- no authentic data could be sourced (UI should render "Feed Offline").
     """
+    from sentinel.storage.db import sentinel_writes_allowed
+    if not sentinel_writes_allowed():
+        return False
     ensure_sentinel_schema()
     sym = (symbol or instrument_id.replace("-FUT", "")).upper()
 

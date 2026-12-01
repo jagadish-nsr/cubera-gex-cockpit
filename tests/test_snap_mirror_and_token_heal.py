@@ -46,6 +46,17 @@ def test_request_reconnect_arms_flag_without_stopping_thread():
     _RECONNECT.clear()
 
 
+def test_request_reconnect_on_serve_does_not_open_a_socket(monkeypatch):
+    """A token paste on the read-only server must not start a second Dhan feed."""
+    monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+    _RECONNECT.clear()
+    with mock.patch("app.ws_spot_feed._THREAD", None), \
+         mock.patch("app.ws_spot_feed.ensure_running") as ensure:
+        request_reconnect("token_refresh")
+        ensure.assert_not_called()
+    _RECONNECT.clear()
+
+
 def test_after_token_refresh_requests_ws_reconnect(monkeypatch):
     from data import dhan as dhan_mod
 

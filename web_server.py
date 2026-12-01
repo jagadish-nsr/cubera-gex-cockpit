@@ -7599,6 +7599,13 @@ async def reseed_sentinel_tape(payload: dict = Body(...)):
             "message": "This server loads the live feed or the last EOD snapshot.",
         }
 
+    from sentinel.storage.db import sentinel_writes_allowed
+    if not sentinel_writes_allowed():
+        return {
+            "status": "refused",
+            "message": "Ingest owns the sentinel tape. This process is read-only.",
+        }
+
     inst_id = f"{sym}-FUT"
     dash = await _aload_active_dashboard(sym)
     lv = getattr(dash, "levels", None)
