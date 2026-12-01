@@ -4,10 +4,15 @@
 Run after a few live sessions with the quote audit deployed. It reports:
   - how many strike rows carry call_src/put_src, and how many are "mid" versus "last";
   - bid/ask coverage;
-  - the intrinsic-violation rate for ITM premiums, split by mid versus last.
+  - the intrinsic-violation rate for ITM premiums, split by mid versus last,
+    against both the printed spot and the parity forward.
 
-The violation rate is the number that decides whether last-trade fallbacks
-explain the earlier finding (13% of ITM calls, 70% of ITM puts below intrinsic).
+NSE index options price off the forward. Against spot, deep ITM puts look
+cheap by about the carry (observed ~16 pts on 2026-11-30). Against the
+parity forward the same mids clear. The spot column stays in the report so
+the measurement error is visible; the forward column is the arb check.
+
+Premium for src=mid is (bid+ask)/2. Premium for src=last is the LTP.
 
 Exit code 1 when no qualifying rows exist, so a scheduled run shows a failure.
 Writes nothing. Decision-support check only.
@@ -19,12 +24,15 @@ import argparse
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "cubera-gex-cockpit-prod"
 # Streams that carry per-strike rows. Other journal folders are skipped.
 STREAM_HINTS = ("oi_strikes", "gamma_blast")
 TOLERANCE_PTS = 1.0  # same tolerance as the earlier diagnosis
+# Near-ATM band for a per-snapshot forward when parity_spot is blank.
+ATM_BAND_PTS = 75.0
 
 
 def find_files(root: Path, since: str) -> list[Path]:
@@ -59,6 +67,79 @@ def load(files: list[Path], base: Path) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+def _mid(bid, ask) -> pd.Series:
+    b = pd.to_numeric(bid, errors="coerce")
+    a = pd.to_numeric(ask, errors="coerce")
+    m = (b + a) / 2.0
+    m[(b <= 0) | (a <= 0) | b.isna() | a.isna()] = np.nan
+    return m
+
+
+def premium(df: pd.DataFrame, side: str) -> pd.Series:
+    """Mid when src=mid and both sides quoted; LTP when src=last; else NaN."""
+    src = df[f"{side}_src"]
+    mid = _mid(df[f"{side}_bid"], df[f"{side}_ask"])
+    ltp = pd.to_numeric(df[f"{side}_ltp"], errors="coerce")
+    out = pd.Series(np.nan, index=df.index, dtype=float)
+    out = out.mask(src == "mid", mid)
+    out = out.mask(src == "last", ltp)
+    return out
+
+
+def snapshot_forward(df: pd.DataFrame) -> pd.Series:
+    """Per-row forward from ATM mid parity; fall back to journal parity_spot.
+
+    Mid parity is the median of K + call_mid − put_mid within ATM_BAND_PTS
+    of spot, per snapshot. That matches the mid premium used in the arb
+    check. parity_spot (K + call_ltp − put_ltp at the nearest strike; see
+    app.timeseries.chain_parity_spot) fills gaps when mids are missing.
+    """
+    spot = pd.to_numeric(df["spot"], errors="coerce")
+    strike = pd.to_numeric(df["strike"], errors="coerce")
+    cm = _mid(df["call_bid"], df["call_ask"])
+    pm = _mid(df["put_bid"], df["put_ask"])
+    near = cm.notna() & pm.notna() & (strike - spot).abs() <= ATM_BAND_PTS
+    cell = (strike + cm - pm).where(near)
+    out = cell.groupby(df["timestamp_utc"]).transform("median")
+
+    if "parity_spot" in df.columns:
+        ps = pd.to_numeric(df["parity_spot"], errors="coerce")
+        out = out.fillna(ps)
+    return out
+
+def _violation_block(df: pd.DataFrame, ref: pd.Series, label: str,
+                     bands: bool = False) -> None:
+    strike = pd.to_numeric(df["strike"], errors="coerce")
+    checks = (
+        ("call", strike < ref, ref - strike),
+        ("put", strike > ref, strike - ref),
+    )
+    print(f"intrinsic vs {label} (premium below intrinsic by more than "
+          f"{TOLERANCE_PTS:g} pt), ITM rows only:")
+    for side, itm, intrinsic in checks:
+        px = premium(df, side)
+        viol = itm & px.notna() & (px < intrinsic - TOLERANCE_PTS)
+        for src in ("mid", "last"):
+            m = itm & (df[f"{side}_src"] == src) & px.notna()
+            n = int(m.sum())
+            rate = f"{viol[m].mean():.1%}" if n else "n/a"
+            print(f"  {side} src={src}: {rate} of n={n}")
+        if bands:
+            depth = (strike - ref).abs()
+            mid_m = itm & (df[f"{side}_src"] == "mid") & px.notna()
+            for lo, hi, lab in (
+                (0, 150, "0-150"),
+                (150, 400, "150-400"),
+                (400, 1e9, "400+"),
+            ):
+                m = mid_m & (depth >= lo) & (depth < hi)
+                n = int(m.sum())
+                if not n:
+                    continue
+                print(f"    {side} mid depth {lab}: "
+                      f"{viol[m].mean():.1%} of n={n}")
+
+
 def report(df: pd.DataFrame) -> None:
     print(f"rows {len(df)} · snapshots {df['timestamp_utc'].nunique()} · "
           f"days {df['date_ist'].nunique()}")
@@ -71,22 +152,19 @@ def report(df: pd.DataFrame) -> None:
         both = df[f"{side}_bid"].notna() & df[f"{side}_ask"].notna()
         print(f"  {side} quoted on both sides: {both.mean():.1%}")
 
-    spot, strike = df["spot"], df["strike"]
-    checks = (
-        ("call", strike < spot, spot - strike),   # ITM call: intrinsic = S - K
-        ("put", strike > spot, strike - spot),    # ITM put: intrinsic = K - S
-    )
-    print("intrinsic violations (premium below intrinsic by more than "
-          f"{TOLERANCE_PTS:g} pt), ITM rows only:")
-    for side, itm, intrinsic in checks:
-        px = df[f"{side}_ltp"]
-        viol = itm & (px < intrinsic - TOLERANCE_PTS)
-        for src in ("mid", "last"):
-            m = itm & (df[f"{side}_src"] == src)
-            n = int(m.sum())
-            rate = f"{viol[m].mean():.1%}" if n else "n/a"
-            print(f"  {side} src={src}: {rate} of n={n}")
+    spot = pd.to_numeric(df["spot"], errors="coerce")
+    fwd = snapshot_forward(df)
+    carry = (fwd - spot).dropna()
+    if len(carry):
+        print(f"parity forward − spot (pts): median {carry.median():.1f} · "
+              f"n={len(carry)}")
+    else:
+        print("parity forward − spot: no forward available")
 
+    _violation_block(df, spot, "spot")
+    # Spot overstates put violations by about the carry. Forward is the arb
+    # check; depth bands show that residual breaks sit in wide-spread deep ITM.
+    _violation_block(df, fwd, "parity forward", bands=True)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
