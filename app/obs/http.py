@@ -8,6 +8,7 @@ the uvicorn asyncio event loop.
 from __future__ import annotations
 
 from collections import deque
+import contextvars
 import threading
 import time
 
@@ -16,6 +17,10 @@ from app.obs.events import event
 from app.obs.metrics import begin_request, end_request, note
 
 _SLOW_MS = 1000.0
+# Set by a route before it returns. The middleware copies this onto the slow/error event.
+_STAGE_TIMINGS: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "cubera_http_stages", default=None,
+)
 _QUEUE_MAX = 2048
 _q_cond = threading.Condition()
 _queue: deque[tuple[str, str, str, int, float, str]] = deque()
@@ -27,10 +32,19 @@ def _static(path: str) -> bool:
     return path.startswith("/static/") or path == "/favicon.ico"
 
 
+def note_stage_timings(stages: dict[str, float]) -> None:
+    """Record per-stage milliseconds for the request that is about to finish."""
+    _STAGE_TIMINGS.set({k: round(float(v), 1) for k, v in stages.items()})
+
+
 def _journal_http_event(
     name: str, level: str, ok: bool, method: str, route: str,
     status: int, duration_ms: float, trace_id: str,
+    stages: dict | None = None,
 ) -> None:
+    fields = {}
+    if stages:
+        fields["stages_ms"] = stages
     event(
         name,
         level=level,
@@ -41,6 +55,7 @@ def _journal_http_event(
         duration_ms=round(float(duration_ms), 1),
         trace_id=trace_id,
         workflow="http",
+        **fields,
     )
 
 
@@ -109,12 +124,13 @@ def observe_request(
     else:
         return
 
+    stages = _STAGE_TIMINGS.get()
     if not async_journal:
-        _journal_http_event(name, level, ok, method, route, status, duration_ms, trace_id)
+        _journal_http_event(name, level, ok, method, route, status, duration_ms, trace_id, stages)
         return
 
     _ensure_worker()
-    item = (name, level, ok, method, route, int(status), float(duration_ms), trace_id)
+    item = (name, level, ok, method, route, int(status), float(duration_ms), trace_id, stages)
     with _q_cond:
         if len(_queue) >= _QUEUE_MAX:
             _queue.popleft()

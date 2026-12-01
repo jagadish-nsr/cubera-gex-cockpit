@@ -296,6 +296,17 @@ def test_recurrence_after_promotion_reopens_as_regression():
     assert item["status"] == config.REGRESSION and item["occurrence_count"] == 2
 
 
+def test_recurrence_the_same_day_reopens_when_the_promote_was_before_the_close():
+    """30 Nov: promoted at 08:27, the session still showed the fingerprint, and it was verified."""
+    item_id, _ = _approved_item()
+    backlog.transition(item_id, config.APPLYING, actor=config.AGENT, actor_name="fixer")
+    backlog.transition(item_id, config.READY_FOR_PROMOTE, actor=config.AGENT, actor_name="fixer")
+    backlog.mark_promoted(item_id, "v5.3.177", operator="jagadish", promoted_at="2026-11-30T08:27:00+05:30")
+    res = backlog.upsert_findings([_finding()], "2026-11-30")[0]
+    assert res.regression
+    assert backlog.get_item(item_id)["status"] == config.REGRESSION
+
+
 def test_rerun_of_a_pre_promotion_session_does_not_reopen():
     item_id, _ = _approved_item()
     _run_to_promoted(item_id)  # promoted 2026-11-27

@@ -1100,6 +1100,21 @@ class TestZeroSyntheticNoiseOutsideSimulator:
         assert sync.called
         assert "simulator" not in data.get("message", "").lower()
 
+    def test_reseed_on_serve_does_not_sync(self, monkeypatch):
+        monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+        with patch("sentinel.feed.live.sync_live_sentinel_if_needed") as sync:
+            status, _, content = asyncio.run(
+                asgi_request(
+                    "POST",
+                    "/api/sentinel-tape/reseed",
+                    body={"symbol": "NIFTY", "action": "sync_live"},
+                )
+            )
+        assert status == 200
+        data = json.loads(content)
+        assert data.get("status") == "refused"
+        assert sync.called is False
+
     def test_spot_quote_stability_zero_decimal_flicker(self):
         """Verify spot prices across consecutive calls are 100% deterministic with zero artificial jitter."""
         # Make 5 rapid consecutive calls to /api/status
@@ -1459,3 +1474,73 @@ def test_wall_chase_watch_polls_share_one_build(monkeypatch):
     monkeypatch.setattr(web_server, "_WCW_TTL_S", 0.0)
     asyncio.run(web_server.get_wall_chase_watch("current_week"))
     assert len(calls) == 6
+
+
+def _server_timing(headers: dict) -> dict:
+    raw = next(v for k, v in headers.items() if k.lower() == "server-timing")
+    out = {}
+    for part in raw.split(","):
+        name, _, rest = part.strip().partition(";")
+        out[name] = float(rest.split("=", 1)[1])
+    return out
+
+
+def test_cockpit_and_go_publish_stage_timing(monkeypatch):
+    """30 Nov: cockpit-data, GO, and admin status were slow together, with no stage split."""
+    import time
+
+    delay = 0.03
+
+    class _Dash:
+        levels = object()
+
+    async def _load(*_a, **_k):
+        time.sleep(delay)
+        return _Dash()
+
+    def _build(*_a, **_k):
+        time.sleep(delay)
+        return {"symbol": "NIFTY", "kpis": {"spot": 1}, "spot": 1}
+
+    class _Decision:
+        def to_dict(self):
+            return {"state": "WATCH", "symbol": "NIFTY"}
+
+    async def _compose(*_a, **_k):
+        time.sleep(delay)
+        return _Decision()
+
+    def _finalize(sym, win, decision):
+        time.sleep(delay)
+        return {"symbol": sym, "window": win, "decision": decision.to_dict()}
+
+    monkeypatch.setattr(web_server, "_aload_active_dashboard", _load)
+    monkeypatch.setattr(web_server, "_build_cockpit_data_sync", _build)
+    status, headers, content = asyncio.run(asgi_request("GET", "/api/cockpit-data?symbol=NIFTY"))
+    body = json.loads(content)
+    assert status == 200 and body["symbol"] == "NIFTY" and body["kpis"]["spot"] == 1
+    timing = _server_timing(headers)
+    assert timing["load"] >= delay * 1000 and timing["build"] >= delay * 1000
+
+    monkeypatch.setattr(web_server, "_compose_go_decision", _compose)
+    monkeypatch.setattr(web_server, "_finalize_go_decision_sync", _finalize)
+    status, headers, content = asyncio.run(asgi_request("GET", "/api/go/decision?symbol=NIFTY"))
+    body = json.loads(content)
+    assert status == 200 and body["decision"]["state"] == "WATCH"
+    timing = _server_timing(headers)
+    assert timing["load"] >= delay * 1000 and timing["finalize"] >= delay * 1000
+
+
+def test_cockpit_unavailable_still_reports_the_load_stage(monkeypatch):
+    import time
+
+    async def _load(*_a, **_k):
+        time.sleep(0.03)
+        return None
+
+    monkeypatch.setattr(web_server, "_aload_active_dashboard", _load)
+    status, headers, content = asyncio.run(asgi_request("GET", "/api/cockpit-data?symbol=NIFTY"))
+    body = json.loads(content)
+    assert status == 503 and body["error"] == "dashboard_unavailable"
+    timing = _server_timing(headers)
+    assert timing["load"] >= 30 and "build" not in timing

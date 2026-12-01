@@ -939,6 +939,70 @@ def test_silence_watchdog_heals_when_latest_bar_lags(monkeypatch):
     assert ("NIFTY-FUT", "NIFTY") in called
 
 
+def test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag(monkeypatch):
+    """1 Dec Sensex: tick_age=0 and a 3-minute tip lag must not resync every cooldown."""
+    import time as _time
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    mgr._aggregators["SENSEX-FUT"] = object()
+    mgr._instrument_symbol["SENSEX-FUT"] = "SENSEX"
+    mgr._last_tick_time["SENSEX-FUT"] = _time.time()
+    called = []
+    monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym: called.append((iid, sym)))
+    monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
+    monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 3)
+    mgr._poll_silent_instruments()
+    assert ("SENSEX-FUT", "SENSEX") not in called
+
+
+def test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck(monkeypatch):
+    """Fresh ticks that have not moved the tape for many minutes still resync."""
+    import time as _time
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    mgr._aggregators["NIFTY-FUT"] = object()
+    mgr._instrument_symbol["NIFTY-FUT"] = "NIFTY"
+    mgr._last_tick_time["NIFTY-FUT"] = _time.time()
+    called = []
+    monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym: called.append((iid, sym)))
+    monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
+    monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 10)
+    mgr._poll_silent_instruments()
+    assert ("NIFTY-FUT", "NIFTY") in called
+
+
+def test_read_only_process_does_not_sync_or_accept_ticks(monkeypatch):
+    """EXTERNAL serve must not fetch bars or arm the silence watchdog from a tick."""
+    monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    fetched = []
+    monkeypatch.setattr(
+        "data.dhan.fetch_futures_intraday",
+        lambda *a, **k: fetched.append(1) or None,
+    )
+    assert mgr.sync_live_session("NIFTY-FUT", "NIFTY", force=True) is False
+    mgr.on_tick({"ltp": 24000.0}, "NIFTY")
+    assert fetched == []
+    assert "NIFTY-FUT" not in mgr._last_tick_time
+
+
+def test_read_only_ensure_session_does_not_touch_the_ledger(monkeypatch):
+    monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+    from sentinel.feed import history
+
+    def _boom():
+        raise AssertionError("schema write on a read-only process")
+
+    monkeypatch.setattr(history, "ensure_sentinel_schema", _boom)
+    assert history.ensure_sentinel_session_data("NIFTY-FUT") is False
+
+
 def test_sync_backfill_marks_oi_stale_after_five_flat(monkeypatch):
     """Candle sync must not force oi_fresh=True on a frozen OI reprint."""
     import pandas as pd

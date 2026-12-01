@@ -15,6 +15,15 @@ from typing import Optional
 from app.ci_agent import backlog, config, notify, release_watch, store
 
 
+def _evidence_days(item_id: str) -> set:
+    """Session dates that already carry this fingerprint. Those are not clean samples."""
+    with store.connection() as conn:
+        rows = conn.execute(
+            "SELECT session_date FROM ci_backlog_evidence WHERE item_id = ?", (item_id,),
+        ).fetchall()
+    return {r["session_date"] for r in rows}
+
+
 def sessions_after_promotion(promoted_at: str) -> list:
     """Evaluated live-session dates strictly from the first session that ran the promoted code."""
     first = release_watch.first_session_after(promoted_at.replace(" ", "T"))
@@ -38,7 +47,8 @@ def check_promoted(*, now: Optional[str] = None) -> list:
             need = max(1, int(metric.get("min_sample", 1)))
         except (ValueError, TypeError):
             need = 1
-        days = sessions_after_promotion(item["promoted_at"])
+        days = [d for d in sessions_after_promotion(item["promoted_at"])
+                if d not in _evidence_days(item["id"])]
         if len(days) < need:
             out.append((item["id"], f"waiting: {len(days)}/{need} sessions since promotion"))
             continue

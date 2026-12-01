@@ -635,10 +635,23 @@ def _run(symbols: tuple[str, ...]) -> None:
 
 # ── Public API ───────────────────────────────────────────────────────────────────────────────────
 
+def _this_process_owns_feed() -> bool:
+    """Ingest (or a combined process) owns the Dhan socket. EXTERNAL serve must not open a second one."""
+    from sentinel.storage.db import sentinel_writes_allowed
+    return sentinel_writes_allowed()
+
+
 def ensure_running(symbols: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX")) -> None:
     """Start the WS feed thread if it isn't already alive. Idempotent — safe on every Streamlit
-    repaint. The thread is a daemon so it dies when the process exits."""
+    repaint. The thread is a daemon so it dies when the process exits.
+
+    A read-only serve process returns without starting. On 1 Dec that process
+    opened its own socket, received the futures ticks, and then failed every
+    sentinel write, so the tape and the idea VWAP never landed.
+    """
     global _THREAD
+    if not _this_process_owns_feed():
+        return
     with _THREAD_LOCK:
         if _THREAD is not None and _THREAD.is_alive():
             return
@@ -668,6 +681,10 @@ def request_reconnect(reason: str = "token_refresh") -> None:
     _RECONNECT.set()
     _STATUS["ws_error"] = f"Reconnect requested ({reason})"
     if _THREAD is None or not _THREAD.is_alive():
+        # Do not start a socket in a process that does not own the feed.
+        # Ingest reads the token from disk on its own reconnect.
+        if not _this_process_owns_feed():
+            return
         ensure_running()
 
 

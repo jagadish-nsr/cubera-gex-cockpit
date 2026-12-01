@@ -242,13 +242,14 @@ def upsert_findings(
 
             regression = False
             if row["status"] in (config.PROMOTED, config.VERIFIED):
-                promoted_day = (row["promoted_at"] or "")[:10]
-                # Only a session strictly after the promotion proves the fix did not hold.
-                # A rerun of an older session must not reopen a fixed item.
-                if promoted_day and session_date > promoted_day:
+                # A session that actually ran the promoted code proves whether the fix held.
+                # Comparing calendar dates with ">" ignored 30 Nov: promoted at 08:27, the
+                # session still showed the fingerprint, and the item was then marked verified.
+                from app.ci_agent import release_watch
+                if release_watch.session_ran_promoted_code(session_date, row["promoted_at"] or ""):
                     fresh = conn.execute("SELECT * FROM ci_backlog_items WHERE id = ?", (item_id,)).fetchone()
                     _move(conn, fresh, config.REGRESSION, config.AGENT, "evaluator",
-                          f"recurred on {session_date} after promotion on {promoted_day}", now)
+                          f"recurred on {session_date} after promotion at {row['promoted_at']}", now)
                     regression = True
             results.append(UpsertResult(item_id, f.fingerprint, False, regression,
                                         row["occurrence_count"] + 1, False))
