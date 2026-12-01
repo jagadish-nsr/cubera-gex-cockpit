@@ -530,3 +530,22 @@ def test_no_book_session_is_not_scored_and_stays_out_of_the_base_rate(path_db):
     rec = ppm.get_persisted_auction_record("NIFTY", date)
     assert rec["path_efficiency_pct"] is None
     assert regime_path_stats("NIFTY", "BOOK_UNAVAILABLE")["n"] == 0
+
+
+def test_score_path_includes_sealed_straddle_shock(path_db):
+    date = "2026-12-01"
+    state = _seed_auction("NIFTY", date, regime="MODERATE_DRIFT", favored="MAP ONLY")
+    ppm.save_option_shocks("NIFTY", {
+        "straddle_shock_pct": -9.1,
+        "atm_straddle_prev": 317.3,
+        "atm_straddle_projected": 288.4,
+        "projected_strikes": [{"strike": 25700.0, "side": "CE"}, {"strike": 25700.0, "side": "PE"}],
+    }, trade_date=date)
+    seal_discovery("NIFTY", state)
+    append_path_event("NIFTY", "T1000", 25750.0, trade_date=date)
+    scored = score_path("NIFTY", date)
+    detail = scored["detail"]
+    assert detail["atm_straddle_prev"] == 317.3
+    assert detail["atm_straddle_projected"] == 288.4
+    assert detail["straddle_shock_pct"] == -9.1
+    assert detail["option_shocks_n"] == 2

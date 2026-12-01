@@ -302,9 +302,81 @@ def save_pre_market_state(symbol: str, state: dict, shocks: dict | None = None) 
         log.debug(f"Failed to save pre-market state for {symbol}: {e}")
 
 
+def shocks_usable(payload: dict | None) -> bool:
+    """True when the ATM straddle matrix has a real prior print and at least one strike row.
+
+    Zero / None / empty list are not usable. The card used to treat ``[]`` as present,
+    wipe the table body, and leave the badge at "—".
+    """
+    if not payload or not isinstance(payload, dict):
+        return False
+    try:
+        prev = float(payload.get("atm_straddle_prev") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    strikes = payload.get("projected_strikes")
+    return prev > 0 and isinstance(strikes, list) and len(strikes) > 0
+
+
+def sealed_shocks_from_record(rec: dict | None) -> dict | None:
+    """Pull the first sealed Black-76 matrix from an auction row, or None."""
+    if not rec:
+        return None
+    strikes = rec.get("projected_strikes")
+    if not isinstance(strikes, list) or not strikes:
+        raw = rec.get("option_shocks_json")
+        if raw:
+            try:
+                strikes = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                strikes = []
+    payload = {
+        "straddle_shock_pct": rec.get("straddle_shock_pct"),
+        "atm_straddle_prev": rec.get("atm_straddle_prev"),
+        "atm_straddle_projected": rec.get("atm_straddle_projected"),
+        "projected_strikes": strikes if isinstance(strikes, list) else [],
+        "shocks_sealed": True,
+    }
+    return payload if shocks_usable(payload) else None
+
+
+def apply_sealed_shocks(state: dict, trade_date: str | None = None) -> dict:
+    """Fill missing shocks on a discovered state from the sealed auction row.
+
+    Discovery poller and mid-session IV gaps used to return a state with no matrix.
+    The cockpit then redrew an empty table. First seal wins; this never invents.
+    """
+    if not state or not isinstance(state, dict):
+        return state
+    if shocks_usable(state):
+        return state
+    if not state.get("is_discovered"):
+        return state
+    try:
+        rec = get_persisted_auction_record(
+            str(state.get("symbol") or "NIFTY"),
+            trade_date or state.get("date"),
+        )
+    except Exception:
+        return state
+    sealed = sealed_shocks_from_record(rec)
+    if sealed is None:
+        return state
+    state["atm_straddle_prev"] = sealed["atm_straddle_prev"]
+    state["atm_straddle_projected"] = sealed["atm_straddle_projected"]
+    state["straddle_shock_pct"] = sealed["straddle_shock_pct"]
+    state["projected_strikes"] = list(sealed["projected_strikes"])
+    state["shocks_sealed"] = True
+    return state
+
+
 def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None) -> None:
-    """Persist Black-76 option shocks into the daily auction record and memory cache."""
-    if not shocks:
+    """Persist Black-76 option shocks into the daily auction record and memory cache.
+
+    First usable seal wins (COALESCE). Empty / None payloads are refused so a later
+    mid-session miss cannot wipe the pre-bell matrix from the cache.
+    """
+    if not shocks_usable(shocks):
         return
     try:
         _init_pre_post_db_once()
@@ -315,8 +387,8 @@ def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None)
         straddle_shock = shocks.get("straddle_shock_pct")
         straddle_prev = shocks.get("atm_straddle_prev")
         straddle_proj = shocks.get("atm_straddle_projected")
-        strikes = shocks.get("projected_strikes")
-        shocks_json = json.dumps(strikes) if strikes else None
+        strikes = list(shocks.get("projected_strikes") or [])
+        shocks_json = json.dumps(strikes)
 
         with _DB_LOCK, _get_db_conn() as conn:
             conn.execute("""
@@ -332,12 +404,12 @@ def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None)
 
         with _CACHE_LOCK:
             cached = _PRE_MARKET_CACHE.get(sym)
-            if cached and cached.get("date") == t_date:
+            if cached and cached.get("date") == t_date and not shocks_usable(cached):
                 cached["straddle_shock_pct"] = straddle_shock
                 cached["atm_straddle_prev"] = straddle_prev
                 cached["atm_straddle_projected"] = straddle_proj
-                if strikes:
-                    cached["projected_strikes"] = strikes
+                cached["projected_strikes"] = strikes
+                cached["shocks_sealed"] = True
     except Exception as e:
         log.debug(f"Failed to save option shocks for {symbol}: {e}")
 
@@ -1070,7 +1142,8 @@ def get_pre_market_state(
     if discovered_cached is not None:
         if gap_fill_to_persist is not None:
             update_gap_fill_status(symbol.upper(), gap_fill_to_persist, today_str)
-        return discovered_cached
+        # Cache can lose the matrix after an LTP→open upgrade; restore the sealed seal.
+        return apply_sealed_shocks(discovered_cached, today_str)
     if fresh_cached is not None:
         return _apply_missed_open(fresh_cached, symbol, now_ist)
 
@@ -1121,7 +1194,8 @@ def get_pre_market_state(
                 "straddle_shock_pct": persisted.get("straddle_shock_pct"),
                 "atm_straddle_prev": persisted.get("atm_straddle_prev"),
                 "atm_straddle_projected": persisted.get("atm_straddle_projected"),
-                "projected_strikes": persisted.get("projected_strikes") or [],
+                "projected_strikes": list(persisted.get("projected_strikes") or []),
+                "shocks_sealed": shocks_usable(persisted),
                 "_polled_at": time.time(),
             }
             with _CACHE_LOCK:
@@ -1599,9 +1673,14 @@ def _post_market_loop(symbol: str) -> None:
 def attach_pre_market_shocks(state: dict, contracts_df: Any = None, dte_days: float | None = None, atm_iv: float | None = None) -> dict:
     """Black-76 ATM-band shocks onto a discovered pre-open state. No network.
 
-    Missing IV or DTE leaves the state unchanged. A 3-day or 14% stand-in is not a shock.
+    First usable seal wins and is frozen for the session — a mid-day IV miss must not
+    blank the card. Missing IV or DTE falls back to the sealed auction row. A 3-day or
+    14% stand-in is not a shock.
     """
     if not state or not state.get("is_discovered"):
+        return state
+    apply_sealed_shocks(state)
+    if shocks_usable(state):
         return state
     if dte_days is None or atm_iv is None:
         return state
@@ -1609,8 +1688,6 @@ def attach_pre_market_shocks(state: dict, contracts_df: Any = None, dte_days: fl
         if float(atm_iv) <= 0 or float(dte_days) < 0:
             return state
     except (TypeError, ValueError):
-        return state
-    if state.get("projected_strikes"):
         return state
     disc = float(state.get("discovered_spot") or 0.0)
     prev = float(state.get("prev_close") or 0.0)
@@ -1627,13 +1704,17 @@ def attach_pre_market_shocks(state: dict, contracts_df: Any = None, dte_days: fl
             dte_days=dte_days,
             atm_iv=atm_iv,
         )
+        if not shocks_usable(shocks):
+            return apply_sealed_shocks(state)
         state["atm_straddle_prev"] = shocks.get("atm_straddle_prev")
         state["atm_straddle_projected"] = shocks.get("atm_straddle_projected")
         state["straddle_shock_pct"] = shocks.get("straddle_shock_pct")
-        state["projected_strikes"] = shocks.get("projected_strikes") or []
+        state["projected_strikes"] = list(shocks.get("projected_strikes") or [])
+        state["shocks_sealed"] = True
         save_option_shocks(str(state.get("symbol") or "NIFTY"), shocks, trade_date=state.get("date"))
     except Exception as exc:
         log.debug("pre-market shocks failed: %s", exc)
+        apply_sealed_shocks(state)
     return state
 
 

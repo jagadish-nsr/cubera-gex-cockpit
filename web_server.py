@@ -2591,6 +2591,12 @@ async def get_premarket_path(symbol: Optional[str] = None, date: Optional[str] =
         ensure_path_schema()
         rec = get_persisted_auction_record(sym, date) or {}
         events = list_path_events(sym, date or rec.get("trade_date"))
+        shocks = {
+            "atm_straddle_prev": rec.get("atm_straddle_prev"),
+            "atm_straddle_projected": rec.get("atm_straddle_projected"),
+            "straddle_shock_pct": rec.get("straddle_shock_pct"),
+            "projected_strikes": rec.get("projected_strikes") or [],
+        }
         return {
             "symbol": sym,
             "trade_date": date or rec.get("trade_date"),
@@ -2604,6 +2610,7 @@ async def get_premarket_path(symbol: Optional[str] = None, date: Optional[str] =
                 json.loads(rec["path_score_detail_json"])
                 if rec.get("path_score_detail_json") else None
             ),
+            "option_shocks": shocks,
             "events": events,
         }
     except Exception as exc:
@@ -9013,12 +9020,15 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
         "straddle_shock_pct": None,
         "projected_strikes": [],
     }
+    from data.pre_post_market import apply_sealed_shocks, shocks_usable
+    apply_sealed_shocks(pm_state)
     try:
         prev_raw = pm_state.get("prev_close")
         atm_iv_pm = _extract_active_atm_iv(dash)
         dte_pm = _extract_active_dte(dash)
         if (
-            pm_state.get("is_discovered")
+            not shocks_usable(pm_state)
+            and pm_state.get("is_discovered")
             and disc_spot > 0
             and prev_raw
             and atm_iv_pm
@@ -9032,13 +9042,34 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
                 dte_days=dte_pm,
                 atm_iv=atm_iv_pm,
             )
+        elif shocks_usable(pm_state):
+            shocks = {
+                "atm_strike": None,
+                "atm_straddle_prev": pm_state.get("atm_straddle_prev"),
+                "atm_straddle_projected": pm_state.get("atm_straddle_projected"),
+                "straddle_shock_pct": pm_state.get("straddle_shock_pct"),
+                "projected_strikes": list(pm_state.get("projected_strikes") or []),
+                "shocks_sealed": True,
+            }
         else:
             shocks = dict(empty_shocks)
     except Exception as ex:
         log.warning("calculate_pre_market_option_shocks failed: %s", ex)
-        shocks = dict(empty_shocks)
+        shocks = dict(empty_shocks) if not shocks_usable(pm_state) else {
+            "atm_straddle_prev": pm_state.get("atm_straddle_prev"),
+            "atm_straddle_projected": pm_state.get("atm_straddle_projected"),
+            "straddle_shock_pct": pm_state.get("straddle_shock_pct"),
+            "projected_strikes": list(pm_state.get("projected_strikes") or []),
+            "shocks_sealed": True,
+        }
 
     pm_state["shocks"] = shocks
+    if shocks_usable(shocks):
+        pm_state["atm_straddle_prev"] = shocks.get("atm_straddle_prev")
+        pm_state["atm_straddle_projected"] = shocks.get("atm_straddle_projected")
+        pm_state["straddle_shock_pct"] = shocks.get("straddle_shock_pct")
+        pm_state["projected_strikes"] = list(shocks.get("projected_strikes") or [])
+        pm_state["shocks_sealed"] = True
     pm_state["call_wall"] = cw
     pm_state["put_wall"] = pw
     cw_txt = f"{cw:,.0f}" if cw else "unavailable"
