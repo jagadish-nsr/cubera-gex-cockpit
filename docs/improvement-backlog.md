@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 2, PROPOSED 16, DEFERRED 2, VERIFIED 11
+Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 7, PROPOSED 11, DEFERRED 2, VERIFIED 11
 
 ## REGRESSION
 
@@ -66,6 +66,66 @@ Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 2, PROPOSED 16, DEFERR
 
 ## PLANNED
 
+### CI-0030 [P0] Readiness is false during the session
+
+- Workflow: topology; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `e155f59e3eeec777`
+- Root cause: E1 shows readiness was false in the session with degrade_mode FEED_DOWN. The only reason recorded is feed_age_5639s, and the incident ran from 09:18:11 to 15:39:00 over 172 monitor ticks with 1 flap. That reason is not ws_disconnected, so the socket still looked connected but had delivered no tick for about 94 minutes. This is inferred from the reason string and the code, not observed directly. In `app/readiness.py`, `_feed_probe` and `_feed_probe_from_heartbeat` correctly flag the feed as not ok once the tick age passes FEED_STALE_S. That is the intended fail-loud behaviour, so the readiness probe is not the bug. The bug is that nothing recovers a silent socket. In `app/ws_spot_feed.py`, `request_reconnect` is only called from the token-refresh path in `data/dhan.py`. There is no watchdog for a connected socket that has stopped ticking while the market is open. A silent feed therefore stays down until something else resets it (E1 status_at_eval RESOLVED). One thing I could not determine is whether the 5639s age was a real Dhan outage or the WS thread being wedged. The evidence has only this single reason sample, with no per-tick feed ages.
+- Fix plan: Add a small stale-feed watchdog and leave the readiness thresholds and logic unchanged, so degraded data is never hidden. (1) In `app/ws_spot_feed.py`, add `reconnect_if_silent(now=None, *, silence_s=60.0, cooldown_s=120.0)`. When `config.is_market_open()` is true, `ws_connected` is true, and the age of `last_tick_epoch` exceeds `silence_s`, it calls `request_reconnect('stale_feed')`. It never reconnects more than once per `cooldown_s`, and it records the last attempt time and a reconnect counter in `_STATUS`. Choose `silence_s` above FEED_STALE_S (30s) so a brief gap does not cause reconnect churn. (2) Call it from `write_beat` in `app/ingest_heartbeat.py`, which already runs every beat in the process that owns the socket. Wrap the call in try/except so the heartbeat cannot fail because of it. (3) Add the reconnect count and last reconnect time to `get_status()` so the recovery is visible. If a reconnect does not restore ticks, readiness stays false with feed_age_*; the watchdog never marks the feed live. No order path is touched.
+- Test plan: Add tests to `tests/test_readiness.py` or a new `tests/test_ws_feed_watchdog.py`. They need no network access. Monkeypatch `time.time`, `config.is_market_open` and `request_reconnect`, and set `_STATUS` to ws_connected=True with last_tick_epoch about 5600s in the past. (a) Market open and connected but silent: `reconnect_if_silent()` calls `request_reconnect('stale_feed')` exactly once. Before the fix the function does not exist, so the test fails. (b) A second call within cooldown_s does not reconnect again, and a call after the cooldown does. (c) Market closed, a fresh tick (age under silence_s), or ws_connected False: no reconnect call. (d) A readiness regression guard: with the feed still silent after the reconnect request, `build_readiness(market_open=True)` still returns ready False with a feed_age_ reason and degrade_mode FEED_DOWN. This shows the watchdog never masks the failure. (e) `write_beat` does not raise when the watchdog raises. Use BANKNIFTY and NIFTY symbols only for the existing helpers, and do not add substring checks on symbols.
+- Target files: `app/ingest_heartbeat.py`, `app/ws_spot_feed.py`
+- Success metric: readiness_not_ready_ticks_per_session (session-monitor ticks with ready=false and reason feed_age_*) (baseline 172, expect down, min sample 3)
+- Plan hash: `f8448c032da9`
+
+### CI-0020 [P1] Readiness SLO breached: 154/361 minutes not ready (42.7%)
+
+- Workflow: topology; category: slo
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `c71ad535f1da7ec3`
+- Root cause: E1 shows 154 of 361 session minutes not ready (burn 42.66%). Every one of those minutes is in mode FEED_DOWN (modes: FEED_DOWN 154, OK 207). degraded_but_ready is 0, so the readiness gate refused to call the system live during all 154 minutes, which is the correct fail-loud behavior. The SLO breach therefore reports a real market-data feed outage and not a defect in the SLO accounting. E1 does not show whether this was one continuous outage or many short ones, and it does not show why the feed went down. The cause is upstream of app/slo_monitor.py (feed or ingest), and no file I can name contains it. Within slo_monitor.py, the only gap I can verify from the source is that record_readiness_minute keeps a running streak but never records when an outage episode began or how many distinct episodes occurred. Operators therefore cannot tell one 154-minute outage from dozens of flaps. They also cannot tell whether the NOT_READY_STREAK_CRIT=3 alert fired once or repeatedly. I cannot honestly claim a code fix inside this file removes the outage.
+- Fix plan: Make no change to readiness semantics, thresholds, or the ready/not-ready decision. Degraded data must never be relabelled as ready, and the SLO target must not be loosened. Make one small diagnostic addition in record_readiness_minute. Track module-level state for the current outage episode (episode start minute key, episode count for the session date, and longest streak), all guarded by the existing _lock and cleared in reset_for_tests. Include the new fields (not_ready_since, episodes, longest_streak) in the slo.readiness.minute event and in the returned dict. Also add the degrade_mode string to the returned dict, since it is currently only logged. A follow-up backlog item should target the feed or ingest layer once the episode data shows whether the outage was continuous or flapping. This item does not claim to fix the feed.
+- Test plan: Add a test in the SLO monitor tests. Monkeypatch app.obs.event to capture calls. Call reset_for_tests(), then feed record_readiness_minute with readiness={ready: False, market_open: True, degrade_mode: 'FEED_DOWN', reasons: ['feed_down']} for 5 consecutive distinct minutes. Then feed 1 ready minute. Then feed 2 more FEED_DOWN minutes. Assert the captured events carry not_ready_since equal to the first not-ready minute key, streak 5 then 0 then 2, episodes == 2, and longest_streak == 5. Assert that ready stays False for the FEED_DOWN minutes and that the existing streak values are unchanged. This test fails before the fix because the event has no not_ready_since, episodes, or longest_streak fields. It passes after. Add a second test that a duplicate call in the same minute returns recorded=False and does not increment episodes. Add a third test that off-session (market_open False) not-ready minutes neither start an episode nor reset-and-count one.
+- Target files: `app/slo_monitor.py`
+- Success metric: readiness SLO burn_pct (not_ready minutes / session minutes), from the session evaluation (baseline 42.66, expect down, min sample 3)
+- Plan hash: `4745e327509b`
+
+### CI-0021 [P1] Chains were degraded for 154/361 in-window minutes
+
+- Workflow: topology; category: reliability
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `a2cfed048582572e`
+- Root cause: The finding's title points at the wrong component. E1 records one mode for all 154 bad minutes: FEED_DOWN 154, OK 207, degraded_but_ready 0, and no CHAIN_DEGRADED minutes. In app/readiness.py, _resolve_degrade_mode returns FEED_DOWN as soon as the spot WebSocket probe (_feed_probe or _feed_probe_from_heartbeat) reports ok=False, and it checks this before looking at chain freshness. So every one of the 154 not-ready minutes in E1 was a dead or non-live spot tick feed, not a degraded option chain. Neither app/live_fetcher.py nor data/dhan_live.py decides this mode, so a change in either would not move E1. E1 also cannot tell us why the feed was down, because the readiness minute stores only the mode. Reading the code shows part of the reason: when the socket is connected and the last tick is fresh but is_live is False, both probe paths return ok=False with an empty reason. readiness then records the generic 'feed_not_live', and the WebSocket error carried on the probe never reaches the reasons list. The outage was real, but the system did not record its cause, which goes against the fail-loud invariant.
+- Fix plan: 1) Re-route CI-0021 to the spot-feed workflow instead of chains, since E1 shows no chain-degraded minutes. Do not touch the chain fetcher or the Dhan rate gate for this item. 2) Make the smallest code change in app/readiness.py so a FEED_DOWN minute always names its cause. In both _feed_probe and _feed_probe_from_heartbeat, when ok is False and no reason was set, use 'feed_not_live'; if ws_error is non-empty, append it, truncated to about 80 characters, as ':<ws_error>'. In build_readiness, put that reason string into reasons unchanged. Do not change any threshold, the order of degrade modes, or the ready/not-ready decision. Being not ready while the feed is down stays exactly as it is. The only change is that the not-ready minute now carries a cause the next session evaluation can attribute (disconnected, no ticks, stale age, or connected but not live). The fix for the feed itself is planned once one session of attributed reasons exists.
+- Test plan: Add tests in tests/test_readiness.py. (a) Heartbeat path: use set_path_for_tests to write a heartbeat with detail {ws_connected: true, is_live: false, last_tick_age_s: 2.0, ws_error: 'auth 401'}, call _feed_probe_from_heartbeat with external ingest forced on, and assert ok is False and reason == 'feed_not_live:auth 401'. This fails today because reason is ''. (b) Local path: monkeypatch app.ws_spot_feed.get_status to return the same fields and assert the same reason from _feed_probe. This also fails today because reason is ''. (c) Call build_readiness(market_open=True) with fresh chains and spots monkeypatched in and assert that degrade_mode == 'FEED_DOWN', ready is False, and 'feed_not_live:auth 401' is in reasons. (d) Regression guard: ws_connected false still gives 'ws_disconnected', and a stale age still gives 'feed_age_<n>s', so existing reasons do not change.
+- Target files: `app/readiness.py`
+- Success metric: readiness.modes.FEED_DOWN in-window minutes per session (baseline 154, expect down, min sample 3)
+- Plan hash: `8aedc978fc33`
+
+### CI-0022 [P1] BANKNIFTY-FUT has 288 of 376 in-session 1m bars (last 14:03)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `181b661da6813598`
+- Root cause: E1 shows the BANKNIFTY-FUT 1m tape is dense up to 14:03 (first 09:15, max_gap_min 2, so no large mid-session hole) and then stops. The 288-of-376 shortfall is almost entirely a missing tail, not scattered holes. The repair path for a stalled tape is the silence/trailing-gap watchdog (`_poll_silent_instruments` -> `_schedule_gap_resync` -> `sync_live_session(force=True)`). That watchdog is only armed by `_ensure_silence_watchdog()`, which is called from two places: `on_tick()` and the success path of `sync_live_session()`. Nothing arms it at process start. If the process restarted or the websocket died before any BANKNIFTY tick arrived, or an initial sync failed (empty frame, broker exception, early `return False`), the watchdog thread never exists. Nothing then notices or heals the trailing hole, so the tape stays frozen at 14:03 for the rest of the session. A second problem is that a failed or empty forced resync only logs at info or error level. It emits no `app.obs` event and sets no degraded flag, so the stale tape is not reported loudly (E1). I could not confirm from E1 alone that this is the actual trigger. It is the only path in this file where a trailing gap can persist with no healing attempt at all.
+- Fix plan: In `sentinel/feed/live.py`, make two small changes. (1) Arm the watchdog at import by calling `_live_manager._ensure_silence_watchdog()` right after `_live_manager = LiveSentinelManager()`. The thread is a daemon, waits `_SILENCE_POLL_SEC` before its first poll, and `_poll_silent_instruments` already returns early outside market hours, so there is no off-hours behaviour change. It already iterates `_SILENCE_WATCH_INSTRUMENTS`, so an empty aggregator map is fine. (2) In `_schedule_gap_resync._run`, when `sync_live_session` returns False or raises, emit `app.obs.event('sentinel.resync_failed', level='ERROR', ok=False, workflow='sentinel', symbol=..., instrument_id=...)`, wrapped in try/except like the existing event call. Do the same when the fetched frame is empty during session hours, instead of the current info-level 'No intraday bars returned' log. Do not change delta, VWAP, lot-size or GEX logic, and do not add a second sign model.
+- Test plan: Add tests to `tests/test_sentinel_live.py`. Test A: reset `_SILENCE_WATCHDOG_STARTED` and `_SILENCE_WATCHDOG_STOP`, patch `threading.Thread`, reload `sentinel.feed.live`, and assert a thread named 'sentinel-silence-watchdog' was started with no tick and no sync. This fails before the fix because the thread is only started from `on_tick` or a successful sync. Test B: build a `LiveSentinelManager` with BANKNIFTY-FUT bars ending 14:03, a frozen 'now' of 14:20 inside session, and `sync_live_session` patched to return False. Call `_poll_silent_instruments` and run the scheduled `_run` synchronously. Assert `_schedule_gap_resync` was invoked and that `app.obs.event` received `sentinel.resync_failed` with ok=False. Both tests fail on current code and pass after the fix. Also run the existing sentinel live tests to confirm there are no extra resyncs (the 11 Nov spam regression).
+- Target files: `sentinel/feed/live.py`, `tests/test_sentinel_live.py`
+- Success metric: BANKNIFTY-FUT in-session 1m bar completeness (bars present / expected in-session bars), measured at end of session (baseline 0.766, expect up, min sample 3)
+- Plan hash: `8369e259082b`
+
+### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `15bc424756d8756f`
+- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
+- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
+- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
+- Target files: `sentinel/feed/live.py`
+- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
+- Plan hash: `2a935cf9132a`
+
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -91,36 +151,6 @@ Status counts: REGRESSION 3, READY_FOR_PROMOTE 1, PLANNED 2, PROPOSED 16, DEFERR
 - Plan hash: `1d54986df7fc`
 
 ## PROPOSED
-
-### CI-0030 [P0] Readiness is false during the session
-
-- Workflow: topology; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `e155f59e3eeec777`
-
-### CI-0020 [P1] Readiness SLO breached: 154/361 minutes not ready (42.7%)
-
-- Workflow: topology; category: slo
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `c71ad535f1da7ec3`
-
-### CI-0021 [P1] Chains were degraded for 154/361 in-window minutes
-
-- Workflow: topology; category: reliability
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `a2cfed048582572e`
-
-### CI-0022 [P1] BANKNIFTY-FUT has 288 of 376 in-session 1m bars (last 14:03)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `181b661da6813598`
-
-### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `15bc424756d8756f`
 
 ### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
 

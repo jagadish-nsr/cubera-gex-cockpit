@@ -616,6 +616,9 @@ class LiveSentinelManager:
         oi = pkt.get("oi") or 0
         depth_imbalance = float(pkt.get("depth_imbalance", 0.0) or 0.0)
 
+        # _schedule_gap_resync takes _LOCK. Calling it from inside this block
+        # deadlocks the tick thread (Nifty tape froze at 14:04 on 1 Dec).
+        resync_needed = False
         with _LOCK:
             completed_bar = agg.add_tick(
                 price=float(ltp),
@@ -666,7 +669,7 @@ class LiveSentinelManager:
                             "(threshold %d) — scheduling broker resync",
                             instrument_id, gap, _GAP_RESYNC_MINUTES,
                         )
-                        self._schedule_gap_resync(instrument_id, symbol)
+                        resync_needed = True
                 except Exception:
                     log.debug("gap watchdog failed for %s", instrument_id, exc_info=True)
 
@@ -705,6 +708,9 @@ class LiveSentinelManager:
                     record_daily_closing_cvd(instrument_id, symbol=symbol, trade_date=tick_dt.strftime("%Y-%m-%d"))
                 except Exception:
                     pass
+
+        if resync_needed:
+            self._schedule_gap_resync(instrument_id, symbol)
 
     def _ensure_silence_watchdog(self) -> None:
         """Start one process-wide poller that resyncs instruments with a silent feed.
