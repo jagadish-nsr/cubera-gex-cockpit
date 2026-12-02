@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 import unittest
+from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -1322,6 +1325,71 @@ class TestPrePostMarket(unittest.TestCase):
             "atm_straddle_prev": 100.0,
             "projected_strikes": [{"strike": 1, "side": "CE"}],
         }))
+
+
+
+    def test_attach_resolves_published_iv_and_writes_journal(self):
+        """Discovery poller passes no IV — attach must pull it from the published dash and seal."""
+        from data import pre_post_market as ppm
+        from types import SimpleNamespace
+        ppm._PRE_MARKET_CACHE.clear()
+        init_pre_post_db()
+        sym, day = "NIFTY", "2026-12-04"
+        with ppm._DB_LOCK, ppm._get_db_conn() as conn:
+            conn.execute(
+                "DELETE FROM market_auctions_history WHERE trade_date = ? AND symbol = ?",
+                (day, sym),
+            )
+            conn.commit()
+        state = {
+            "symbol": sym, "date": day, "is_discovered": True,
+            "discovered_spot": 26050.0, "prev_close": 25950.0,
+            "gap_pts": 100.0, "gap_pct": 0.39,
+        }
+        dash = SimpleNamespace(
+            levels=SimpleNamespace(atm_iv=0.14, spot=26050.0),
+            dte_now=3.0,
+            contracts=None,
+            expiries=[],
+        )
+        target = Path("data/journal/option_shocks") / f"{day}_{sym}.json"
+        if target.exists():
+            target.unlink()
+
+        with patch.object(ppm, "_published_dash", return_value=dash):
+            # No IV/DTE passed — discovery path.
+            out = ppm.attach_pre_market_shocks(dict(state))
+        self.assertTrue(ppm.shocks_usable(out), msg=f"out={ {k:out.get(k) for k in ('atm_straddle_prev','straddle_shock_pct','projected_strikes')} }")
+        rec = get_persisted_auction_record(sym, day)
+        self.assertIsNotNone(rec)
+        self.assertTrue(ppm.shocks_usable(rec))
+        self.assertTrue(target.exists(), "journal file must be written for cross-ref")
+        payload = json.loads(target.read_text())
+        self.assertEqual(payload["atm_straddle_prev"], out["atm_straddle_prev"])
+        # First-write: second save must not overwrite journal.
+        payload["marker"] = "keep"
+        target.write_text(json.dumps(payload))
+        ppm.write_option_shocks_journal(sym, out, trade_date=day)
+        self.assertEqual(json.loads(target.read_text())["marker"], "keep")
+
+    def test_save_option_shocks_upserts_when_auction_row_missing(self):
+        from data import pre_post_market as ppm
+        init_pre_post_db()
+        sym, day = "SENSEX", "2026-12-03"
+        # Ensure no row
+        with ppm._DB_LOCK, ppm._get_db_conn() as conn:
+            conn.execute("DELETE FROM market_auctions_history WHERE trade_date=? AND symbol=?", (day, sym))
+            conn.commit()
+        shocks = {
+            "straddle_shock_pct": -5.0,
+            "atm_straddle_prev": 900.0,
+            "atm_straddle_projected": 855.0,
+            "projected_strikes": [{"strike": 85000, "side": "CE"}, {"strike": 85000, "side": "PE"}],
+        }
+        save_option_shocks(sym, shocks, trade_date=day)
+        rec = get_persisted_auction_record(sym, day)
+        self.assertEqual(rec["atm_straddle_prev"], 900.0)
+        self.assertEqual(len(rec["projected_strikes"]), 2)
 
 
 if __name__ == "__main__":

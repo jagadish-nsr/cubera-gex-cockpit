@@ -338,14 +338,33 @@ def seal_discovery(symbol: str, state: dict) -> dict | None:
     spot = float(state.get("discovered_spot") or 0)
     if spot <= 0:
         return None
+    # Prefer sealing the ATM shock matrix before the DISCOVERY note is written so
+    # the path row carries straddle_shock for cross-ref without a browser poll.
+    try:
+        from data.pre_post_market import attach_pre_market_shocks, shocks_usable
+        attach_pre_market_shocks(state)
+        if shocks_usable(state) and "straddle" not in (state.get("_discovery_note_extra") or ""):
+            pct = state.get("straddle_shock_pct")
+            prev = state.get("atm_straddle_prev")
+            proj = state.get("atm_straddle_projected")
+            if pct is not None and prev and proj:
+                state["_discovery_note_extra"] = (
+                    f"straddle {float(prev):.1f}->{float(proj):.1f} ({float(pct):+.1f}%)"
+                )
+    except Exception as exc:
+        log.debug("discovery shock seal skipped for %s: %s", symbol, exc)
     ensure_path_schema()
+    note = _discovery_note(state)
+    extra = (state.get("_discovery_note_extra") or "").strip()
+    if extra:
+        note = f"{note} {extra}".strip()
     return append_path_event(
         symbol,
         "DISCOVERY",
         spot,
         trade_date=state.get("date"),
         gap_fill=state.get("gap_fill_status") or "UNFILLED",
-        note=_discovery_note(state),
+        note=note,
     )
 
 

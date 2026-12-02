@@ -3,9 +3,79 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 1, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 14, VERIFIED 11
+Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VERIFIED 8
 
 ## REGRESSION
+
+### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
+
+- Workflow: topology; category: latency
+- Seen 4 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `aedfdabb73cc79db`
+- Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
+- Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
+- Test plan: Add tests/test_live_fetcher_chain_phase.py with a unit test for the new phase-offset helper: for interval 30 the three index symbols return distinct offsets and the span between smallest and largest is at least 18 seconds. The test fails on the current aligned grid and passes after the stagger is wired into _loop.
+- Target files: `app/live_fetcher.py`
+- Success metric: dhan_gate_ms p50 (ingest chain.timing gate_ms) (baseline 29.9, expect down, min sample 2)
+- Plan hash: `b6a6ecc5f855`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `36de2d8f7b5ffc8a`
+- Root cause: The 5-minute fire lock was held through the expiry blast, so later fires never wrote rows after about 13:05.
+- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
+- Test plan: scripts/log_timeseries.py releases the lock before _run_blast_window; the next session should reach the usual ~76 rows.
+- Target files: `scripts/log_timeseries.py`
+- Success metric: missing NIFTY tape rows versus ~76 (baseline 42, expect down, min sample 1)
+- Plan hash: `3f6c97bda8b3`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0007 [P1] BANKNIFTY tape has 33 of ~76 rows (last 13:03)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `d7aca58c538b4838`
+- Root cause: Same fire-lock hold as NIFTY: the expiry blast skipped later BANKNIFTY tape rows.
+- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
+- Test plan: Same lock release covers BANKNIFTY; the next session should reach the usual ~76 rows.
+- Target files: `scripts/log_timeseries.py`
+- Success metric: missing BANKNIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `7000e5c07343`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0008 [P1] SENSEX tape has 32 of ~76 rows (last 13:04)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `a13ea97213c7ed29`
+- Root cause: Same fire-lock hold as NIFTY: the expiry blast skipped later SENSEX tape rows.
+- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
+- Test plan: Same lock release covers SENSEX; the next session should reach the usual ~76 rows.
+- Target files: `scripts/log_timeseries.py`
+- Success metric: missing SENSEX tape rows versus ~76 (baseline 44, expect down, min sample 1)
+- Plan hash: `928bf4032b2c`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0019 [P2] Burst of slow HTTP responses
+
+- Workflow: topology; category: live-PERFORMANCE
+- Seen 3 time(s), first 2026-11-30, last 2026-12-02
+- Fingerprint: `211ae4683a799215`
+- Root cause: The root cause is not established yet. E1 shows one burst of slow responses (LIVE|ops.http-slow). It spans 09:03:03 to 11:18:45 IST, lasts 11 ticks with 1 flap, and was RESOLVED by eval time. Three routes with unrelated code paths were slow together: /api/cockpit-data (p95 2712.1 ms), /api/go/decision (p95 1601.4 ms) and /api/admin/status (p95 1375.3 ms). The first two do their work on asyncio.to_thread workers in web_server.py (_aload_active_dashboard, then _build_cockpit_data_sync or _finalize_decision_sync). /api/admin/status is a plain sync route in app/admin/routes.py that runs on the Starlette threadpool and reads SQLite plus WAL file sizes. Because unrelated handlers slowed down at the same moment, the likely cause is contention on a shared resource: the GIL, worker-thread saturation, or SQLite/WAL. A single slow handler would not explain it. E1 cannot tell these apart, and nothing records which stage of a request used the time. So any code change aimed at a guessed cause would be speculation. The first gap to close is that a slow request leaves no per-stage timing.
+- Fix plan: Diagnose first, and do not tune guessed code paths. In web_server.py, time the two stages of get_cockpit_data and get_go_decision: (a) the dashboard load from _aload_active_dashboard, including time spent waiting for a worker thread, and (b) the sync build or finalize step. Return them as a standard Server-Timing response header, for example 'load;dur=..., build;dur=...'. Also log them on the existing slow-request log line so the post-session audit can group slow requests by stage. Do not change business logic, response bodies, caching, the GEX sign convention or the stale-data handling. The 503 dashboard_unavailable path must keep failing loudly, and it gets the header too. When the next burst happens, its stage breakdown names the real cause, and the actual fix goes in a follow-up item backed by that evidence. Before merging, cross-check E1 against the post-session topology audit for 2026-11-30, as the backlog item's suggested check says.
+- Test plan: Add a test to tests/test_web_server_endpoints.py. Monkeypatch _aload_active_dashboard so it returns a fixture DashboardData after a short deterministic delay, and monkeypatch _build_cockpit_data_sync with its own short delay. Call GET /api/cockpit-data?symbol=NIFTY through the TestClient. Assert that the response has a Server-Timing header with both 'load' and 'build' entries, each dur at least the injected delay. Assert the same for GET /api/go/decision with its load and finalize stages. Add a second case where the patched loader returns None: assert status 503 with error=dashboard_unavailable, and that the header still carries the load stage. Before the fix there is no Server-Timing header, so both tests fail. After the fix they pass. Run the existing cockpit-data and GO tests unchanged to show the response bodies did not change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: p95_ms of /api/cockpit-data in top_slow_routes during LIVE|ops.http-slow incidents (baseline 2712.1, expect down, min sample 5)
+- Plan hash: `b9bb4f6d6c0a`
+- Approved by admin at 2026-11-30T23:02:07+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
 
@@ -86,7 +156,7 @@ Status counts: REGRESSION 1, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 14, VER
 ### CI-0018 [P3] SENSEX tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 2 time(s), first 2026-11-30, last 2026-12-01
+- Seen 3 time(s), first 2026-11-30, last 2026-12-02
 - Fingerprint: `1e5529fb58663605`
 - Root cause: E1 shows 1 stale row out of 45 captured on SENSEX. The flag itself is correct. It comes from build_row, where stale is oi_stale or is_degraded, and from the strike-level spot_stale check that capture_once ORs into row['stale']. The problem is that the capture path never says why the row is stale. The log line printed by capture_once, the 'timeseries.appended' event from _note_capture, and the published-book fallback all carry the same text for a stale row as for a clean one. The only trace is the stale CSV column. So the cause of the one stale row (OI staleness, degraded chain, stuck chain spot, or a reused published pickle up to 180s old) cannot be told from the evidence. E1 gives no reason and no per-row detail. E1 also shows a coverage gap: 45 rows against 76 expected, a max gap of 14 min, and a last row at 15:27. That gap is a separate issue and is not explained by the stale flag. This item is a visibility defect in the capture path, not wrong data. Stale data is already flagged in the CSV, but it is not announced loudly or attributed to a cause when it is captured.
 - Fix plan: Change only scripts/log_timeseries.py, and leave the flag logic untouched. Do not suppress, drop, or relabel any stale row. In capture_once, work out the reasons for a stale row from existing fields: levels.oi_stale, data.is_degraded, strike_rows[0].get('spot_stale'), and from_published. Then (1) add a visible 'STALE(<reasons>)' tag to the returned log line, in the same place as the existing published_tag, so a stale row is never printed like a live one. (2) Have _note_capture emit a WARNING 'timeseries.stale' event with the symbol and the reason list when the returned row or line is stale. Keep the 'skipped' and 'appended' events as they are. Reasons are plain strings, with no substring matching on symbol names. No change to the lot sizes, the GEX sign model, or the CSV schema.
@@ -114,24 +184,10 @@ Status counts: REGRESSION 1, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 14, VER
 ### CI-0005 [P2] /api/cockpit-data logged 536 slow responses in one session
 
 - Workflow: topology; category: latency
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
 - Fingerprint: `ed5b41d44d1b751f`
 
 ## PROMOTED
-
-### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
-
-- Workflow: topology; category: latency
-- Seen 3 time(s), first 2026-11-26, last 2026-12-01
-- Fingerprint: `aedfdabb73cc79db`
-- Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
-- Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
-- Test plan: Add tests/test_live_fetcher_chain_phase.py with a unit test for the new phase-offset helper: for interval 30 the three index symbols return distinct offsets and the span between smallest and largest is at least 18 seconds. The test fails on the current aligned grid and passes after the stagger is wired into _loop.
-- Target files: `app/live_fetcher.py`
-- Success metric: dhan_gate_ms p50 (ingest chain.timing gate_ms) (baseline 29.9, expect down, min sample 2)
-- Plan hash: `b6a6ecc5f855`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
 
@@ -201,20 +257,6 @@ Status counts: REGRESSION 1, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 14, VER
 - Success metric: SENSEX-FUT silence resyncs in one session (baseline 20, expect down, min sample 1)
 - Plan hash: `f0227f680476`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0019 [P2] Burst of slow HTTP responses
-
-- Workflow: topology; category: live-PERFORMANCE
-- Seen 2 time(s), first 2026-11-30, last 2026-12-01
-- Fingerprint: `211ae4683a799215`
-- Root cause: The root cause is not established yet. E1 shows one burst of slow responses (LIVE|ops.http-slow). It spans 09:03:03 to 11:18:45 IST, lasts 11 ticks with 1 flap, and was RESOLVED by eval time. Three routes with unrelated code paths were slow together: /api/cockpit-data (p95 2712.1 ms), /api/go/decision (p95 1601.4 ms) and /api/admin/status (p95 1375.3 ms). The first two do their work on asyncio.to_thread workers in web_server.py (_aload_active_dashboard, then _build_cockpit_data_sync or _finalize_decision_sync). /api/admin/status is a plain sync route in app/admin/routes.py that runs on the Starlette threadpool and reads SQLite plus WAL file sizes. Because unrelated handlers slowed down at the same moment, the likely cause is contention on a shared resource: the GIL, worker-thread saturation, or SQLite/WAL. A single slow handler would not explain it. E1 cannot tell these apart, and nothing records which stage of a request used the time. So any code change aimed at a guessed cause would be speculation. The first gap to close is that a slow request leaves no per-stage timing.
-- Fix plan: Diagnose first, and do not tune guessed code paths. In web_server.py, time the two stages of get_cockpit_data and get_go_decision: (a) the dashboard load from _aload_active_dashboard, including time spent waiting for a worker thread, and (b) the sync build or finalize step. Return them as a standard Server-Timing response header, for example 'load;dur=..., build;dur=...'. Also log them on the existing slow-request log line so the post-session audit can group slow requests by stage. Do not change business logic, response bodies, caching, the GEX sign convention or the stale-data handling. The 503 dashboard_unavailable path must keep failing loudly, and it gets the header too. When the next burst happens, its stage breakdown names the real cause, and the actual fix goes in a follow-up item backed by that evidence. Before merging, cross-check E1 against the post-session topology audit for 2026-11-30, as the backlog item's suggested check says.
-- Test plan: Add a test to tests/test_web_server_endpoints.py. Monkeypatch _aload_active_dashboard so it returns a fixture DashboardData after a short deterministic delay, and monkeypatch _build_cockpit_data_sync with its own short delay. Call GET /api/cockpit-data?symbol=NIFTY through the TestClient. Assert that the response has a Server-Timing header with both 'load' and 'build' entries, each dur at least the injected delay. Assert the same for GET /api/go/decision with its load and finalize stages. Add a second case where the patched loader returns None: assert status 503 with error=dashboard_unavailable, and that the header still carries the load stage. Before the fix there is no Server-Timing header, so both tests fail. After the fix they pass. Run the existing cockpit-data and GO tests unchanged to show the response bodies did not change.
-- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
-- Success metric: p95_ms of /api/cockpit-data in top_slow_routes during LIVE|ops.http-slow incidents (baseline 2712.1, expect down, min sample 5)
-- Plan hash: `b9bb4f6d6c0a`
-- Approved by admin at 2026-11-30T23:02:07+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0026 [P2] sentinel.feed.live logged 79 errors: Failed to sync live session bars for NIFTY-FUT: Sentinel write refused (connect): COCKPIT_
@@ -328,48 +370,6 @@ Status counts: REGRESSION 1, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 14, VER
 - Target files: `app/readiness.py`
 - Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
 - Plan hash: `adbd1d636c10`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
-
-- Workflow: market_data; category: completeness
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `36de2d8f7b5ffc8a`
-- Root cause: The 5-minute fire lock was held through the expiry blast, so later fires never wrote rows after about 13:05.
-- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
-- Test plan: scripts/log_timeseries.py releases the lock before _run_blast_window; the next session should reach the usual ~76 rows.
-- Target files: `scripts/log_timeseries.py`
-- Success metric: missing NIFTY tape rows versus ~76 (baseline 42, expect down, min sample 1)
-- Plan hash: `3f6c97bda8b3`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0007 [P1] BANKNIFTY tape has 33 of ~76 rows (last 13:03)
-
-- Workflow: market_data; category: completeness
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `d7aca58c538b4838`
-- Root cause: Same fire-lock hold as NIFTY: the expiry blast skipped later BANKNIFTY tape rows.
-- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
-- Test plan: Same lock release covers BANKNIFTY; the next session should reach the usual ~76 rows.
-- Target files: `scripts/log_timeseries.py`
-- Success metric: missing BANKNIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
-- Plan hash: `7000e5c07343`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0008 [P1] SENSEX tape has 32 of ~76 rows (last 13:04)
-
-- Workflow: market_data; category: completeness
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `a13ea97213c7ed29`
-- Root cause: Same fire-lock hold as NIFTY: the expiry blast skipped later SENSEX tape rows.
-- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
-- Test plan: Same lock release covers SENSEX; the next session should reach the usual ~76 rows.
-- Target files: `scripts/log_timeseries.py`
-- Success metric: missing SENSEX tape rows versus ~76 (baseline 44, expect down, min sample 1)
-- Plan hash: `928bf4032b2c`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
