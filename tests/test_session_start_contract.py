@@ -286,7 +286,10 @@ def test_once_fire_releases_its_lock_before_the_blast_loop(monkeypatch, tmp_path
     monkeypatch.setattr(obs, "boot", lambda *a, **k: None)
     monkeypatch.setattr(obs, "shutdown", lambda *a, **k: None)
     data = SimpleNamespace(symbol="SENSEX")
-    monkeypatch.setattr(lt, "capture_once", lambda min_gap=0, symbol=None: (f"[{symbol}] ok", data))
+    monkeypatch.setattr(
+        lt, "capture_once",
+        lambda min_gap=0, symbol=None, **_k: (f"[{symbol}] ok", data),
+    )
     monkeypatch.setattr(lt, "_note_capture", lambda *a, **k: None)
     monkeypatch.setattr(lt, "_in_blast_window", lambda ist: True)
     monkeypatch.setattr(lt, "_blast_already_running", lambda: False)
