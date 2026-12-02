@@ -5229,7 +5229,7 @@ _GO_PREFS: dict[str, Any] = {
     "delta_pref": 0.50,
     "webhook_url": "",
     "fire_webhook": False,
-    "trail_pct": 0.30,
+    "trail_pct": 0.20,
     # Paper ledger only — study profit efficiency. Not broker execution.
     "auto_stage_fire": True,
 }
@@ -5403,13 +5403,116 @@ def _go_maybe_notify_fire(decision: dict) -> dict | None:
         return {"status": "error", "detail": str(exc)}
 
 
+def _go_book_side_gates(
+    decision: dict,
+    *,
+    allow_rotate: bool = False,
+) -> dict[str, Any] | None:
+    """Shared same-side / opposite / cooldown gates for manual + auto stage.
+
+    Returns a block dict (``status`` blocked_*) or ``None`` when clear.
+    When ``allow_rotate`` and an opposite open is yieldable, flattens it via
+    ``ROTATE_STOP`` at the last marked premium and returns
+    ``{"status": "rotated", "rotated_from": [...]}`` so the caller can stage.
+    """
+    from data.journal import go_efficiency as go_eff
+    from analytics.go_desk import book_side, sides_conflict, sides_same
+
+    sym = str(decision.get("symbol") or "").upper()
+    sk = str(decision.get("strategy_key") or "")
+    new_side = book_side(strategy_key=sk, contracts=decision.get("contracts") or [])
+    opens = go_eff.list_open(sym, include_decision=True) if sym else go_eff.list_open(include_decision=True)
+    rotated_from: list[str] = []
+
+    for o in list(opens):
+        od = o.get("decision") if isinstance(o.get("decision"), dict) else {}
+        open_side = book_side(
+            strategy_key=str(o.get("strategy_key") or od.get("strategy_key") or ""),
+            contracts=od.get("contracts") or o.get("contracts") or [],
+        )
+        if sides_conflict(open_side, new_side):
+            if allow_rotate and go_eff.open_is_yieldable(o):
+                # Settle only at a real mark — never invent PnL from entry alone
+                # (Bugbot: ROTATE at stale/missing mark).
+                mark = o.get("mark_premium")
+                if mark is None:
+                    return {
+                        "status": "blocked_conflict",
+                        "open_decision_id": o.get("decision_id"),
+                        "open_strategy_key": o.get("strategy_key"),
+                        "open_side": open_side,
+                        "new_side": new_side,
+                        "detail": "Opposite-side open has no mark yet — wait for mark or flatten",
+                    }
+                closed = go_eff.close_open(
+                    str(o.get("decision_id") or ""),
+                    status="CLOSED",
+                    exit_premium=float(mark),
+                    exit_spot=(
+                        float(o["mark_spot"]) if o.get("mark_spot") is not None else None
+                    ),
+                    exit_reason="ROTATE_STOP",
+                )
+                if closed and not closed.get("already_closed"):
+                    rotated_from.append(str(o.get("decision_id") or ""))
+                    continue
+                if closed and closed.get("already_closed"):
+                    # Concurrent close — slot free; do not claim a rotate.
+                    continue
+                return {
+                    "status": "blocked_conflict",
+                    "open_decision_id": o.get("decision_id"),
+                    "open_strategy_key": o.get("strategy_key"),
+                    "open_side": open_side,
+                    "new_side": new_side,
+                    "detail": "Opposite-side open staged GO — flatten/hedge before stage",
+                }
+            return {
+                "status": "blocked_conflict",
+                "open_decision_id": o.get("decision_id"),
+                "open_strategy_key": o.get("strategy_key"),
+                "open_side": open_side,
+                "new_side": new_side,
+                "detail": "Opposite-side open staged GO — flatten/hedge before stage",
+            }
+        if sides_same(open_side, new_side):
+            return {
+                "status": "blocked_same_side",
+                "open_decision_id": o.get("decision_id"),
+                "open_strategy_key": o.get("strategy_key"),
+                "open_side": open_side,
+                "new_side": new_side,
+                "detail": "Same-side open staged GO — cooldown until flatten",
+            }
+
+    if new_side in ("bull", "bear") and sym:
+        cool = go_eff.same_side_cooldown_hit(sym, new_side)
+        if cool:
+            return {
+                "status": "blocked_cooldown",
+                "open_decision_id": cool.get("decision_id"),
+                "open_strategy_key": cool.get("strategy_key"),
+                "open_side": cool.get("side"),
+                "new_side": new_side,
+                "detail": (
+                    f"Same-side cooldown {cool.get('cooldown_min')}m after "
+                    f"{cool.get('exit_reason')} ({cool.get('age_min')}m ago)"
+                ),
+                "cooldown": cool,
+            }
+
+    if rotated_from:
+        return {"status": "rotated", "rotated_from": rotated_from, "new_side": new_side}
+    return None
+
+
 def _go_stage_decision(decision: dict, *, notes: str | None = None) -> dict[str, Any]:
     """Open paper journal + STAGE ledger row. Never sends to broker.
 
     Refuses outside the F&O session window so post-close FIRE polls cannot open
     paper ``go_open`` rows (session-eval 2026-11-13). Manual stage matches the
     FIRE auto-stage gates: FIRE only, every leg a live premium at/above the
-    floor, evidence pack complete (Bugbot 02-Dec).
+    floor, evidence pack complete, same-side / cooldown book gates (Bugbot).
     """
     from data.journal import go_efficiency as go_eff
     from analytics.go_desk import evidence_pack_complete
@@ -5442,6 +5545,11 @@ def _go_stage_decision(decision: dict, *, notes: str | None = None) -> dict[str,
         raise
     except Exception as exc:
         raise ValueError("GO stage refused: incomplete evidence") from exc
+    # Same book policy as auto-stage (no silent PE re-stack via Manual Stage).
+    gate = _go_book_side_gates(decision, allow_rotate=False)
+    if gate and str(gate.get("status") or "").startswith("blocked_"):
+        detail = str(gate.get("detail") or gate.get("status") or "book conflict")
+        raise ValueError(f"GO stage refused: {detail}")
     sym = str(decision.get("symbol") or _ACTIVE_STATE["symbol"]).upper()
     idx = config.get_index(sym)
     legs = []
@@ -5522,6 +5630,10 @@ def _go_maybe_auto_stage_fire(decision: dict) -> dict | None:
         reason = str(result.get("detail") or "skipped")
     elif status == "blocked_conflict":
         reason = "opposite_side_open"
+    elif status == "blocked_same_side":
+        reason = "same_side_open"
+    elif status == "blocked_cooldown":
+        reason = "same_side_cooldown"
     if reason:
         try:
             skip_id = journal_store.record_auto_go_skip(
@@ -5572,10 +5684,10 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
     sym = str(decision.get("symbol") or "").upper()
     sk = str(decision.get("strategy_key") or "")
     mode = str(decision.get("mode") or "")
+    rotated_from: list[str] = []
 
     with _GO_AUTO_STAGE_LOCK:
         from data.journal import go_efficiency as go_eff
-        from analytics.go_desk import book_side, sides_conflict
 
         opens = go_eff.list_open(sym, include_decision=True) if sym else go_eff.list_open(include_decision=True)
         prev_id = _GO_LAST_FIRE_STAGE.get(fp)
@@ -5593,24 +5705,12 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
                     "fingerprint": fp,
                     "decision_id": o.get("decision_id"),
                 }
-        # Opposite-side open → do not auto-stage; trader must flatten/hedge first
-        new_side = book_side(strategy_key=sk, contracts=decision.get("contracts") or [])
-        for o in opens:
-            od = o.get("decision") if isinstance(o.get("decision"), dict) else {}
-            open_side = book_side(
-                strategy_key=str(o.get("strategy_key") or od.get("strategy_key") or ""),
-                contracts=od.get("contracts") or o.get("contracts") or [],
-            )
-            if sides_conflict(open_side, new_side):
-                return {
-                    "status": "blocked_conflict",
-                    "fingerprint": fp,
-                    "open_decision_id": o.get("decision_id"),
-                    "open_strategy_key": o.get("strategy_key"),
-                    "open_side": open_side,
-                    "new_side": new_side,
-                    "detail": "Opposite-side open staged GO — flatten/hedge before auto-stage",
-                }
+        # Shared book gates (same-side / cooldown / opposite + optional rotate).
+        gate = _go_book_side_gates(decision, allow_rotate=True)
+        if gate and str(gate.get("status") or "").startswith("blocked_"):
+            return {"fingerprint": fp, **gate}
+        if gate and gate.get("status") == "rotated":
+            rotated_from = list(gate.get("rotated_from") or [])
         if fp in _GO_STAGING_INFLIGHT:
             return {"status": "deduped_inflight", "fingerprint": fp}
         # Previous stage closed (or never open) — allow a fresh study entry
@@ -5618,6 +5718,8 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
         _GO_STAGING_INFLIGHT.add(fp)
 
     try:
+        # Book gates already applied above; skip re-check inside stage by noting
+        # auto path — _go_stage_decision still re-checks (idempotent after rotate).
         staged = _go_stage_decision(
             decision,
             notes=(
@@ -5628,12 +5730,15 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
         )
         with _GO_AUTO_STAGE_LOCK:
             _GO_LAST_FIRE_STAGE[fp] = str(decision.get("id") or staged.get("decision_id") or "")
-        return {
+        out = {
             "status": "auto_staged",
             "fingerprint": fp,
             "trade_id": staged.get("trade_id"),
             "decision_id": staged.get("decision_id"),
         }
+        if rotated_from:
+            out["rotated_from"] = list(rotated_from)
+        return out
     except Exception as exc:
         log.warning("go auto-stage FIRE failed: %s", exc)
         return {"status": "error", "detail": str(exc)}
@@ -5667,7 +5772,15 @@ def _go_position_alerts(sym: str, dash=None) -> list[dict]:
         entry = row.get("entry_premium")
         mark = row.get("mark_premium")
         if mode == "directional" and entry is not None and mark is not None:
-            trail = evaluate_trail(entry_ltp=abs(float(entry)), mark_ltp=abs(float(mark)))
+            try:
+                arm_pct = float(_GO_PREFS.get("trail_pct") or go_eff.TRAIL_ARM_PCT)
+            except (TypeError, ValueError):
+                arm_pct = float(go_eff.TRAIL_ARM_PCT)
+            trail = evaluate_trail(
+                entry_ltp=abs(float(entry)),
+                mark_ltp=abs(float(mark)),
+                arm_pct=arm_pct,
+            )
             if row.get("trail_armed") or trail.get("armed"):
                 stop = row.get("trail_stop") or trail.get("trail_stop")
                 if stop is not None and abs(float(mark)) <= float(stop):
@@ -5864,9 +5977,14 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
                 row["decision_id"], row.get("mark_premium"), round(net, 2),
             )
             continue
+        try:
+            arm_pct = float(_GO_PREFS.get("trail_pct") or go_eff.TRAIL_ARM_PCT)
+        except (TypeError, ValueError):
+            arm_pct = float(go_eff.TRAIL_ARM_PCT)
         if go_eff.mark_open(
             row["decision_id"],
             mark_premium=round(net, 2),
+            arm_pct=arm_pct,
             mark_spot=spot,
         ) is None:
             continue
@@ -6592,11 +6710,13 @@ def _finalize_go_decision_sync(sym: str, win: str, decision) -> dict:
     notify = None
     auto_stage = None
     if payload.get("state") in ("FIRE", "SCOUT"):
-        try:
-            from data.journal import go_efficiency as go_eff
-            go_eff.record_event("EMIT", payload)
-        except Exception as exc:
-            log.debug("go EMIT ledger: %s", exc)
+        # Off-session EMITs inflate the ledger without a tradeable window.
+        if config.is_market_open():
+            try:
+                from data.journal import go_efficiency as go_eff
+                go_eff.record_event("EMIT", payload)
+            except Exception as exc:
+                log.debug("go EMIT ledger: %s", exc)
         if payload.get("state") == "FIRE":
             notify = _go_maybe_notify_fire(payload)
             auto_stage = _go_maybe_auto_stage_fire(payload)
@@ -6662,11 +6782,12 @@ async def get_go_feed(
         items = [d.to_dict() for d in ranked]
         auto_stage = None
         if items and items[0].get("state") in ("FIRE", "SCOUT"):
-            try:
-                from data.journal import go_efficiency as go_eff
-                go_eff.record_event("EMIT", items[0])
-            except Exception as exc:
-                log.debug("go feed EMIT ledger: %s", exc)
+            if config.is_market_open():
+                try:
+                    from data.journal import go_efficiency as go_eff
+                    go_eff.record_event("EMIT", items[0])
+                except Exception as exc:
+                    log.debug("go feed EMIT ledger: %s", exc)
             if items[0].get("state") == "FIRE":
                 auto_stage = _go_maybe_auto_stage_fire(items[0])
         return _attach_spot_sot({
@@ -6767,10 +6888,15 @@ async def post_go_mark(payload: dict = Body(...)):
             detail="Mark jump held — resubmit the same mark to confirm",
         )
 
+    try:
+        arm_pct = float(_GO_PREFS.get("trail_pct") or go_eff.TRAIL_ARM_PCT)
+    except (TypeError, ValueError):
+        arm_pct = float(go_eff.TRAIL_ARM_PCT)
     updated = go_eff.mark_open(
         decision_id,
         mark_premium=mark_premium,
         mark_spot=mark_spot_f,
+        arm_pct=arm_pct,
     )
     if updated is None:
         raise HTTPException(
@@ -6986,19 +7112,26 @@ async def post_go_action(payload: dict = Body(...)):
         # Mark trail intent on open row if present; else journal note via skip-style event
         if open_row and open_row.get("entry_premium") is not None:
             from analytics.go_desk import evaluate_trail
+            from data.journal.go_efficiency import TRAIL_ARM_PCT
+            try:
+                arm_pct = float(_GO_PREFS.get("trail_pct") or TRAIL_ARM_PCT)
+            except (TypeError, ValueError):
+                arm_pct = float(TRAIL_ARM_PCT)
             entry_abs = abs(float(open_row["entry_premium"]))
             mark_abs = abs(float(open_row.get("mark_premium") or open_row["entry_premium"]))
-            trail = evaluate_trail(entry_ltp=entry_abs, mark_ltp=mark_abs)
+            trail = evaluate_trail(entry_ltp=entry_abs, mark_ltp=mark_abs, arm_pct=arm_pct)
             if trail.get("armed"):
                 updated = go_eff.mark_open(
                     str(open_row.get("decision_id") or decision["id"]),
                     mark_premium=float(open_row.get("mark_premium") or open_row["entry_premium"]),
                     trail=trail,
+                    arm_pct=arm_pct,
                 )
                 return {"status": "trail_refreshed", "open": updated, "action": action}
+            arm_disp = int(round(arm_pct * 100))
             return {
                 "status": "trail_pending",
-                "detail": "Not yet +30% — trail not armed",
+                "detail": f"Not yet +{arm_disp}% — trail not armed",
                 "trail": trail,
                 "action": action,
             }

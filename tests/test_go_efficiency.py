@@ -93,7 +93,7 @@ def test_stage_opens_row_and_mark_updates_mfe_mae():
     assert opens[0]["entry_premium"] == -72
     assert opens[0]["mfe"] == 0
 
-    # Favorable long below trail arm (+30%): LTP 72 → 80; pnl = 8
+    # Favorable long below trail arm (+20%): LTP 72 → 80; pnl = 8
     upd = mark_open("d_trail", mark_premium=-80.0, mark_spot=25550)
     assert upd["mfe"] == 8.0
     assert upd["mae"] == 0.0
@@ -128,12 +128,12 @@ def test_sticky_trail_arms_and_stops():
     }
     record_event("STAGE", decision, trade_id="pt_2")
 
-    # Arm at +30% LTP: abs 72 → 94
-    armed = mark_open("d_arm", mark_premium=-94.0)
+    # Arm at +20% LTP: abs 72 → 87
+    armed = mark_open("d_arm", mark_premium=-87.0)
     assert armed["trail_armed"] is True
     assert armed["trail_stop"] == round(72 * 1.10, 2)
     assert armed["status"] == "OPEN"
-    assert armed["mfe"] == 22.0
+    assert armed["mfe"] == 15.0
 
     # Sticky: drop below trail stop abs 78 < 79.2 — settle at stop, not gap mark
     stopped = mark_open("d_arm", mark_premium=-78.0)
@@ -159,8 +159,8 @@ def test_trail_ratchets_and_fills_at_stop_not_gap_through():
     }
     record_event("STAGE", decision, trade_id="pt_vanna")
 
-    # Arm at +30%
-    armed = mark_open("d_vanna_trail", mark_premium=-(398.3 * 1.30))
+    # Arm at exact +20% (premium-space compare)
+    armed = mark_open("d_vanna_trail", mark_premium=-(398.3 * 1.20))
     assert armed["trail_armed"] is True
     floor = round(398.3 * 1.10, 2)
     assert armed["trail_stop"] == floor
@@ -406,7 +406,7 @@ def test_trail_stop_closes_the_paper_row(tmp_path):
         "context": {"spot": 25280, "lot_size": 65},
     }
     record_event("STAGE", decision, trade_id=paper.trade_id)
-    armed = mark_open("d_paper_trail", mark_premium=-(46.53 * 1.30))
+    armed = mark_open("d_paper_trail", mark_premium=-(46.53 * 1.20))
     assert armed["status"] == "OPEN"
     assert get_trade(paper.trade_id).status == "OPEN"
     stopped = mark_open("d_paper_trail", mark_premium=-40.0)
@@ -484,6 +484,223 @@ def test_directional_pre_trail_hard_stop_caps_bleed():
     # Gross = (-500 - (-325)) * 20 = -3500; brokerage 40 + slippage 10 = -3550
     assert u2["net_pnl_inr"] == -3550.0
     assert list_open("SENSEX") == []
+
+
+def test_never_armed_time_stop_after_45m():
+    """2-Dec: never-armed directionals bled to SESSION_END — flatten at mark after 45m."""
+    from datetime import datetime, timezone, timedelta
+    import sqlite3
+    from data.journal import go_efficiency as ge
+    from data.journal.go_efficiency import record_event, mark_open, list_open
+
+    decision = {
+        "id": "d_time_stop",
+        "symbol": "NIFTY",
+        "mode": "directional",
+        "state": "FIRE",
+        "score": 82,
+        "strategy_key": "MOMENTUM_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 25200, "ltp": 100}],
+        "context": {"spot": 25300, "lot_size": 65},
+        "risk": {"credit_or_debit": -100},
+    }
+    record_event("STAGE", decision, trade_id="pt_time_stop")
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    opened = datetime(2026, 12, 2, 11, 0, tzinfo=ist)
+    mark_at = datetime(2026, 12, 2, 11, 50, tzinfo=ist)  # 50m later, before 14:45
+    conn = sqlite3.connect(str(ge._DB_PATH))
+    try:
+        conn.execute(
+            "UPDATE go_open SET opened_at = ? WHERE decision_id = ?",
+            (opened.isoformat(timespec="seconds"), "d_time_stop"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # −10% (not hard-stop): age gate flattens at live mark
+    closed = mark_open("d_time_stop", mark_premium=-90.0, mark_spot=25280, now=mark_at)
+    assert closed["status"] == "CLOSED"
+    assert closed["exit_reason"] == "TIME_STOP"
+    assert closed["mark_premium"] == -90.0
+    assert closed["trail"]["time_stop"] is True
+    assert list_open("NIFTY") == []
+
+
+def test_never_armed_time_stop_at_1445_cutoff():
+    """Late never-armed books flatten at 14:45 even if age < 45m."""
+    from datetime import datetime, timezone, timedelta
+    import sqlite3
+    from data.journal import go_efficiency as ge
+    from data.journal.go_efficiency import record_event, mark_open
+
+    decision = {
+        "id": "d_cutoff",
+        "symbol": "SENSEX",
+        "mode": "directional",
+        "state": "FIRE",
+        "score": 80,
+        "strategy_key": "ABSORPTION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 84000, "ltp": 200}],
+        "context": {"spot": 84100, "lot_size": 20},
+        "risk": {"credit_or_debit": -200},
+    }
+    record_event("STAGE", decision, trade_id="pt_cutoff")
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    opened = datetime(2026, 12, 2, 14, 20, tzinfo=ist)  # 30m age at cutoff
+    mark_at = datetime(2026, 12, 2, 14, 45, tzinfo=ist)
+    conn = sqlite3.connect(str(ge._DB_PATH))
+    try:
+        conn.execute(
+            "UPDATE go_open SET opened_at = ? WHERE decision_id = ?",
+            (opened.isoformat(timespec="seconds"), "d_cutoff"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    closed = mark_open("d_cutoff", mark_premium=-185.0, mark_spot=84050, now=mark_at)
+    assert closed["status"] == "CLOSED"
+    assert closed["exit_reason"] == "TIME_STOP"
+    assert closed["mark_premium"] == -185.0
+
+
+def test_mfe_stall_stop_before_hard_stop():
+    """2-Dec losers peaked 12–23% MFE then bled — stall flattens at mark before −35%."""
+    from datetime import datetime, timezone, timedelta
+    import sqlite3
+    from data.journal import go_efficiency as ge
+    from data.journal.go_efficiency import record_event, mark_open, list_open
+
+    decision = {
+        "id": "d_stall",
+        "symbol": "SENSEX",
+        "mode": "directional",
+        "state": "FIRE",
+        "score": 84,
+        "strategy_key": "MOMENTUM_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 83400, "ltp": 100}],
+        "context": {"spot": 83500, "lot_size": 20},
+        "risk": {"credit_or_debit": -100},
+    }
+    record_event("STAGE", decision, trade_id="pt_stall")
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    opened = datetime(2026, 12, 2, 11, 0, tzinfo=ist)
+    peak_at = datetime(2026, 12, 2, 11, 20, tzinfo=ist)
+    stall_at = datetime(2026, 12, 2, 11, 25, tzinfo=ist)
+    conn = sqlite3.connect(str(ge._DB_PATH))
+    try:
+        conn.execute(
+            "UPDATE go_open SET opened_at = ? WHERE decision_id = ?",
+            (opened.isoformat(timespec="seconds"), "d_stall"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    peaked = mark_open("d_stall", mark_premium=-115.0, mark_spot=83300, now=peak_at)
+    assert peaked["status"] == "OPEN"
+    assert peaked["mfe"] == 15.0
+    assert peaked["trail_armed"] is False
+
+    # Gave back most of the +15 MFE (fav now 2 ≤ 15*0.25) → STALL_STOP at live mark
+    stalled = mark_open("d_stall", mark_premium=-102.0, mark_spot=83450, now=stall_at)
+    assert stalled["status"] == "CLOSED"
+    assert stalled["exit_reason"] == "STALL_STOP"
+    assert stalled["mark_premium"] == -102.0
+    assert stalled["trail"]["stall_stop"] is True
+    assert list_open("SENSEX") == []
+
+
+def test_same_side_cooldown_after_close():
+    """Post-close 90m same-side cooldown blocks midday PE re-stack after morning win."""
+    from datetime import datetime, timezone, timedelta
+    from data.journal.go_efficiency import (
+        record_event, mark_open, same_side_cooldown_hit, list_open,
+    )
+
+    decision = {
+        "id": "d_cool_am",
+        "symbol": "SENSEX",
+        "mode": "directional",
+        "state": "FIRE",
+        "score": 88,
+        "strategy_key": "ABSORPTION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 84000, "ltp": 100}],
+        "context": {"spot": 84100, "lot_size": 20},
+        "risk": {"credit_or_debit": -100},
+    }
+    record_event("STAGE", decision, trade_id="pt_cool_am")
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    # Arm + trail-stop so closed_at is set today
+    mark_open(
+        "d_cool_am",
+        mark_premium=-120.0,
+        now=datetime(2026, 12, 2, 10, 0, tzinfo=ist),
+    )
+    stopped = mark_open(
+        "d_cool_am",
+        mark_premium=-105.0,
+        now=datetime(2026, 12, 2, 10, 15, tzinfo=ist),
+    )
+    assert stopped["status"] == "TRAIL_STOP"
+    assert list_open("SENSEX") == []
+
+    hit = same_side_cooldown_hit(
+        "SENSEX", "bear", now=datetime(2026, 12, 2, 11, 10, tzinfo=ist)
+    )
+    assert hit is not None
+    assert hit["side"] == "bear"
+    assert hit["exit_reason"] == "TRAIL_STOP"
+
+    # Past 90m → clear
+    assert same_side_cooldown_hit(
+        "SENSEX", "bear", now=datetime(2026, 12, 2, 12, 0, tzinfo=ist)
+    ) is None
+    # Opposite side never blocked by bear close
+    assert same_side_cooldown_hit(
+        "SENSEX", "bull", now=datetime(2026, 12, 2, 11, 10, tzinfo=ist)
+    ) is None
+
+
+def test_rotate_stop_excluded_from_same_side_cooldown():
+    """Bugbot: ROTATE_STOP frees the slot — must not start the 90m re-stack cooldown."""
+    from datetime import datetime, timezone, timedelta
+    from data.journal.go_efficiency import (
+        record_event, close_open, same_side_cooldown_hit, list_open,
+    )
+
+    decision = {
+        "id": "d_rot_cool",
+        "symbol": "NIFTY",
+        "mode": "directional",
+        "state": "FIRE",
+        "score": 80,
+        "strategy_key": "CONTINUATION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 25200, "ltp": 80}],
+        "context": {"spot": 25300, "lot_size": 65},
+        "risk": {"credit_or_debit": -80},
+    }
+    record_event("STAGE", decision, trade_id="pt_rot_cool")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    closed = close_open(
+        "d_rot_cool",
+        status="CLOSED",
+        exit_premium=-70.0,
+        exit_reason="ROTATE_STOP",
+        closed_at=datetime(2026, 12, 2, 11, 30, tzinfo=ist).isoformat(timespec="seconds"),
+    )
+    assert closed["exit_reason"] == "ROTATE_STOP"
+    assert list_open("NIFTY") == []
+
+    # Within 90m of the rotate close — still no cooldown (ROTATE excluded).
+    assert same_side_cooldown_hit(
+        "NIFTY", "bear", now=datetime(2026, 12, 2, 12, 0, tzinfo=ist)
+    ) is None
 
 
 def test_recommendations_expire_active_at_session_end(tmp_path, monkeypatch):

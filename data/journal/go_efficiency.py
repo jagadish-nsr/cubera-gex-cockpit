@@ -46,6 +46,59 @@ def _now_ist() -> str:
     return datetime.now(ist).isoformat(timespec="seconds")
 
 
+# --- 2-Dec efficiency policy (one package) ---------------------------------
+# Morning PE trails paid; midday same-side PE re-stack + never-armed bleed
+# wiped the book. These knobs work together: sooner arm, stall cut, time-stop,
+# same-side open+post-close cooldown, rotate out of a dead open for opposite FIRE.
+
+# Trail arms earlier so 20–23% MFE peaks lock instead of bleeding to hard stop.
+TRAIL_ARM_PCT = 0.20
+
+# Pre-trail MFE stall: had a run, gave most of it back → flatten at mark.
+STALL_MFE_PCT = 0.12          # need ≥12% peak MFE vs entry abs
+STALL_RETAIN_PCT = 0.25       # current fav ≤ 25% of peak MFE (gave back ≥75%)
+STALL_MIN_AGE_MIN = 15
+
+# Never-armed flatten before SESSION_END.
+NEVER_ARMED_TIME_STOP_MIN = 45
+NEVER_ARMED_CUTOFF_MIN = 14 * 60 + 45  # 14:45 IST
+NEVER_ARMED_CUTOFF_MIN_AGE = 15        # cutoff alone must not kill a brand-new mark
+
+# After a same-side close, block re-stack (morning win → midday PE adds).
+SAME_SIDE_COOLDOWN_MIN = 90
+
+# Opposite FIRE may flatten a dead never-armed open instead of protecting it.
+ROTATE_MIN_AGE_MIN = 30
+ROTATE_MAE_PCT = 0.15          # mae ≥15% of entry abs, or underwater (pnl < 0)
+
+
+def _parse_ist(ts: Any) -> datetime | None:
+    """Parse an ISO stamp into aware IST; None if unreadable."""
+    if not ts:
+        return None
+    try:
+        raw = str(ts).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    ist = timezone(timedelta(hours=5, minutes=30))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=ist)
+    return dt.astimezone(ist)
+
+
+def _open_age_minutes(opened_at: Any, now: datetime | None = None) -> float | None:
+    """Minutes since opened_at; None when the stamp cannot be parsed."""
+    opened = _parse_ist(opened_at)
+    if opened is None:
+        return None
+    ist = timezone(timedelta(hours=5, minutes=30))
+    when = (now or datetime.now(ist)).astimezone(ist)
+    return max(0.0, (when - opened).total_seconds() / 60.0)
+
+
 def _mark_refusal(opened_at: Any, now: datetime | None = None) -> str:
     """Why a mark must not touch this position now ('' = allowed).
 
@@ -534,11 +587,15 @@ def mark_open(
     mark_premium: float,
     mark_spot: float | None = None,
     trail: dict | None = None,
+    now: datetime | None = None,
+    arm_pct: float | None = None,
 ) -> dict | None:
     """Update mark, MFE/MAE, ratcheting trail for an OPEN staged GO.
 
     Once armed, ``trail_stop`` ratchets with peak premium (never loosens).
     Hit → status TRAIL_STOP and settle at the stop (not a gap-through mark).
+    ``now`` is IST-aware clock override for never-armed time-stop tests.
+    ``arm_pct`` overrides ``TRAIL_ARM_PCT`` (wired from GO prefs ``trail_pct``).
     """
     _ensure_schema_once()
     with _LOCK:
@@ -552,7 +609,7 @@ def mark_open(
             if row is None:
                 return None
             # 17-Nov 09:04: three 13-Nov rows were trail-stopped off the pre-open book.
-            refusal = _mark_refusal(row["opened_at"])
+            refusal = _mark_refusal(row["opened_at"], now=now)
             if refusal:
                 log.info("go mark refused for %s: %s", decision_id, refusal)
                 return None
@@ -571,8 +628,10 @@ def mark_open(
             status = row["status"]
             settle_premium = mark_px
 
-            # Ratcheting directional trail + pre-trail hard stop from abs premiums
+            # Ratcheting directional trail + stall / hard / time stops from abs premiums
             hard_stop_hit = False
+            time_stop_hit = False
+            stall_stop_hit = False
             if trail is None and str(row["mode"] or "") == "directional" and entry != 0:
                 from analytics.go_desk import evaluate_trail
 
@@ -580,9 +639,11 @@ def mark_open(
                 mark_abs = abs(mark_px)
                 # Peak absolute premium from cumulative MFE (long LTP rose).
                 peak_abs = max(entry_abs + float(mfe), mark_abs)
+                use_arm = float(TRAIL_ARM_PCT if arm_pct is None else arm_pct)
                 fresh = evaluate_trail(
                     entry_ltp=entry_abs,
                     mark_ltp=mark_abs,
+                    arm_pct=use_arm,
                     peak_ltp=peak_abs,
                     prior_stop=float(trail_stop) if trail_stop is not None else None,
                 )
@@ -604,22 +665,60 @@ def mark_open(
                         else:
                             settle_premium = abs(float(trail_stop))
                 elif entry < 0:
-                    # Pre-trail hard stop for long directional options: cap max loss
-                    # at 35% of entry premium before trail arms (25-Nov Sensex
-                    # VOL_DISPERSION bled −57% all the way to SESSION_END).
-                    hard_stop_abs = round(entry_abs * (1.0 - 0.35), 2)
-                    if mark_abs <= hard_stop_abs:
+                    ist = timezone(timedelta(hours=5, minutes=30))
+                    when = (now or datetime.now(ist)).astimezone(ist)
+                    age_min = _open_age_minutes(row["opened_at"], when)
+                    # MFE stall before hard stop: ran ≥12%, gave back ≥75% of that run.
+                    mfe_gate = entry_abs * STALL_MFE_PCT
+                    retained = float(mfe) * STALL_RETAIN_PCT
+                    stalled = (
+                        age_min is not None
+                        and age_min >= STALL_MIN_AGE_MIN
+                        and float(mfe) >= mfe_gate
+                        and pnl <= retained
+                    )
+                    if stalled:
                         status = "CLOSED"
-                        hard_stop_hit = True
-                        settle_premium = -hard_stop_abs
+                        stall_stop_hit = True
+                        settle_premium = mark_px
+                    else:
+                        # Pre-trail hard stop for long directional options: cap max loss
+                        # at 35% of entry premium before trail arms (25-Nov Sensex
+                        # VOL_DISPERSION bled −57% all the way to SESSION_END).
+                        hard_stop_abs = round(entry_abs * (1.0 - 0.35), 2)
+                        if mark_abs <= hard_stop_abs:
+                            status = "CLOSED"
+                            hard_stop_hit = True
+                            settle_premium = -hard_stop_abs
+                # Never-armed time-stop: age ≥45m or past 14:45 IST → flatten at mark
+                # before SESSION_END bleed (2-Dec NIFTY STRUCTURE / SENSEX MOMENTUM).
+                if status == "OPEN" and not trail_armed:
+                    ist = timezone(timedelta(hours=5, minutes=30))
+                    when = (now or datetime.now(ist)).astimezone(ist)
+                    age_min = _open_age_minutes(row["opened_at"], when)
+                    aged_out = age_min is not None and age_min >= NEVER_ARMED_TIME_STOP_MIN
+                    past_cutoff = (
+                        age_min is not None
+                        and age_min >= NEVER_ARMED_CUTOFF_MIN_AGE
+                        and (when.hour * 60 + when.minute) >= NEVER_ARMED_CUTOFF_MIN
+                    )
+                    if aged_out or past_cutoff:
+                        status = "CLOSED"
+                        time_stop_hit = True
+                        settle_premium = mark_px
+                any_flat = hard_stop_hit or time_stop_hit or stall_stop_hit
                 trail = {
                     "armed": bool(trail_armed),
                     "trail_stop": trail_stop,
-                    "stopped": status == "TRAIL_STOP" or hard_stop_hit,
+                    "stopped": status == "TRAIL_STOP" or any_flat,
                     "hard_stop": hard_stop_hit,
+                    "time_stop": time_stop_hit,
+                    "stall_stop": stall_stop_hit,
                     "pnl_pct": fresh.get("pnl_pct"),
                     "peak_ltp": fresh.get("peak_ltp"),
-                    "settle_premium": settle_premium if (status == "TRAIL_STOP" or hard_stop_hit) else None,
+                    "settle_premium": (
+                        settle_premium if (status == "TRAIL_STOP" or any_flat) else None
+                    ),
                 }
             elif trail:
                 trail_armed = 1 if trail.get("armed") else trail_armed
@@ -643,11 +742,23 @@ def mark_open(
                     elif trail_stop is not None:
                         settle_premium = abs(float(trail_stop))
 
-            now = _now_ist()
-            mark_spot_v = mark_spot if mark_spot is not None else row["mark_spot"]
-            settled_exit_reason = (
-                "TRAIL_STOP" if status == "TRAIL_STOP" else ("HARD_STOP" if hard_stop_hit else None)
+            ist = timezone(timedelta(hours=5, minutes=30))
+            stamp = (
+                now.astimezone(ist).isoformat(timespec="seconds")
+                if now is not None
+                else _now_ist()
             )
+            mark_spot_v = mark_spot if mark_spot is not None else row["mark_spot"]
+            if status == "TRAIL_STOP":
+                settled_exit_reason = "TRAIL_STOP"
+            elif hard_stop_hit:
+                settled_exit_reason = "HARD_STOP"
+            elif stall_stop_hit:
+                settled_exit_reason = "STALL_STOP"
+            elif time_stop_hit:
+                settled_exit_reason = "TIME_STOP"
+            else:
+                settled_exit_reason = None
             stored_mark = settle_premium if settled_exit_reason else mark_px
             conn.execute(
                 """
@@ -664,7 +775,7 @@ def mark_open(
                     trail_armed,
                     trail_stop,
                     status,
-                    now,
+                    stamp,
                     decision_id,
                 ),
             )
@@ -693,6 +804,7 @@ def mark_open(
                     status=status,
                     lot_size=lot,
                     n_legs=n_legs,
+                    closed_at=stamp,
                 )
                 out.update({
                     "gross_pnl_inr": settled["gross_pnl_inr"],
@@ -708,6 +820,7 @@ def mark_open(
                     row["trade_id"],
                     exit_premium=float(settle_premium),
                     exit_reason=settled_exit_reason,
+                    exit_ts=stamp,
                 )
             return out
         finally:
@@ -965,6 +1078,142 @@ def list_open(symbol: str | None = None, *, include_decision: bool = False) -> l
         return out
     finally:
         conn.close()
+
+
+def list_closed_today(
+    symbol: str | None = None,
+    *,
+    include_decision: bool = False,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Closed / trail-stopped rows for the IST session day (post-close cooldown)."""
+    _ensure_schema_once()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    when = (now or datetime.now(ist)).astimezone(ist)
+    day = when.date().isoformat()
+    conn = _conn()
+    conn.row_factory = sqlite3.Row
+    try:
+        if symbol:
+            rows = conn.execute(
+                """
+                SELECT * FROM go_open
+                WHERE symbol = ? AND status != 'OPEN'
+                  AND closed_at IS NOT NULL
+                  AND closed_at >= ? AND closed_at < ?
+                ORDER BY closed_at DESC
+                """,
+                (symbol.upper(), day, f"{day}\uffff"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM go_open
+                WHERE status != 'OPEN'
+                  AND closed_at IS NOT NULL
+                  AND closed_at >= ? AND closed_at < ?
+                ORDER BY closed_at DESC
+                """,
+                (day, f"{day}\uffff"),
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = {
+                "decision_id": r["decision_id"],
+                "symbol": r["symbol"],
+                "mode": r["mode"],
+                "strategy_key": r["strategy_key"],
+                "status": r["status"],
+                "exit_reason": r["exit_reason"],
+                "closed_at": r["closed_at"],
+                "opened_at": r["opened_at"],
+                "trail_armed": bool(r["trail_armed"]),
+                "mfe": r["mfe"],
+                "mae": r["mae"],
+            }
+            if include_decision:
+                try:
+                    item["decision"] = json.loads(r["decision_json"] or "{}")
+                except Exception:
+                    item["decision"] = {}
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+
+
+def open_is_yieldable(row: dict[str, Any], *, now: datetime | None = None) -> bool:
+    """True when an OPEN never-armed directional should yield to an opposite FIRE.
+
+    2-Dec gap 4: opposite FIREs were skipped while a dead PE open kept bleeding.
+    Yield when age ≥30m or MAE ≥15% of entry, or mark is already underwater.
+    """
+    if not row or bool(row.get("trail_armed")):
+        return False
+    if str(row.get("mode") or "") != "directional":
+        return False
+    entry = float(row.get("entry_premium") or 0)
+    if entry == 0:
+        return False
+    age = _open_age_minutes(row.get("opened_at"), now)
+    if age is not None and age >= ROTATE_MIN_AGE_MIN:
+        return True
+    entry_abs = abs(entry)
+    mae = float(row.get("mae") or 0)
+    if entry_abs > 0 and mae >= entry_abs * ROTATE_MAE_PCT:
+        return True
+    mark = row.get("mark_premium")
+    if mark is not None and (entry - float(mark)) < 0:
+        return True
+    return False
+
+
+def same_side_cooldown_hit(
+    symbol: str,
+    side: str,
+    *,
+    now: datetime | None = None,
+    cooldown_min: float | None = None,
+) -> dict[str, Any] | None:
+    """Latest same-side close within the cooldown window, else None."""
+    from analytics.go_desk import book_side, sides_same
+
+    want = str(side or "neutral")
+    if want not in ("bull", "bear"):
+        return None
+    window = float(SAME_SIDE_COOLDOWN_MIN if cooldown_min is None else cooldown_min)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    when = (now or datetime.now(ist)).astimezone(ist)
+    for row in list_closed_today(symbol, include_decision=True, now=when):
+        # Only directional closes set the side cooldown.
+        if str(row.get("mode") or "") != "directional":
+            continue
+        # ROTATE_STOP freed the slot for an opposite FIRE — do not punish that side
+        # with the post-win re-stack cooldown (Bugbot).
+        if str(row.get("exit_reason") or "") == "ROTATE_STOP":
+            continue
+        closed_at = _parse_ist(row.get("closed_at"))
+        if closed_at is None:
+            continue
+        age_min = (when - closed_at).total_seconds() / 60.0
+        if age_min < 0 or age_min > window:
+            continue
+        od = row.get("decision") if isinstance(row.get("decision"), dict) else {}
+        closed_side = book_side(
+            strategy_key=str(row.get("strategy_key") or od.get("strategy_key") or ""),
+            contracts=od.get("contracts") or [],
+        )
+        if sides_same(closed_side, want):
+            return {
+                "decision_id": row.get("decision_id"),
+                "strategy_key": row.get("strategy_key"),
+                "side": closed_side,
+                "exit_reason": row.get("exit_reason"),
+                "closed_at": row.get("closed_at"),
+                "age_min": round(age_min, 1),
+                "cooldown_min": window,
+            }
+    return None
 
 
 def _ist_today_str() -> str:

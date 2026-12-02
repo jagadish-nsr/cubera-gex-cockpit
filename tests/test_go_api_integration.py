@@ -44,7 +44,7 @@ def _iso_go_dbs(tmp_path, monkeypatch):
         "delta_pref": 0.50,
         "webhook_url": "",
         "fire_webhook": False,
-        "trail_pct": 0.30,
+        "trail_pct": 0.20,
         "auto_stage_fire": True,
     })
     web_server._GO_LAST_FIRE_NOTIFY.clear()
@@ -428,6 +428,173 @@ def test_opposite_side_block_is_recorded_as_a_skip():
     }
     assert web_server._go_maybe_auto_stage_fire(bear)["status"] == "blocked_conflict"
     assert [r[1] for r in _go_skip_rows()] == ["opposite_side_open"]
+
+
+def test_go_auto_stage_blocks_same_side_cooldown():
+    """2-Dec: morning SENSEX PE winners wiped by midday same-side PE HARD_STOP adds."""
+    first = {
+        "id": "pe_morning", "symbol": "SENSEX", "mode": "directional", "state": "FIRE",
+        "score": 86, "strategy_key": "ABSORPTION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 84000, "ltp": 180}],
+        "context": {"spot": 84100, "lot_size": 20},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    go_eff.record_event("STAGE", first, trade_id="pt_pe_am")
+
+    restack = {
+        "id": "pe_midday", "symbol": "SENSEX", "mode": "directional", "state": "FIRE",
+        "score": 84, "strategy_key": "MOMENTUM_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 83800, "ltp": 95}],
+        "context": {"spot": 83950, "lot_size": 20},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    blocked = web_server._go_maybe_auto_stage_fire(restack)
+    assert blocked is not None
+    assert blocked.get("status") == "blocked_same_side"
+    assert blocked.get("open_side") == "bear"
+    assert blocked.get("new_side") == "bear"
+    assert len(go_eff.list_open("SENSEX")) == 1
+    assert [r[1] for r in _go_skip_rows()] == ["same_side_open"]
+
+
+def test_manual_stage_refuses_same_side_open():
+    """Bugbot high: Manual Stage must use the same book gates as auto-stage."""
+    first = {
+        "id": "pe_open", "symbol": "SENSEX", "mode": "directional", "state": "FIRE",
+        "score": 86, "strategy_key": "ABSORPTION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 84000, "ltp": 180}],
+        "context": {"spot": 84100, "lot_size": 20},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    go_eff.record_event("STAGE", first, trade_id="pt_manual_am")
+    restack = {
+        "id": "pe_manual", "symbol": "SENSEX", "mode": "directional", "state": "FIRE",
+        "score": 84, "strategy_key": "MOMENTUM_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 83800, "ltp": 95}],
+        "context": {"spot": 83950, "lot_size": 20},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    with pytest.raises(ValueError, match="Same-side open"):
+        web_server._go_stage_decision(restack)
+    assert len(go_eff.list_open("SENSEX")) == 1
+
+
+def test_go_auto_stage_blocks_post_close_same_side_cooldown(monkeypatch):
+    """After morning PE TRAIL_STOP, midday PE FIRE must not re-stack for 90m."""
+    from datetime import datetime, timezone, timedelta
+
+    first = {
+        "id": "pe_won", "symbol": "SENSEX", "mode": "directional", "state": "FIRE",
+        "score": 86, "strategy_key": "ABSORPTION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 84000, "ltp": 100}],
+        "context": {"spot": 84100, "lot_size": 20},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    go_eff.record_event("STAGE", first, trade_id="pt_pe_won")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    go_eff.mark_open("pe_won", mark_premium=-120.0, now=datetime(2026, 12, 2, 10, 0, tzinfo=ist))
+    go_eff.mark_open("pe_won", mark_premium=-105.0, now=datetime(2026, 12, 2, 10, 15, tzinfo=ist))
+    assert go_eff.list_open("SENSEX") == []
+
+    restack = {
+        "id": "pe_again", "symbol": "SENSEX", "mode": "directional", "state": "FIRE",
+        "score": 84, "strategy_key": "MOMENTUM_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 83400, "ltp": 90}],
+        "context": {"spot": 83500, "lot_size": 20},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    cool_now = datetime(2026, 12, 2, 11, 10, tzinfo=ist)
+    assert go_eff.same_side_cooldown_hit("SENSEX", "bear", now=cool_now) is not None
+    real_cool = go_eff.same_side_cooldown_hit
+
+    def _cool(symbol, side, **kw):
+        return real_cool(symbol, side, now=cool_now)
+
+    monkeypatch.setattr(go_eff, "same_side_cooldown_hit", _cool)
+    blocked = web_server._go_maybe_auto_stage_fire(restack)
+    assert blocked["status"] == "blocked_cooldown"
+    assert [r[1] for r in _go_skip_rows()] == ["same_side_cooldown"]
+    assert go_eff.list_open("SENSEX") == []
+
+
+def test_go_auto_stage_rotates_dead_opposite_open(monkeypatch):
+    """Dead never-armed PE yields so a CE FIRE can stage (gap 4)."""
+    from datetime import datetime, timezone, timedelta
+    import sqlite3
+
+    pe = {
+        "id": "pe_dead", "symbol": "NIFTY", "mode": "directional", "state": "FIRE",
+        "score": 82, "strategy_key": "CONTINUATION_BEAR",
+        "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 25200, "ltp": 80}],
+        "context": {"spot": 25300, "lot_size": 65},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    go_eff.record_event("STAGE", pe, trade_id="pt_pe_dead")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    opened = datetime(2026, 12, 2, 11, 0, tzinfo=ist)
+    conn = sqlite3.connect(str(go_eff._DB_PATH))
+    try:
+        conn.execute(
+            "UPDATE go_open SET opened_at = ?, mark_premium = ?, mae = ? WHERE decision_id = ?",
+            (opened.isoformat(timespec="seconds"), -70.0, 10.0, "pe_dead"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    opens = go_eff.list_open("NIFTY", include_decision=True)
+    assert go_eff.open_is_yieldable(
+        opens[0], now=datetime(2026, 12, 2, 11, 35, tzinfo=ist)
+    )
+
+    ce = {
+        "id": "ce_rotate", "symbol": "NIFTY", "mode": "directional", "state": "FIRE",
+        "score": 88, "strategy_key": "CONTINUATION_BULL",
+        "contracts": [{"action": "BUY", "opt_type": "CE", "strike": 25500, "ltp": 72}],
+        "context": {"spot": 25400, "lot_size": 65},
+        "evidence": [
+            {"factor": "sentinel_or_idea", "pass": True, "weight": 1.0},
+            {"factor": "cvd_vwap", "pass": True, "weight": 1.0},
+        ],
+    }
+    monkeypatch.setattr(go_eff, "open_is_yieldable", lambda *a, **k: True)
+    out = web_server._go_maybe_auto_stage_fire(ce)
+    assert out["status"] == "auto_staged"
+    assert "pe_dead" in (out.get("rotated_from") or [])
+    opens_after = go_eff.list_open("NIFTY")
+    assert len(opens_after) == 1
+    assert opens_after[0]["decision_id"] == "ce_rotate"
+
+
+def test_emit_suppressed_when_session_closed(monkeypatch):
+    monkeypatch.setattr(config, "is_market_open", lambda *a, **k: False)
+    _stub_compose(monkeypatch)
+    st, _, body = asyncio.run(asgi_request("GET", "/api/go/decision?symbol=NIFTY&mode=directional"))
+    assert st == 200
+    data = json.loads(body)
+    assert data["decision"]["state"] == "FIRE"
+    assert go_eff.summarize("NIFTY")["counts"].get("EMIT", 0) == 0
 
 
 def test_manual_skip_is_tagged_manual():

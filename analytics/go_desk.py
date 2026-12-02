@@ -1864,7 +1864,7 @@ def evaluate_trail(
     *,
     entry_ltp: float,
     mark_ltp: float,
-    arm_pct: float = 0.30,
+    arm_pct: float = 0.20,
     lock_pct_of_entry: float = 0.10,
     peak_ltp: float | None = None,
     prior_stop: float | None = None,
@@ -1872,14 +1872,15 @@ def evaluate_trail(
 ) -> dict:
     """Directional premium trail with ratchet (B5).
 
-    Arms after +arm_pct from entry. Floor lock = entry*(1+lock). Once armed the
-    stop ratchets with the peak: max(floor, peak*(1−giveback), prior_stop).
+    Arms after +arm_pct from entry (default 20% — 2-Dec losers peaked 8–23%
+    and never armed at 30%). Floor lock = entry*(1+lock). Once armed the stop
+    ratchets with the peak: max(floor, peak*(1−giveback), prior_stop).
 
     11 Nov Sensex VANNA −₹3.2k: entry ~398, MFE +328 (peak ~726), fixed stop
     stuck at entry*1.10 (~438) then settled through the stop at ~241. Ratchet +
     fill-at-stop in ``mark_open`` are the fix.
 
-    Example: entry 72, arm 30% → arm at 93.6; floor lock 10% → 79.2. Peak 120 →
+    Example: entry 72, arm 20% → arm at 86.4; floor lock 10% → 79.2. Peak 120 →
     stop max(79.2, 120*0.75)=90.
     """
     entry = float(entry_ltp or 0)
@@ -1895,7 +1896,10 @@ def evaluate_trail(
     peak = max(entry, mark, float(peak_ltp) if peak_ltp is not None else mark)
     pnl_pct = (mark - entry) / entry
     peak_pnl = (peak - entry) / entry
-    armed = bool(prior_stop is not None) or peak_pnl >= float(arm_pct)
+    # Compare in premium space so entry*1.20 float noise cannot miss the arm tick
+    # (Bugbot: peak_pnl >= arm_pct failed at exactly +20% on 398.3).
+    arm_ltp = entry * (1.0 + float(arm_pct))
+    armed = bool(prior_stop is not None) or peak + 1e-9 >= arm_ltp
     floor_stop = entry * (1.0 + float(lock_pct_of_entry))
     peak_stop = peak * (1.0 - float(giveback_pct_from_peak))
     trail_stop = None
@@ -2409,6 +2413,13 @@ def sides_conflict(a: str | None, b: str | None) -> bool:
     sa = str(a or "neutral")
     sb = str(b or "neutral")
     return {sa, sb} == {"bull", "bear"}
+
+
+def sides_same(a: str | None, b: str | None) -> bool:
+    """True when both sides are the same directional book (bull/bull or bear/bear)."""
+    sa = str(a or "neutral")
+    sb = str(b or "neutral")
+    return sa in ("bull", "bear") and sa == sb
 
 
 def working_fire_advisory(

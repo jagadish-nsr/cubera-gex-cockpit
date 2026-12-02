@@ -22,6 +22,7 @@ from analytics.go_desk import (
     nudge_strike_for_delta,
     rank_feed,
     sides_conflict,
+    sides_same,
     state_from_score,
     working_fire_advisory,
 )
@@ -559,14 +560,19 @@ def test_structure_economics_iron_condor():
 def test_evaluate_trail_arms_ratchets_and_stops():
     from analytics.go_desk import evaluate_trail
 
-    cold = evaluate_trail(entry_ltp=72, mark_ltp=80, arm_pct=0.30, lock_pct_of_entry=0.10)
+    cold = evaluate_trail(entry_ltp=72, mark_ltp=80, arm_pct=0.20, lock_pct_of_entry=0.10)
     assert cold["armed"] is False
     assert cold["trail_stop"] is None
 
-    # First arm: floor lock entry*1.10 (peak giveback still below floor)
-    at_arm = evaluate_trail(entry_ltp=72, mark_ltp=94, arm_pct=0.30, lock_pct_of_entry=0.10)
+    # Default arm 20%: exact entry*1.20 must arm (premium-space compare, Bugbot float)
+    at_arm = evaluate_trail(entry_ltp=72, mark_ltp=72 * 1.20)
     assert at_arm["armed"] is True
     assert at_arm["trail_stop"] == round(72 * 1.10, 2)
+    vanna_exact = evaluate_trail(entry_ltp=398.3, mark_ltp=398.3 * 1.20)
+    assert vanna_exact["armed"] is True
+    # Explicit 30% still supported for prefs / legacy checks
+    still_cold = evaluate_trail(entry_ltp=72, mark_ltp=87, arm_pct=0.30)
+    assert still_cold["armed"] is False
 
     # Peak 120 → ratchet to max(79.2, 120*0.75)=90
     hot = evaluate_trail(
@@ -765,6 +771,10 @@ def test_book_side_and_conflict():
     ) == "neutral"
     assert sides_conflict("bull", "bear") is True
     assert sides_conflict("bull", "neutral") is False
+    assert sides_same("bull", "bull") is True
+    assert sides_same("bear", "bear") is True
+    assert sides_same("bull", "bear") is False
+    assert sides_same("bull", "neutral") is False
 
 
 def test_working_fire_advisory_strip_softened_and_conflict():
