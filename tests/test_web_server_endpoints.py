@@ -437,7 +437,7 @@ def test_standing_oi_says_when_the_snapshot_has_no_open_interest():
     assert "No per-strike" in pack["note"]
 
 
-def test_cockpit_structure_shorts_sit_outside_the_gamma_strikes(monkeypatch):
+def test_cockpit_structure_calm_short_strangle_at_walls(monkeypatch):
     from web_server import _concentration_structures
 
     monkeypatch.setattr("app.intraday_features.structure_vol_regime", lambda data: "calm")
@@ -456,10 +456,16 @@ def test_cockpit_structure_shorts_sit_outside_the_gamma_strikes(monkeypatch):
 
     pack = _concentration_structures(Dash(), Idx())
     assert pack["bucket"] == "calm"
+    assert "strangle" in pack["candidates"][0]["name"].lower()
     sells = {leg["right"]: leg["strike"] for leg in pack["candidates"][0]["legs"] if leg["action"] == "SELL"}
-    assert sells["CE"] == 22750
-    assert sells["PE"] == 22450
-    assert "6,500" in pack["candidates"][0]["risk_note"]
+    assert sells["CE"] == 22700  # sell the call wall
+    assert sells["PE"] == 22500  # sell the put wall
+    # Defined-risk companion keeps shorts one step outside the walls.
+    assert len(pack["candidates"]) >= 2
+    assert "condor" in pack["candidates"][1]["name"].lower()
+    ic_sells = {leg["right"]: leg["strike"] for leg in pack["candidates"][1]["legs"] if leg["action"] == "SELL"}
+    assert ic_sells["CE"] == 22750
+    assert ic_sells["PE"] == 22450
 
 
 def test_cockpit_recommendations_pinned_and_fresh_setups():
