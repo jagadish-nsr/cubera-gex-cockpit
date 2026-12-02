@@ -37,6 +37,28 @@ def note_stage_timings(stages: dict[str, float]) -> None:
     _STAGE_TIMINGS.set({k: round(float(v), 1) for k, v in stages.items()})
 
 
+def stages_from_server_timing(header: str | None) -> dict[str, float] | None:
+    """Parse a Server-Timing header into ``{name: dur_ms}``.
+
+    Starlette's HTTP middleware runs the route in another task, so a ContextVar
+    set inside the route is gone when the middleware journals the request.
+    The header is on the response and is the split that actually survives.
+    """
+    if not header:
+        return None
+    out: dict[str, float] = {}
+    for part in header.split(","):
+        name, _, rest = part.strip().partition(";")
+        if not name or "dur=" not in rest:
+            continue
+        raw = rest.split("dur=", 1)[1].split(";", 1)[0].strip()
+        try:
+            out[name] = round(float(raw), 1)
+        except ValueError:
+            continue
+    return out or None
+
+
 def _journal_http_event(
     name: str, level: str, ok: bool, method: str, route: str,
     status: int, duration_ms: float, trace_id: str,
@@ -106,7 +128,7 @@ def flush_http_obs(timeout: float = 1.5) -> None:
 
 def observe_request(
     method: str, path: str, status: int, duration_ms: float, trace_id: str,
-    *, async_journal: bool = False,
+    *, async_journal: bool = False, stages: dict | None = None,
 ) -> None:
     """Count every non-static call. Journal only failures and calls over 1 second."""
     if _static(path):
@@ -124,7 +146,8 @@ def observe_request(
     else:
         return
 
-    stages = _STAGE_TIMINGS.get()
+    if stages is None:
+        stages = _STAGE_TIMINGS.get()
     if not async_journal:
         _journal_http_event(name, level, ok, method, route, status, duration_ms, trace_id, stages)
         return
@@ -161,10 +184,13 @@ def install(app) -> None:
             raise
         finally:
             end_request()
+        # The route's ContextVar does not survive this middleware. The header does.
+        header_stages = stages_from_server_timing(response.headers.get("server-timing"))
         observe_request(
             request.method, path, response.status_code,
             (time.perf_counter() - started) * 1000.0, trace,
             async_journal=True,
+            stages=header_stages,
         )
         response.headers["X-Request-Id"] = trace
         return response

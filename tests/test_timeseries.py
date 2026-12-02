@@ -272,6 +272,7 @@ def test_capture_prefers_published_book_over_live_fetch(monkeypatch):
     monkeypatch.setattr(log_ts, "build_strike_rows", lambda data: [])
     monkeypatch.setattr(log_ts, "append_strike_rows", lambda *a, **k: None)
     monkeypatch.setattr(log_ts, "_is_expiry_day", lambda data: False)
+    monkeypatch.setattr("app.oi_backfill.maybe_backfill_oi", lambda *a, **k: {"stamps": 0})
     monkeypatch.setattr("app.futures_buildup.capture_futures_from_ws", lambda **k: None)
 
     for sym in ("BANKNIFTY", "SENSEX"):
@@ -402,6 +403,99 @@ def test_frozen_spot_with_moving_atm_premium_marks_the_row_stale(monkeypatch):
                         lambda row, **k: (rows_written.append(row), (SimpleNamespace(name="x.csv"), True))[1])
     monkeypatch.setattr(log_ts, "append_strike_rows", lambda *a, **k: None)
     monkeypatch.setattr(log_ts, "_is_expiry_day", lambda data: False)
+    monkeypatch.setattr("app.oi_backfill.maybe_backfill_oi", lambda *a, **k: {"stamps": 0})
     monkeypatch.setattr("app.futures_buildup.capture_futures_from_ws", lambda **k: None)
     log_ts.capture_once(symbol="NIFTY")
     assert rows_written[0]["stale"] is True
+
+
+def _published_nifty(monkeypatch, fetched):
+    import scripts.log_timeseries as log_ts
+
+    book = SimpleNamespace(
+        symbol="NIFTY", source="dhan", fetched_at=fetched, expiries=[],
+        levels=SimpleNamespace(spot=25670.0, near_book_expired=False),
+    )
+    monkeypatch.setattr(log_ts, "published_book", lambda symbol, max_age_s=180: book)
+    monkeypatch.setattr(log_ts, "load_dashboard", lambda **k: (_ for _ in ()).throw(AssertionError("live fetch")))
+    monkeypatch.setattr(log_ts, "build_row", lambda data: {
+        "date_ist": "2026-12-02", "time_ist": "12:00", "spot": 25670.0,
+        "regime": "NEGATIVE", "mode_label": "PUT-HEAVY",
+        "put_wall": 25600, "call_wall": 25800, "magnet": 25700,
+        "pcr_oi": 0.8, "news_count": 0, "news_impact": 0,
+    })
+    monkeypatch.setattr(log_ts, "append_if_due", lambda *a, **k: (SimpleNamespace(name="2026-12-02.csv"), True))
+    monkeypatch.setattr(log_ts, "build_strike_rows", lambda data: [])
+    monkeypatch.setattr(log_ts, "append_strike_rows", lambda *a, **k: None)
+    monkeypatch.setattr(log_ts, "_is_expiry_day", lambda data: False)
+    return log_ts
+
+
+def test_deferred_capture_writes_the_row_without_the_oi_matrix(monkeypatch):
+    """2 Dec: the full-day OI matrix ran inside the 5-min fire and the next fires were skipped."""
+    fetched = datetime(2026, 12, 2, 6, 30, tzinfo=timezone.utc)  # 12:00 IST, outside the blast window
+    log_ts = _published_nifty(monkeypatch, fetched)
+    called = []
+    monkeypatch.setattr(
+        "app.oi_backfill.maybe_backfill_oi",
+        lambda *a, **k: called.append("bf") or {"stamps": 14},
+    )
+    monkeypatch.setattr(
+        "app.futures_buildup.capture_futures_from_ws",
+        lambda **k: called.append("fut") or None,
+    )
+    msg, _data = log_ts.capture_once(symbol="NIFTY", defer_followup=True)
+    assert called == []
+    assert "[published book]" in msg and "+bf" not in msg
+
+    msg2, _data = log_ts.capture_once(symbol="NIFTY")
+    assert called == ["bf", "fut"]
+    assert "+bf14" in msg2
+
+
+def test_once_fire_drops_the_lock_before_oi_backfill(monkeypatch):
+    """A second fire must be able to take the lock while the backfill is still running."""
+    import fcntl
+    import sys
+    import scripts.log_timeseries as log_ts
+
+    order = []
+    monkeypatch.setattr(sys, "argv", ["log_timeseries.py", "--once"])
+    monkeypatch.setattr("app.obs.boot", lambda *a, **k: None)
+    monkeypatch.setattr("app.obs.shutdown", lambda **k: None)
+    monkeypatch.setattr(log_ts, "_note_capture", lambda *a, **k: None)
+    monkeypatch.setattr(log_ts, "_in_session", lambda ist: True)
+    monkeypatch.setattr(log_ts, "_in_blast_window", lambda ist: False)
+    monkeypatch.setattr(
+        log_ts, "_ist_now",
+        lambda: datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc),
+    )
+
+    def fake_capture(min_gap, symbol, defer_followup=False):
+        assert defer_followup is True
+        order.append("capture")
+        return (
+            f"[{symbol}] wrote",
+            SimpleNamespace(
+                symbol=symbol, source="dhan",
+                fetched_at=datetime(2026, 12, 2, 6, 30, tzinfo=timezone.utc),
+            ),
+        )
+
+    def follow(data, date_ist, min_gap):
+        path = log_ts.ROOT / "data" / "journal" / ".log_timeseries_ALL.lock"
+        fh = open(path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            order.append("backfill-while-locked")
+            return ""
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+        order.append("backfill")
+        return ""
+
+    monkeypatch.setattr(log_ts, "capture_once", fake_capture)
+    monkeypatch.setattr(log_ts, "_oi_and_futures_followup", follow)
+    log_ts.main()
+    assert order == ["capture", "capture", "capture", "backfill", "backfill", "backfill"]

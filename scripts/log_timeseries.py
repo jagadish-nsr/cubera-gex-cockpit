@@ -171,7 +171,8 @@ def published_book(symbol: str, max_age_s: float = _PUBLISHED_BOOK_MAX_AGE_S):
     return bundle
 
 
-def capture_once(min_gap: float = 10.0, symbol: str | None = None) -> tuple[str, object]:
+def capture_once(min_gap: float = 10.0, symbol: str | None = None,
+                  *, defer_followup: bool = False) -> tuple[str, object]:
     """One pull -> 5-min time-series row (+ per-strike OI, deduped). On an
     expiry day inside the blast window it ALSO appends a 1-min gamma-blast row from
     the SAME pull. Returns (log line, DashboardData) so the caller can decide
@@ -242,24 +243,36 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None) -> tuple[str,
     append_strike_rows(strike_rows, date_ist=row["date_ist"], symbol=data.symbol,
                        directory=oistrikes_dir_for(data.source))
     extra = f" +{len(strike_rows)} strikes" if strike_rows else ""
-    # On the Dhan feed, top up any 1-min OI gap from Dhan history — but NEVER inside the
-    # expiry blast window: backfill stretches a pull past 60s and punches holes in the
-    # 1-min gamma-blast tape (see 2026-11-03 gaps). Catch up after the F&O close instead.
+    # The 1-min OI backfill pulls a full-day Dhan matrix. On 2 Dec that took 6–8 min
+    # per index while the 5-min fire still held its lock, so the next fires logged
+    # "already running" and each tape kept 33 of ~76 rows. The scheduled fire defers
+    # this until the lock is released. Loop mode still runs it inline.
+    tail = "" if defer_followup else _oi_and_futures_followup(data, row["date_ist"], min_gap)
+    return f"{head}  -> {path.name}{extra}{tail}{blast_tag}", data
+
+
+def _oi_and_futures_followup(data, date_ist: str, min_gap: float) -> str:
+    """1-min OI backfill plus the futures quote. Both are best-effort Dhan calls.
+
+    Backfill is skipped in the expiry blast window: it stretches a pull past 60s
+    and punches holes in the 1-min gamma-blast tape (2026-11-03). It must also
+    not run while the 5-min fire lock is held (2026-12-02).
+    """
+    ist = data.fetched_at + timedelta(hours=5, minutes=30)
     bf_tag = ""
     if str(data.source or "").lower().startswith("dhan") and not _in_blast_window(ist):
         try:
             from app.oi_backfill import maybe_backfill_oi
-            r = maybe_backfill_oi(data.symbol, row["date_ist"], log=lambda *a: None)
+            r = maybe_backfill_oi(data.symbol, date_ist, log=lambda *a: None)
             if r.get("stamps"):
                 bf_tag = f" +bf{r['stamps']}"
         except Exception:  # noqa: BLE001 - backfill is best-effort context
             pass
-    # Index-futures intraday snapshot (SEPARATE live call; best-effort, never fatal).
     fut_tag = ""
     try:
         from app.futures_buildup import capture_futures_from_ws, futures_intraday_dir_for
         fdir = futures_intraday_dir_for(data.source)
-        if str(data.source or "").lower().startswith("dhan"):   # Dhan-native futures quote
+        if str(data.source or "").lower().startswith("dhan"):
             from data.dhan_live import fetch_futures_dhan
             got = capture_futures_from_ws(symbol=data.symbol, fetch_fn=fetch_futures_dhan,
                                           parse_fn=lambda p, s: p, min_gap_minutes=min_gap, directory=fdir)
@@ -269,7 +282,56 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None) -> tuple[str,
             fut_tag = " +fut"
     except Exception:  # noqa: BLE001 - futures capture is optional context
         pass
-    return f"{head}  -> {path.name}{extra}{bf_tag}{fut_tag}{blast_tag}", data
+    return f"{bf_tag}{fut_tag}"
+
+
+_FOLLOWUP_FH = None
+
+
+def _try_followup_lock() -> bool:
+    """One OI backfill at a time. A busy lock means the previous fire is still filling."""
+    global _FOLLOWUP_FH
+    import fcntl
+    path = ROOT / "data" / "journal" / ".log_timeseries_followup.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    _FOLLOWUP_FH = fh
+    return True
+
+
+def _release_followup_lock() -> None:
+    global _FOLLOWUP_FH
+    fh = _FOLLOWUP_FH
+    _FOLLOWUP_FH = None
+    if fh is not None:
+        _release_fire_lock(fh)
+
+
+def _finish_once_followup(lock_fh, captured, min_gap: float) -> None:
+    """Release the 5-min fire lock, then run the slow Dhan follow-up.
+
+    The tape row is already on disk. Holding the fire lock across the follow-up
+    is what dropped the later 5-minute fires on 2 Dec.
+    """
+    _release_fire_lock(lock_fh)
+    if not _try_followup_lock():
+        _print("oi backfill already running — leaving it to the other fire")
+        return
+    try:
+        for msg, data in captured:
+            if data is None or "skipped" in (msg or ""):
+                continue
+            ist = data.fetched_at + timedelta(hours=5, minutes=30)
+            tag = _oi_and_futures_followup(data, f"{ist:%Y-%m-%d}", min_gap)
+            if tag:
+                _print(f"[{getattr(data, 'symbol', '?')}] follow-up{tag}")
+    finally:
+        _release_followup_lock()
 
 
 def _blast_lock_path() -> Path:
@@ -553,9 +615,14 @@ def main() -> None:
             return                                  # clean exit: weekend / off-window fire
         data = None
         failed = 0
+        captured = []
         for sym in _symbols():
             try:
-                msg, data = capture_once(min_gap=args.min_gap, symbol=sym)
+                # The row is written here. The Dhan OI backfill is deferred so this
+                # process can drop the fire lock before that multi-minute pull.
+                msg, data = capture_once(
+                    min_gap=args.min_gap, symbol=sym, defer_followup=True)
+                captured.append((msg, data))
                 _print(msg)
                 _note_capture(msg, data)
             except Exception as e:  # noqa: BLE001 - one index must not abort the others
@@ -567,6 +634,7 @@ def main() -> None:
             sys.exit(1)
         # Stay up through the F&O close when any of the three indices expires today.
         # The lock ignores the later 15-minute fires so they do not stack a second loop.
+        entered_blast = False
         if _in_blast_window(ist):
             if _blast_already_running():
                 _print(f"{ist:%H:%M} IST  gamma-blast window already running")
@@ -579,7 +647,12 @@ def main() -> None:
                     # The blast loop has its own lock. Holding the 5-min fire lock through it
                     # skipped every later fire: 26 Nov, no timeseries rows 13:05 → close.
                     _release_fire_lock(lock_fh)
+                    entered_blast = True
                     _run_blast_window(args.symbol, not_today)
+        if not entered_blast:
+            # 2 Dec: the backfill ran 6–8 min per index under this lock, so every
+            # other 5-min fire was skipped and the tapes stopped at 33 rows.
+            _finish_once_followup(lock_fh, captured, args.min_gap)
         if failed and args.symbol:
             shutdown(ok=False, error="capture failed")
             sys.exit(1)

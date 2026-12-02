@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VERIFIED 8
+Status counts: REGRESSION 2, READY_FOR_PROMOTE 4, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 19
 
 ## REGRESSION
 
@@ -21,62 +21,6 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
-### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
-
-- Workflow: market_data; category: completeness
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
-- Fingerprint: `36de2d8f7b5ffc8a`
-- Root cause: The 5-minute fire lock was held through the expiry blast, so later fires never wrote rows after about 13:05.
-- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
-- Test plan: scripts/log_timeseries.py releases the lock before _run_blast_window; the next session should reach the usual ~76 rows.
-- Target files: `scripts/log_timeseries.py`
-- Success metric: missing NIFTY tape rows versus ~76 (baseline 42, expect down, min sample 1)
-- Plan hash: `3f6c97bda8b3`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0007 [P1] BANKNIFTY tape has 33 of ~76 rows (last 13:03)
-
-- Workflow: market_data; category: completeness
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
-- Fingerprint: `d7aca58c538b4838`
-- Root cause: Same fire-lock hold as NIFTY: the expiry blast skipped later BANKNIFTY tape rows.
-- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
-- Test plan: Same lock release covers BANKNIFTY; the next session should reach the usual ~76 rows.
-- Target files: `scripts/log_timeseries.py`
-- Success metric: missing BANKNIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
-- Plan hash: `7000e5c07343`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0008 [P1] SENSEX tape has 32 of ~76 rows (last 13:04)
-
-- Workflow: market_data; category: completeness
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
-- Fingerprint: `a13ea97213c7ed29`
-- Root cause: Same fire-lock hold as NIFTY: the expiry blast skipped later SENSEX tape rows.
-- Fix plan: The logger releases the fire lock before the blast loop. Already on dev; this promote ships it. Historical rows are not backfilled.
-- Test plan: Same lock release covers SENSEX; the next session should reach the usual ~76 rows.
-- Target files: `scripts/log_timeseries.py`
-- Success metric: missing SENSEX tape rows versus ~76 (baseline 44, expect down, min sample 1)
-- Plan hash: `928bf4032b2c`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0019 [P2] Burst of slow HTTP responses
-
-- Workflow: topology; category: live-PERFORMANCE
-- Seen 3 time(s), first 2026-11-30, last 2026-12-02
-- Fingerprint: `211ae4683a799215`
-- Root cause: The root cause is not established yet. E1 shows one burst of slow responses (LIVE|ops.http-slow). It spans 09:03:03 to 11:18:45 IST, lasts 11 ticks with 1 flap, and was RESOLVED by eval time. Three routes with unrelated code paths were slow together: /api/cockpit-data (p95 2712.1 ms), /api/go/decision (p95 1601.4 ms) and /api/admin/status (p95 1375.3 ms). The first two do their work on asyncio.to_thread workers in web_server.py (_aload_active_dashboard, then _build_cockpit_data_sync or _finalize_decision_sync). /api/admin/status is a plain sync route in app/admin/routes.py that runs on the Starlette threadpool and reads SQLite plus WAL file sizes. Because unrelated handlers slowed down at the same moment, the likely cause is contention on a shared resource: the GIL, worker-thread saturation, or SQLite/WAL. A single slow handler would not explain it. E1 cannot tell these apart, and nothing records which stage of a request used the time. So any code change aimed at a guessed cause would be speculation. The first gap to close is that a slow request leaves no per-stage timing.
-- Fix plan: Diagnose first, and do not tune guessed code paths. In web_server.py, time the two stages of get_cockpit_data and get_go_decision: (a) the dashboard load from _aload_active_dashboard, including time spent waiting for a worker thread, and (b) the sync build or finalize step. Return them as a standard Server-Timing response header, for example 'load;dur=..., build;dur=...'. Also log them on the existing slow-request log line so the post-session audit can group slow requests by stage. Do not change business logic, response bodies, caching, the GEX sign convention or the stale-data handling. The 503 dashboard_unavailable path must keep failing loudly, and it gets the header too. When the next burst happens, its stage breakdown names the real cause, and the actual fix goes in a follow-up item backed by that evidence. Before merging, cross-check E1 against the post-session topology audit for 2026-11-30, as the backlog item's suggested check says.
-- Test plan: Add a test to tests/test_web_server_endpoints.py. Monkeypatch _aload_active_dashboard so it returns a fixture DashboardData after a short deterministic delay, and monkeypatch _build_cockpit_data_sync with its own short delay. Call GET /api/cockpit-data?symbol=NIFTY through the TestClient. Assert that the response has a Server-Timing header with both 'load' and 'build' entries, each dur at least the injected delay. Assert the same for GET /api/go/decision with its load and finalize stages. Add a second case where the patched loader returns None: assert status 503 with error=dashboard_unavailable, and that the header still carries the load stage. Before the fix there is no Server-Timing header, so both tests fail. After the fix they pass. Run the existing cockpit-data and GO tests unchanged to show the response bodies did not change.
-- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
-- Success metric: p95_ms of /api/cockpit-data in top_slow_routes during LIVE|ops.http-slow incidents (baseline 2712.1, expect down, min sample 5)
-- Plan hash: `b9bb4f6d6c0a`
-- Approved by admin at 2026-11-30T23:02:07+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
 ### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -90,6 +34,64 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+## READY_FOR_PROMOTE
+
+### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `36de2d8f7b5ffc8a`
+- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
+- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
+- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
+- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
+- Success metric: missing NIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `d060e4535b12`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0007 [P1] BANKNIFTY tape has 33 of ~76 rows (last 13:03)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `d7aca58c538b4838`
+- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
+- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
+- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
+- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
+- Success metric: missing BANKNIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `8b48cd57a224`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0008 [P1] SENSEX tape has 32 of ~76 rows (last 13:04)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `a13ea97213c7ed29`
+- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
+- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
+- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
+- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
+- Success metric: missing SENSEX tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `e814972ef639`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0019 [P2] Burst of slow HTTP responses
+
+- Workflow: topology; category: live-PERFORMANCE
+- Seen 3 time(s), first 2026-11-30, last 2026-12-02
+- Fingerprint: `211ae4683a799215`
+- Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
+- Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
+- Test plan: tests/test_obs.py::test_middleware_journals_server_timing_even_without_the_contextvar sends a response that only sets Server-Timing and asserts observe_request receives load and build. tests/test_obs.py::test_slow_event_records_the_server_timing_split asserts the http.slow row stores stages_ms. Both fail before the header is copied.
+- Target files: `app/obs/http.py`, `tests/test_obs.py`
+- Success metric: share of session http.slow /api/cockpit-data events that include stages_ms (baseline 0, expect up, min sample 1)
+- Plan hash: `35b5b1f91447`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ## PLANNED
 
@@ -141,6 +143,18 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Success metric: BANKNIFTY-FUT in-session 1m bar completeness (bars present / expected in-session bars), measured at end of session (baseline 0.766, expect up, min sample 3)
 - Plan hash: `8369e259082b`
 
+### CI-0029 [P1] Spot WebSocket feed is silent or disconnected
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `b1b3b3d6d4411855`
+- Root cause: E1 reports LIVE|readiness.feed-silence with reason feed_age_5639s (not ws_disconnected) across 176 monitor ticks and one flap, so the socket still looked connected while no tick arrived for roughly 94 minutes. Readiness correctly fails loud once age exceeds FEED_STALE_S; that is not the bug. In app/ws_spot_feed.py the recv loop treats WebSocketTimeoutException as continue and never checks last_tick_epoch age, and request_reconnect is only invoked from the token-refresh path in data/dhan.py. A connected-but-silent feed therefore stays degraded until something else resets it (E1 status_at_eval RESOLVED).
+- Fix plan: Leave readiness thresholds and FEED_DOWN semantics unchanged. (1) In app/ws_spot_feed.py add reconnect_if_silent(now=None, *, silence_s=60.0, cooldown_s=120.0): when config.is_market_open() is true, ws_connected is true, and last_tick_epoch age exceeds silence_s, call request_reconnect('stale_feed') at most once per cooldown_s, recording attempt time and a counter on _STATUS; expose those fields from get_status(). Choose silence_s above FEED_STALE_S so brief gaps do not churn. (2) Call it from write_beat in app/ingest_heartbeat.py (ingest owns the socket) inside try/except so heartbeat never fails because of it. Do not mark the feed live on reconnect alone; if ticks do not resume, feed_age_* / FEED_DOWN remain.
+- Test plan: Add tests/test_ws_feed_watchdog.py with no network. Monkeypatch time.time, config.is_market_open, and request_reconnect; set _STATUS to ws_connected=True with last_tick_epoch ~5600s ago. (a) Market open + connected + silent: reconnect_if_silent() calls request_reconnect('stale_feed') once — fails before the function exists, passes after. (b) Second call inside cooldown_s does not reconnect; a call after cooldown does. (c) Market closed, fresh tick, or ws_connected False: no reconnect. (d) After a reconnect request with the feed still silent, build_readiness(market_open=True) still returns ready False with a feed_age_ reason and degrade_mode FEED_DOWN. (e) write_beat does not raise when the watchdog raises.
+- Target files: `app/ingest_heartbeat.py`, `app/ws_spot_feed.py`, `tests/test_ws_feed_watchdog.py`
+- Success metric: LIVE|readiness.feed-silence monitor ticks per session (E1 ticks while the incident is open) (baseline 176, expect down, min sample 3)
+- Plan hash: `c81e20b47961`
+
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -164,14 +178,6 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Target files: `scripts/log_timeseries.py`
 - Success metric: stale_rows per SENSEX session, as in the E1 tape evaluation; the fix adds attribution, so a drop depends on the next fix targeting the attributed reason (baseline 1, expect down, min sample 5)
 - Plan hash: `1d54986df7fc`
-
-## PROPOSED
-
-### CI-0029 [P1] Spot WebSocket feed is silent or disconnected
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `b1b3b3d6d4411855`
 
 ## DEFERRED
 
@@ -202,6 +208,64 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Plan hash: `2a935cf9132a`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+
+## VERIFIED
+
+### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
+
+- Workflow: topology; category: data-truth
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `b3ccc639303abfdc`
+- Root cause: A chain in CHAIN_DEGRADED could still leave readiness ready, so the cockpit showed a degraded book as live.
+- Fix plan: build_readiness adds chain_degraded:<symbols> whenever any chain is degraded during the open, so ready is false and the mode is CHAIN_DEGRADED. Already on dev; this promote ships it.
+- Test plan: tests/test_session_start_contract.py::test_readiness_is_not_ready_while_any_chain_is_degraded
+- Target files: `app/readiness.py`
+- Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
+- Plan hash: `adbd1d636c10`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0009 [P1] Pre-open digest sealed at 2026-11-26 13:13:25 IST, after the open
+
+- Workflow: premarket; category: timeliness
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `f5c1af05ed1b9d9b`
+- Root cause: resolve_pre_open_digest called seal_digest after the open when no seal file existed, so a 13:13 compose was stored as the pre-open seal.
+- Fix plan: A digest composed at or after 09:15 is returned unsealed. The seal file is written only during the pre-open window.
+- Test plan: tests/test_pre_open_digest.py::test_late_build_keeps_only_headlines_from_before_the_open
+- Target files: `analytics/pre_open_digest.py`
+- Success metric: pre-open seals stamped after 09:15 IST (baseline 1, expect down, min sample 1)
+- Plan hash: `8a304e235c68`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0012 [P1] 3 paper buys filled below Rs 1 (quote artefact)
+
+- Workflow: go_paper; category: data-truth
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `1544923cc7c87684`
+- Root cause: open_trade accepted a BUY whose premium was under Rs 1, which is a quote artefact.
+- Fix plan: open_trade refuses a BUY under Rs 1. A short wing under Rs 1 still opens. The cockpit routes return that refusal as HTTP 400.
+- Test plan: tests/test_journal.py::test_open_trade_refuses_a_late_entry_and_a_sub_rupee_buy
+- Target files: `data/journal/store.py`, `web_server.py`
+- Success metric: paper BUY fills below Rs 1 (baseline 3, expect down, min sample 1)
+- Plan hash: `fc2bc0f159fd`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0014 [P1] commentary.narrator.client logged 107 errors: Narrator generation error: Object of type datetime is not JSON serializable
+
+- Workflow: log_errors; category: errors
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `a0ea22fa97ba71a6`
+- Root cause: commentary story JSON raised 'Object of type datetime is not JSON serializable', and each failure was logged as a narrator generation error.
+- Fix plan: The commentary prompt dump uses json default=str. Already on dev; this promote ships it.
+- Test plan: analytics/llm_prompts.py _dumps(..., default=str).
+- Target files: `analytics/llm_prompts.py`, `commentary/narrator/client.py`
+- Success metric: narrator generation errors from a non-serializable datetime (baseline 107, expect down, min sample 1)
+- Plan hash: `cac4e14a3ab7`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
 
@@ -245,6 +309,20 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
+### CI-0004 [P2] /api/wall-chase-watch logged 1542 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `af5463d6fa25002c`
+- Root cause: wall-chase-watch hopped the shared thread pool six times per poll, so the route logged 1542 slow responses.
+- Fix plan: One shared build for all three indices, cached for 3 seconds. Already on dev; this promote ships it.
+- Test plan: The handler returns the cached payload inside the TTL; session slow-count for this route should fall under 200.
+- Target files: `web_server.py`
+- Success metric: slow /api/wall-chase-watch responses in one session (baseline 1542, expect down, min sample 1)
+- Plan hash: `ae79808f241a`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
 ### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
 
 - Workflow: order_flow; category: reliability
@@ -258,6 +336,48 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Plan hash: `f0227f680476`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0011 [P2] 4 paper entries were opened at or after 15:30
+
+- Workflow: go_paper; category: rules
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `9c8ca31a1eabe5cc`
+- Root cause: open_trade accepted a new paper entry at or after the 15:30 cash close.
+- Fix plan: open_trade refuses a weekday entry at or after 15:30 IST. The cockpit routes return that refusal as HTTP 400.
+- Test plan: tests/test_journal.py::test_open_trade_refuses_a_late_entry_and_a_sub_rupee_buy
+- Target files: `data/journal/store.py`, `web_server.py`
+- Success metric: paper entries opened at or after 15:30 IST (baseline 4, expect down, min sample 1)
+- Plan hash: `980f57c809ee`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0013 [P2] Only 1 of 101 commentary lines came from the model; the rest used the fallback
+
+- Workflow: commentary; category: reliability
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `c08a878bff36bd11`
+- Root cause: Narrator prompt JSON died on a datetime, so 100 of 101 commentary lines fell back to the heuristic.
+- Fix plan: The commentary prompt dump uses json default=str. Already on dev; this promote ships it. This is the same fault as CI-0014.
+- Test plan: analytics/llm_prompts.py _dumps(..., default=str); a datetime in the story no longer raises.
+- Target files: `analytics/llm_prompts.py`
+- Success metric: commentary lines that used the heuristic fallback (baseline 100, expect down, min sample 1)
+- Plan hash: `d5a494895d69`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0016 [P2] 1 watch episodes were still ACTIVE after the session
+
+- Workflow: watch; category: data-truth
+- Seen 1 time(s), first 2026-11-27, last 2026-11-27
+- Fingerprint: `ddfdd8b47b053412`
+- Root cause: An ACTIVE watch expires only when a later spot is evaluated, so one left ACTIVE after the session.
+- Fix plan: After 15:40 IST the Nifty post-market poller expires leftover ACTIVE watches, stamped at the 15:30 close.
+- Test plan: tests/test_watch_episode.py::test_session_end_sweep_expires_a_watch_nobody_evaluated
+- Target files: `analytics/watch_episode.py`, `data/pre_post_market.py`
+- Success metric: watch episodes still ACTIVE after the session (baseline 1, expect down, min sample 1)
+- Plan hash: `c80bf78004b8`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0026 [P2] sentinel.feed.live logged 79 errors: Failed to sync live session bars for NIFTY-FUT: Sentinel write refused (connect): COCKPIT_
 
@@ -356,117 +476,3 @@ Status counts: REGRESSION 6, PLANNED 6, PROPOSED 1, DEFERRED 2, PROMOTED 12, VER
 - Plan hash: `922f0487b6dc`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-## VERIFIED
-
-### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
-
-- Workflow: topology; category: data-truth
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `b3ccc639303abfdc`
-- Root cause: A chain in CHAIN_DEGRADED could still leave readiness ready, so the cockpit showed a degraded book as live.
-- Fix plan: build_readiness adds chain_degraded:<symbols> whenever any chain is degraded during the open, so ready is false and the mode is CHAIN_DEGRADED. Already on dev; this promote ships it.
-- Test plan: tests/test_session_start_contract.py::test_readiness_is_not_ready_while_any_chain_is_degraded
-- Target files: `app/readiness.py`
-- Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
-- Plan hash: `adbd1d636c10`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0009 [P1] Pre-open digest sealed at 2026-11-26 13:13:25 IST, after the open
-
-- Workflow: premarket; category: timeliness
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `f5c1af05ed1b9d9b`
-- Root cause: resolve_pre_open_digest called seal_digest after the open when no seal file existed, so a 13:13 compose was stored as the pre-open seal.
-- Fix plan: A digest composed at or after 09:15 is returned unsealed. The seal file is written only during the pre-open window.
-- Test plan: tests/test_pre_open_digest.py::test_late_build_keeps_only_headlines_from_before_the_open
-- Target files: `analytics/pre_open_digest.py`
-- Success metric: pre-open seals stamped after 09:15 IST (baseline 1, expect down, min sample 1)
-- Plan hash: `8a304e235c68`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0012 [P1] 3 paper buys filled below Rs 1 (quote artefact)
-
-- Workflow: go_paper; category: data-truth
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `1544923cc7c87684`
-- Root cause: open_trade accepted a BUY whose premium was under Rs 1, which is a quote artefact.
-- Fix plan: open_trade refuses a BUY under Rs 1. A short wing under Rs 1 still opens. The cockpit routes return that refusal as HTTP 400.
-- Test plan: tests/test_journal.py::test_open_trade_refuses_a_late_entry_and_a_sub_rupee_buy
-- Target files: `data/journal/store.py`, `web_server.py`
-- Success metric: paper BUY fills below Rs 1 (baseline 3, expect down, min sample 1)
-- Plan hash: `fc2bc0f159fd`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0014 [P1] commentary.narrator.client logged 107 errors: Narrator generation error: Object of type datetime is not JSON serializable
-
-- Workflow: log_errors; category: errors
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `a0ea22fa97ba71a6`
-- Root cause: commentary story JSON raised 'Object of type datetime is not JSON serializable', and each failure was logged as a narrator generation error.
-- Fix plan: The commentary prompt dump uses json default=str. Already on dev; this promote ships it.
-- Test plan: analytics/llm_prompts.py _dumps(..., default=str).
-- Target files: `analytics/llm_prompts.py`, `commentary/narrator/client.py`
-- Success metric: narrator generation errors from a non-serializable datetime (baseline 107, expect down, min sample 1)
-- Plan hash: `cac4e14a3ab7`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0004 [P2] /api/wall-chase-watch logged 1542 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `af5463d6fa25002c`
-- Root cause: wall-chase-watch hopped the shared thread pool six times per poll, so the route logged 1542 slow responses.
-- Fix plan: One shared build for all three indices, cached for 3 seconds. Already on dev; this promote ships it.
-- Test plan: The handler returns the cached payload inside the TTL; session slow-count for this route should fall under 200.
-- Target files: `web_server.py`
-- Success metric: slow /api/wall-chase-watch responses in one session (baseline 1542, expect down, min sample 1)
-- Plan hash: `ae79808f241a`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0011 [P2] 4 paper entries were opened at or after 15:30
-
-- Workflow: go_paper; category: rules
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `9c8ca31a1eabe5cc`
-- Root cause: open_trade accepted a new paper entry at or after the 15:30 cash close.
-- Fix plan: open_trade refuses a weekday entry at or after 15:30 IST. The cockpit routes return that refusal as HTTP 400.
-- Test plan: tests/test_journal.py::test_open_trade_refuses_a_late_entry_and_a_sub_rupee_buy
-- Target files: `data/journal/store.py`, `web_server.py`
-- Success metric: paper entries opened at or after 15:30 IST (baseline 4, expect down, min sample 1)
-- Plan hash: `980f57c809ee`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0013 [P2] Only 1 of 101 commentary lines came from the model; the rest used the fallback
-
-- Workflow: commentary; category: reliability
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `c08a878bff36bd11`
-- Root cause: Narrator prompt JSON died on a datetime, so 100 of 101 commentary lines fell back to the heuristic.
-- Fix plan: The commentary prompt dump uses json default=str. Already on dev; this promote ships it. This is the same fault as CI-0014.
-- Test plan: analytics/llm_prompts.py _dumps(..., default=str); a datetime in the story no longer raises.
-- Target files: `analytics/llm_prompts.py`
-- Success metric: commentary lines that used the heuristic fallback (baseline 100, expect down, min sample 1)
-- Plan hash: `d5a494895d69`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0016 [P2] 1 watch episodes were still ACTIVE after the session
-
-- Workflow: watch; category: data-truth
-- Seen 1 time(s), first 2026-11-27, last 2026-11-27
-- Fingerprint: `ddfdd8b47b053412`
-- Root cause: An ACTIVE watch expires only when a later spot is evaluated, so one left ACTIVE after the session.
-- Fix plan: After 15:40 IST the Nifty post-market poller expires leftover ACTIVE watches, stamped at the 15:30 close.
-- Test plan: tests/test_watch_episode.py::test_session_end_sweep_expires_a_watch_nobody_evaluated
-- Target files: `analytics/watch_episode.py`, `data/pre_post_market.py`
-- Success metric: watch episodes still ACTIVE after the session (baseline 1, expect down, min sample 1)
-- Plan hash: `c80bf78004b8`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
