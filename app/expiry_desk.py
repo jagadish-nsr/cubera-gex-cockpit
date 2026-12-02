@@ -12,7 +12,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import config
-from app.gammablast import grade_blast, pick_anchors
+from app.gammablast import (
+    detect_crossovers_spot,
+    grade_blast,
+    next_strike,
+    pick_anchors,
+    spot_series_for,
+)
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -60,6 +66,11 @@ def _mins(dt: datetime) -> int:
 
 def _hhmm(dt: datetime) -> str:
     return dt.strftime("%H:%M")
+
+
+def _stamp(dt: datetime) -> str:
+    """Second-resolution print key so sub-minute polls do not overwrite each other."""
+    return dt.strftime("%H:%M:%S")
 
 
 def _load(symbol: str, day: str) -> dict:
@@ -175,26 +186,36 @@ def _ensure_freeze(symbol: str, oi_strikes, spot: float, magnet: float, dt: date
     return book["freeze"]
 
 
-def _note_point(symbol: str, day: str, hhmm: str, strike: float, spot: float, oi_strikes) -> None:
+def _note_point(symbol: str, day: str, stamp: str, strike: float, spot: float, oi_strikes) -> None:
     call, put, coi, poi = _premiums(oi_strikes, strike)
     if call is None or put is None or not spot:
         return
+    ahead_up = next_strike(oi_strikes, float(strike), "up")
+    ahead_dn = next_strike(oi_strikes, float(strike), "down")
+    _, _, up_c, _ = _premiums(oi_strikes, ahead_up) if ahead_up is not None else (None, None, None, None)
+    _, _, _, dn_p = _premiums(oi_strikes, ahead_dn) if ahead_dn is not None else (None, None, None, None)
     book = _load(symbol, day)
     pts = book.setdefault("points", {})
-    pts[hhmm] = {
+    pts[stamp] = {
         "spot": float(spot),
         "call_ltp": float(call),
         "put_ltp": float(put),
         "call_oi": None if coi is None else float(coi),
         "put_oi": None if poi is None else float(poi),
+        "ahead_up": None if ahead_up is None else float(ahead_up),
+        "ahead_dn": None if ahead_dn is None else float(ahead_dn),
+        "ahead_up_call_oi": None if up_c is None else float(up_c),
+        "ahead_dn_put_oi": None if dn_p is None else float(dn_p),
     }
     _save(symbol)
 
 
 def _disp_series(points: dict, k: float) -> tuple[list[tuple[str, float]], str]:
-    """(hhmm, displacement) per print. Spot − K once two prints carry spot, else call − put
+    """(stamp, displacement) per print. Spot − K once two prints carry spot, else call − put
     (parity: C − P ≈ S − K). The basis is returned so the UI can say which one it used."""
-    timed = sorted(points)
+    from app.blast_study import _mins as _m
+
+    timed = sorted(points, key=lambda t: _m(t))
     spot_prints = [t for t in timed if points[t].get("spot") is not None]
     if len(spot_prints) >= 2:
         return [(t, float(points[t]["spot"]) - float(k)) for t in spot_prints], "spot"
@@ -207,33 +228,49 @@ def _disp_series(points: dict, k: float) -> tuple[list[tuple[str, float]], str]:
     return out, "premium"
 
 
-def _cross(points: dict, k: float) -> dict:
-    """Latest sign change of the displacement. ``state`` is no_cross until that happens."""
+def _cross(points: dict, k: float, *, symbol: str | None = None,
+           since: datetime | None = None) -> dict:
+    """Latest sign change of the displacement. Prefer the ~10s spot lane when dense enough."""
+    if symbol and k is not None:
+        spot_lane = spot_series_for(symbol, since=since)
+        if len(spot_lane) >= 2:
+            evs = detect_crossovers_spot(spot_lane, float(k))
+            if evs:
+                last = evs[-1]
+                direction = "up" if last.get("to") == "call_rich" else "down"
+                return {
+                    "state": "crossed",
+                    "basis": "spot_lane",
+                    "hhmm": str(last.get("time_ist") or "")[:8],
+                    "direction": direction,
+                }
     series, basis = _disp_series(points, k)
     prev = None
     found = None
-    for hhmm, disp in series:
+    for stamp, disp in series:
         sign = 1 if disp > 0 else -1 if disp < 0 else 0
         if sign == 0:
             continue
         if prev is not None and sign != prev:
-            found = {"hhmm": hhmm, "direction": "up" if sign > 0 else "down"}
+            found = {"hhmm": stamp, "direction": "up" if sign > 0 else "down"}
         prev = sign
     if not found:
         return {"state": "no_cross", "basis": basis}
     return {"state": "crossed", "basis": basis, **found}
 
 
-def _cross_state(points: dict, k: float) -> dict:
-    """A sign flip is not a cross until the study's own break fires (10 pts for 45 s, same
-    function as the Nifty study). Grade only on a confirmed cross in the same direction."""
-    from app.blast_study import persistence_cross, series_from_points
+def _cross_state(points: dict, k: float, *, step: float | None = None,
+                 symbol: str | None = None, since: datetime | None = None) -> dict:
+    """A sign flip is not a cross until the study's persistence break fires (margin × 45 s).
+    Grade only on a confirmed cross in the same direction."""
+    from app.blast_study import persistence_cross, series_from_points, study_margin_pts
 
-    cross = _cross(points, k)
+    cross = _cross(points, k, symbol=symbol, since=since)
     if cross.get("state") != "crossed":
         return {**cross, "confirmed": False}
     frame = series_from_points(points, k)
-    brk = persistence_cross(frame) if frame is not None else None
+    margin = study_margin_pts(step)
+    brk = persistence_cross(frame, margin=margin) if frame is not None else None
     confirmed = bool(brk) and brk["direction"] == cross["direction"]
     return {**cross, "confirmed": confirmed}
 
@@ -241,9 +278,13 @@ def _cross_state(points: dict, k: float) -> dict:
 def _grade_cross(points: dict, cross: dict, k: float, oi_strikes, step: float) -> dict | None:
     if cross.get("state") != "crossed":
         return None
+    from app.blast_study import _mins as _m
+
     direction = cross["direction"]
     side = "call" if direction == "up" else "put"
-    ordered = [points[t] for t in sorted(points) if t >= cross["hhmm"]]
+    cross_key = cross["hhmm"]
+    ordered_keys = [t for t in sorted(points, key=lambda x: _m(x)) if _m(t) >= _m(cross_key)]
+    ordered = [points[t] for t in ordered_keys]
     if len(ordered) < 1:
         return None
     oi_key = f"{side}_oi"
@@ -255,16 +296,27 @@ def _grade_cross(points: dict, cross: dict, k: float, oi_strikes, step: float) -
         return None
     cover = (float(oi1) - float(oi0)) / float(oi0) if oi1 is not None else 0.0
     prem = (float(p1) / float(p0) - 1.0) if (p0 and p1) else None
-    ahead = float(k) + step if direction == "up" else float(k) - step
-    _, _, ahead_c, ahead_p = _premiums(oi_strikes, ahead)
+    ahead = next_strike(oi_strikes, float(k), direction)
+    if ahead is None and step:
+        ahead = float(k) + step if direction == "up" else float(k) - step
+    _, _, ahead_c, ahead_p = _premiums(oi_strikes, ahead) if ahead is not None else (None, None, None, None)
     _, _, here_c, here_p = _premiums(oi_strikes, k)
     ahead_oi = ahead_c if direction == "up" else ahead_p
     here_oi = here_c if direction == "up" else here_p
     wall_ratio = None
     if ahead_oi and here_oi and float(here_oi) > 0:
         wall_ratio = float(ahead_oi) / float(here_oi)
-    graded = grade_blast(cover, prem, wall_ratio, None)
-    elapsed = _hhmm_delta(cross["hhmm"], sorted(points)[-1])
+    ahead_key = "ahead_up_call_oi" if direction == "up" else "ahead_dn_put_oi"
+    a0, a1 = start.get(ahead_key), end.get(ahead_key)
+    wall_frac = None
+    try:
+        if a0 is not None and float(a0) > 0 and a1 is not None:
+            wall_frac = (float(a1) - float(a0)) / float(a0)
+    except (TypeError, ValueError):
+        wall_frac = None
+    graded = grade_blast(cover, prem, wall_ratio, wall_frac)
+    last_key = ordered_keys[-1] if ordered_keys else cross_key
+    elapsed = _hhmm_delta(cross_key, last_key)
     clock = None
     notice = False
     if graded["score"] >= 60 and elapsed is not None and elapsed <= 5:
@@ -280,9 +332,10 @@ def _grade_cross(points: dict, cross: dict, k: float, oi_strikes, step: float) -
         "grade": graded["grade"],
         "score": graded["score"],
         "cover_frac": round(cover, 4),
+        "wall_frac": None if wall_frac is None else round(wall_frac, 4),
         "clock": clock,
         "notice": notice,
-        "cross_hhmm": cross["hhmm"],
+        "cross_hhmm": cross_key[:5],
         "direction": direction,
         "elapsed_min": elapsed,
         "weights": {
@@ -302,13 +355,16 @@ def _hhmm_delta(a: str, b: str) -> int | None:
         return None
 
 
-def _study(points: dict, k: float) -> dict | None:
-    from app.blast_study import hero_verdict_at, series_from_points
+def _study(points: dict, k: float, *, step: float | None = None) -> dict | None:
+    from app.blast_study import hero_verdict_at, series_from_points, study_margin_pts
 
     frame = series_from_points(points, k)
     if frame is None:
         return None
-    verdict = hero_verdict_at(frame, k, float(frame["mins"].iloc[-1]))
+    verdict = hero_verdict_at(
+        frame, k, float(frame["mins"].iloc[-1]),
+        margin=study_margin_pts(step), step=step,
+    )
     state = verdict.get("state") or "WATCH"
     if state in ("LEAN", "RUN") and verdict.get("dir"):
         action = f"Paper ENTER {verdict['dir']}. Trail 30. Flat 15:25. Nothing is staged."
@@ -322,6 +378,7 @@ def _study(points: dict, k: float) -> dict | None:
         "rdelta": verdict.get("rdelta"),
         "move3": verdict.get("move3"),
         "action": action,
+        "step": None if step is None else float(step),
     }
 
 
@@ -548,8 +605,7 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
     step = float(config.strike_step_for(symbol))
     day = dt.strftime("%Y-%m-%d")
     freeze = _ensure_freeze(symbol, oi, spot, magnet, dt)
-    nifty = _key(symbol) == "NIFTY"
-    blast["study_gate"] = "nifty" if nifty else "unlabeled"
+    blast["study_gate"] = "on"
     blast["anchors"] = freeze or {}
     blast["frozen"] = bool(freeze)
     blast["watching"] = freeze is None and _mins(dt) < 13 * 60 + 45
@@ -562,10 +618,27 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
     book_points = _load(symbol, day).get("points") or {}
     if freeze and freeze.get("parity"):
         k = float(freeze["parity"])
-        _note_point(symbol, day, _hhmm(dt), k, spot, oi)
+        # Feed the fast spot lane whenever evaluate_dashboard already sampled it.
+        try:
+            from app.gammablast import _note_spot_sample
+            if spot:
+                _note_spot_sample(symbol, float(spot), dt)
+        except Exception:
+            pass
+        _note_point(symbol, day, _stamp(dt), k, spot, oi)
         points = _load(symbol, day).get("points") or {}
         book_points = points
-        cross = _cross_state(points, k)
+        freeze_since = None
+        try:
+            fh = str((freeze or {}).get("hhmm") or "13:45")
+            freeze_since = dt.replace(
+                hour=int(fh[:2]), minute=int(fh[3:5]), second=0, microsecond=0,
+            )
+        except (TypeError, ValueError):
+            freeze_since = None
+        cross = _cross_state(
+            points, k, step=step, symbol=symbol, since=freeze_since,
+        )
         if cross.get("state") == "no_cross":
             blast["cross_state"] = "no_cross"
         elif cross.get("confirmed"):
@@ -576,7 +649,7 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
         graded = _grade_cross(points, cross, k, oi, step) if cross.get("confirmed") else None
         if graded:
             book = _load(symbol, day)
-            book["cross"] = {**graded, "poll": _hhmm(dt)}
+            book["cross"] = {**graded, "poll": _stamp(dt)}
             _save(symbol)
             blast["cross_state"] = "confirmed"
             blast["cross_grade"] = graded["grade"]
@@ -592,20 +665,16 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
             # The siren's FAKE check reads sustain_grade. From the cross, not the 10-minute tape.
             blast["sustain_grade"] = graded["grade"]
             blast["sustain_score"] = graded["score"]
-        if nifty:
-            study = _study(points, float(freeze["parity"]))
-            if study:
-                blast["study_state"] = study["state"]
-                blast["study_dir"] = study["dir"]
-                blast["study_rdelta"] = study["rdelta"]
-                blast["study_move3"] = study["move3"]
-                blast["study_action"] = study["action"]
-            else:
-                blast["study_state"] = None
-                blast["study_action"] = "Study gate unlabeled until three minute prints exist at the parity strike."
+        study = _study(points, float(freeze["parity"]), step=step)
+        if study:
+            blast["study_state"] = study["state"]
+            blast["study_dir"] = study["dir"]
+            blast["study_rdelta"] = study["rdelta"]
+            blast["study_move3"] = study["move3"]
+            blast["study_action"] = study["action"]
         else:
             blast["study_state"] = None
-            blast["study_action"] = "Study gate unlabeled. The point checks are Nifty points."
+            blast["study_action"] = "Study gate waiting until three timed prints exist at the parity strike."
     chart_strike = (freeze or {}).get("atm") or live_strike
     blast["premium_series_strike"] = chart_strike
     blast["premium_series"] = _premium_series(
@@ -723,6 +792,40 @@ def _futures_windows(symbol: str, day: str, now: datetime, expiry: bool,
     return {"waiting": False, "quadrant": open_win["label"], "windows": windows}
 
 
+def _infer_oi_unit(df, lot: int, source: str | None = None) -> str:
+    """Lots vs shares for ₹ turnover. Live Dhan is lot-normalized; raw share archives divide evenly by lot."""
+    try:
+        lot_i = int(lot)
+    except (TypeError, ValueError):
+        return "lots"
+    if lot_i <= 1:
+        return "lots"
+    col = "call_oi_near" if "call_oi_near" in getattr(df, "columns", []) else (
+        "call_oi" if "call_oi" in getattr(df, "columns", []) else None
+    )
+    if col is None:
+        return "lots"
+    try:
+        import pandas as pd
+
+        vals = pd.to_numeric(df[col], errors="coerce").dropna()
+        vals = vals[vals > 0]
+        if len(vals) < 8:
+            return "lots"
+        sample = vals.tail(min(40, len(vals)))
+        divisible = (sample % lot_i == 0).mean()
+        # Raw Dhan shares: almost always exact multiples of lot and typically >> lot.
+        if divisible >= 0.85 and float(sample.median()) >= lot_i * 10:
+            src = str(source or "").lower()
+            # Prefer shares only when the journal is the Dhan partition (or source says dhan)
+            # and the magnitude looks share-denominated. Lot-normalized Dhan is usually smaller.
+            if "dhan" in src or float(sample.median()) >= lot_i * 50:
+                return "shares"
+    except Exception:
+        return "lots"
+    return "lots"
+
+
 def _flow_windows(symbol: str, day: str, spot: float, band: float, lot: int,
                   is_expiry: bool, source: str | None = None) -> dict:
     """Rupees added (nearest expiry) across Since open, 60m, 30m, 15m, 5m + day leader.
@@ -735,6 +838,7 @@ def _flow_windows(symbol: str, day: str, spot: float, band: float, lot: int,
     except Exception:
         return {"waiting": True, "windows": [], "day_leader": None}
 
+    oi_unit = _infer_oi_unit(df, lot, source)
     specs = [("Since open", 420.0, False), ("60m", 60.0, False), ("30m", 30.0, False),
              ("15m", 15.0, is_expiry), ("5m", 5.0, is_expiry)]
     windows = []
@@ -742,7 +846,7 @@ def _flow_windows(symbol: str, day: str, spot: float, band: float, lot: int,
     for name, mins, dim in specs:
         res = window_footprint(
             df, mins, spot=spot or None, band_pts=band,
-            lot_size=float(lot), oi_unit="lots",
+            lot_size=float(lot), oi_unit=oi_unit,
         )
         if not res:
             windows.append({"name": name, "cr": 0.0, "label": "thin", "frac": 0.0, "dim": dim})
@@ -779,8 +883,12 @@ def _flow_windows(symbol: str, day: str, spot: float, band: float, lot: int,
     return {"waiting": False, "windows": windows, "day_leader": day_leader}
 
 
-def _big_money_profile(symbol: str, day: str, spot: float) -> dict:
-    """Dominant futures contract price-binned profile (single prints >= ₹1 cr; bursts stay out)."""
+def _big_money_profile(symbol: str, day: str, spot: float, *, allow_basis: bool = True) -> dict:
+    """Dominant futures contract price-binned profile (single prints >= ₹1 cr; bursts stay out).
+
+    Spot-equivalent translation is suppressed when ``allow_basis`` is False (historical replay
+    whose live spot is not the replayed session day).
+    """
     try:
         from app.big_money_analysis import PRICE_BIN, analyse
     except Exception:
@@ -798,8 +906,11 @@ def _big_money_profile(symbol: str, day: str, spot: float) -> dict:
     top_bins = sorted(vp, key=lambda r: float(r.get("total") or 0.0), reverse=True)[:5]
     top_bins.sort(key=lambda r: float(r["price"]), reverse=True)
     fut_ref = res.get("vp_fut_ref")
-    basis = round(float(fut_ref) - float(spot), 1) if (fut_ref and spot) else None
-    spot_equiv = round(float(heaviest["price"]) - basis, 1) if basis is not None else None
+    basis = None
+    spot_equiv = None
+    if allow_basis and fut_ref and spot:
+        basis = round(float(fut_ref) - float(spot), 1)
+        spot_equiv = round(float(heaviest["price"]) - basis, 1)
     return {
         "waiting": False,
         "expiry": res.get("vp_expiry"),
@@ -949,7 +1060,12 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
     except Exception:
         out["value"] = {"waiting": True, "n_bars": 0}
 
-    out["big_money"] = _big_money_profile(symbol, day, spot)
+    allow_basis = not bool(
+        getattr(dash, "is_replay", False)
+        or getattr(dash, "replay_mode", False)
+        or str(getattr(dash, "mode", "") or "").lower() == "replay"
+    )
+    out["big_money"] = _big_money_profile(symbol, day, spot, allow_basis=allow_basis)
     out["flow"] = _flow_windows(symbol, day, spot, band, lot, is_expiry, source)
     out["futures"] = _futures_windows(symbol, day, dt, is_expiry, source)
     return out

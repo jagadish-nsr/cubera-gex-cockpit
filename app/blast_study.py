@@ -27,13 +27,16 @@ DWELL_S = 45                # a break must persist this long before it's a real 
 MARGIN_PTS = 10.0           # spot must clear K by this margin to arm the break (hysteresis)
 
 
-def _mins(hhmm: str) -> int:
-    """'HH:MM' -> minutes since midnight, or -1 if unparseable."""
+def _mins(hhmm: str) -> float:
+    """'HH:MM' or 'HH:MM:SS' -> minutes since midnight (fractional), or -1 if unparseable."""
     try:
-        h, m = str(hhmm)[:5].split(":")
-        return int(h) * 60 + int(m)
-    except (ValueError, AttributeError):
-        return -1
+        parts = str(hhmm).strip().split(":")
+        h = int(parts[0])
+        m = int(parts[1]) if len(parts) > 1 else 0
+        s = float(parts[2]) if len(parts) > 2 else 0.0
+        return h * 60 + m + s / 60.0
+    except (ValueError, AttributeError, IndexError):
+        return -1.0
 
 
 ROOT = None                 # set lazily in _root()
@@ -118,16 +121,25 @@ def load_spot_day(symbol: str, day: str):
 def _drop_remap(df):
     """Data hygiene: near the close the feed can emit a final tick whose OI/volume jump discontinuously
     (a settlement print or a next-expiry contract remap) with a price that craters — it corrupts any
-    first/last read. Drop rows whose anchor-band OI leaps >50% above its running median. Conservative:
-    only fires on the genuine discontinuity, leaves the ordinary intraday OI decay alone."""
+    first/last read. Drop rows whose call **or** put OI leaps >50% above its running median.
+    Conservative: only fires on the genuine discontinuity, leaves the ordinary intraday OI decay alone."""
     import pandas as pd
-    if "call_oi" not in df or df.empty:
+    if df is None or df.empty:
+        return df
+    has_call = "call_oi" in df.columns
+    has_put = "put_oi" in df.columns
+    if not has_call and not has_put:
         return df
     out = []
     for _, g in df.groupby("strike"):
         g = g.sort_values("time_ist")
-        med = g["call_oi"].rolling(30, min_periods=5).median()
-        keep = (med.isna()) | (g["call_oi"] <= med * 1.5)
+        keep = pd.Series(True, index=g.index)
+        if has_call:
+            med_c = g["call_oi"].rolling(30, min_periods=5).median()
+            keep &= (med_c.isna()) | (g["call_oi"] <= med_c * 1.5)
+        if has_put:
+            med_p = g["put_oi"].rolling(30, min_periods=5).median()
+            keep &= (med_p.isna()) | (g["put_oi"] <= med_p * 1.5)
         out.append(g[keep])
     return pd.concat(out).sort_values(["time_ist", "strike"]).reset_index(drop=True)
 
@@ -165,22 +177,33 @@ def anchor_series(df, K: float, cut: str = "13:45"):
     return a
 
 
-def persistence_cross(a, margin: float = MARGIN_PTS, dwell_min: float = DWELL_S / 60.0):
+def persistence_cross(a, margin: float = MARGIN_PTS, dwell_min: float = DWELL_S / 60.0,
+                      max_gap_min: float | None = None):
     """The FIRST real break of K: spot clears K by ``margin`` and STAYS on that side for ``dwell_min``
     minutes continuously (hysteresis). Returns {time_ist, mins, direction, spot} or None. This is the
-    pin-chop killer — a momentary touch of K does not qualify, only a sustained break does."""
+    pin-chop killer — a momentary touch of K does not qualify, only a sustained break does.
+
+    ``max_gap_min`` (default ``max(3.0, 2·dwell)``) resets the dwell arm when consecutive samples are
+    farther apart than that — a sparse poll must not invent continuous 45s dwell across a multi-minute hole,
+    while the usual 1–2 minute ladder cadence still confirms.
+    """
     if a is None or a.empty:
         return None
+    gap_lim = float(max_gap_min) if max_gap_min is not None else max(3.0, 2.0 * float(dwell_min))
     arm = None                                      # (sign, start_mins) of a candidate break
+    prev_mins = None
     for r in a.itertuples():
+        if prev_mins is not None and (float(r.mins) - float(prev_mins)) > gap_lim:
+            arm = None
+        prev_mins = float(r.mins)
         d = r.disp
         sign = 1 if d >= margin else -1 if d <= -margin else 0
         if sign == 0:
             arm = None
             continue
         if arm is None or arm[0] != sign:
-            arm = (sign, r.mins)
-        elif r.mins - arm[1] >= dwell_min:
+            arm = (sign, float(r.mins))
+        elif float(r.mins) - arm[1] >= dwell_min:
             return {"time_ist": r.time_ist, "mins": float(arm[1]),
                     "direction": "up" if sign > 0 else "down", "spot": float(r.spot)}
     return None
@@ -358,16 +381,30 @@ TRAIL_PTS = 30.0           # spot-excursion trailing stop once in the ride
 FLAT_BY = "15:25"          # hard pre-settlement time-stop
 
 
-def hero_verdict_at(s, K: float, now_min: float, cut: str = "13:45") -> dict:
+def hero_verdict_at(s, K: float, now_min: float, cut: str = "13:45",
+                    *, margin: float | None = None, step: float | None = None) -> dict:
     """The verdict from the series-so-far ``s`` (rows up to now only). Sign-free, point-in-time.
 
     Tiers, in the order the study says they become knowable: WATCH (no sustained break, or pre-3PM — we
     proved there's no reliable early signal) → LEAN <dir> (a persistence break AND, past 15:00, spot has
     travelled ≥LEAN_MOVE_PTS with realized delta ≥LEAN_DELTA — the option is committing) → RUN <dir>
-    (also displaced ≥COMMIT_PTS now). FADE = broke but pulled back inside / delta weak."""
+    (also displaced ≥COMMIT_PTS now). FADE = broke but pulled back inside / delta weak.
+
+    ``margin`` / ``step`` scale the persistence gate for non-Nifty listed steps (Bank Nifty / Sensex).
+    Commit and lean travel thresholds scale the same way when ``step`` is given.
+    """
     if s is None or len(s) < 2:
         return {"state": "WATCH", "dir": None, "rdelta": None, "move3": None}
-    brk = persistence_cross(s)
+    m = float(margin) if margin is not None else study_margin_pts(step)
+    scale = 1.0
+    try:
+        if step is not None and float(step) > 0:
+            scale = float(step) / float(STEP)
+    except (TypeError, ValueError):
+        scale = 1.0
+    commit_pts = float(COMMIT_PTS) * scale
+    lean_move = float(LEAN_MOVE_PTS) * scale
+    brk = persistence_cross(s, margin=m)
     disp_now = float(s["disp"].iloc[-1])
     at3 = s[s["time_ist"].str[:5] >= "15:00"]
     move3 = float(s["spot"].iloc[-1] - at3["spot"].iloc[0]) if len(at3) else None
@@ -382,9 +419,9 @@ def hero_verdict_at(s, K: float, now_min: float, cut: str = "13:45") -> dict:
         state = "WATCH+"
     else:
         signed_move3 = move3 if d == "up" else -move3     # travel in the break's direction since 15:00
-        committed = abs(disp_now) >= COMMIT_PTS and rd is not None and rd >= LEAN_DELTA
-        leaning = signed_move3 >= LEAN_MOVE_PTS and rd is not None and rd >= LEAN_DELTA
-        if signed_move3 <= -LEAN_MOVE_PTS:          # broke then reversed hard past 3PM → failed break
+        committed = abs(disp_now) >= commit_pts and rd is not None and rd >= LEAN_DELTA
+        leaning = signed_move3 >= lean_move and rd is not None and rd >= LEAN_DELTA
+        if signed_move3 <= -lean_move:          # broke then reversed hard past 3PM → failed break
             state = "FADE"
         elif committed:
             state = "RUN"
@@ -434,10 +471,22 @@ def replay_series(a, K: float, cut: str = "13:45") -> list[dict]:
     return out
 
 
+def study_margin_pts(step: float | None = None) -> float:
+    """Persistence margin: 10 pts on the Nifty 50 grid; scales with listed step for other indexes."""
+    try:
+        st = float(step) if step is not None else STEP
+    except (TypeError, ValueError):
+        st = STEP
+    if st <= 0:
+        return float(MARGIN_PTS)
+    # Nifty 50 → 10; Bank Nifty / Sensex 100 → 20.
+    return max(float(MARGIN_PTS), float(st) * 0.2)
+
+
 def series_from_points(points: dict, K: float, cut: str = "13:45"):
     """Build the anchor-series frame the study consumes from a live-accumulated ``points`` dict
-    {`HH:MM`: {spot, call_ltp, put_ltp, call_oi, put_oi}} (what the dashboard collects each rerun) — so
-    the LIVE study lane reuses the exact replay engine. None until there are >=3 timed points."""
+    {`HH:MM` or `HH:MM:SS`: {spot, call_ltp, put_ltp, call_oi, put_oi}} — so the LIVE study lane
+    reuses the exact replay engine. None until there are >=3 timed points."""
     import pandas as pd
     if not points or len(points) < 3:
         return None

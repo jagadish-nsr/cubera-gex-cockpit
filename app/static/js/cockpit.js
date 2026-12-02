@@ -1765,9 +1765,10 @@
   }
 
   function studyAllowsSiren(blast) {
-    // Nifty study gate only. unlabeled / off leave the location-score siren on today's rules.
+    // Study gate when the expiry desk is on (on / legacy nifty). off leaves location-score rules.
     const gb = blast || {};
-    if (String(gb.study_gate || "") !== "nifty") return true;
+    const gate = String(gb.study_gate || "").toLowerCase();
+    if (gate !== "on" && gate !== "nifty") return true;
     const state = gb.study_state;
     if (state == null || state === "") return true;
     const up = String(state).toUpperCase();
@@ -1868,7 +1869,7 @@
         { t: "14:06", call_ltp: 28, put_ltp: 36 },
         { t: "14:11", call_ltp: 22, put_ltp: 44 },
       ],
-      study_gate: "nifty",
+      study_gate: "on",
       study_state: "WATCH+",
       study_rdelta: null,
       study_move3: null,
@@ -2220,8 +2221,8 @@
     if (study) {
       if (!expiry) {
         study.innerHTML = "";
-      } else if (gb.study_gate !== "nifty") {
-        study.innerHTML = `<div class="session-desk-sub">${esc(gb.study_action || "Study gate unlabeled for this index. Siren uses the location score and cover grade only.")}</div>`;
+      } else if (gb.study_gate !== "on" && gb.study_gate !== "nifty") {
+        study.innerHTML = `<div class="session-desk-sub">${esc(gb.study_action || "Study gate off. Siren uses the location score and cover grade only.")}</div>`;
       } else {
         const st = String(gb.study_state || "WATCH").toUpperCase();
         // Neutral stepper labels. Internal LEAN/RUN/FADE stay for the siren gate; the UI does not say lean/fade/run.

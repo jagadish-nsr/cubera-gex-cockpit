@@ -118,3 +118,23 @@ def test_drop_remap_removes_oi_discontinuity():
     base.append({"time_ist": "13:59", "strike": 100.0, "call_oi": 9000.0, "put_oi": 1000.0})
     out = bs._drop_remap(pd.DataFrame(base))
     assert (out["call_oi"] < 5000).all()
+
+
+def test_drop_remap_screens_put_oi_too():
+    base = [{"time_ist": f"13:{45 + i:02d}", "strike": 100.0, "call_oi": 1000.0, "put_oi": 1000.0}
+            for i in range(10)]
+    base.append({"time_ist": "13:59", "strike": 100.0, "call_oi": 1000.0, "put_oi": 9000.0})
+    out = bs._drop_remap(pd.DataFrame(base))
+    assert (out["put_oi"] < 5000).all()
+
+
+def test_persistence_cross_resets_on_sparse_gap():
+    # Two prints 5 minutes apart both beyond margin must not invent a 45s continuous dwell.
+    rows = [(0.0, 20.0), (5.0, 25.0)]
+    a = _series([(m, 100 + d, 5, 1) for m, d in rows])
+    assert bs.persistence_cross(a, margin=10.0, dwell_min=0.75) is None
+
+
+def test_study_margin_scales_with_step():
+    assert bs.study_margin_pts(50) == 10.0
+    assert bs.study_margin_pts(100) == 20.0

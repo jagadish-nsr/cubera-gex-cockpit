@@ -462,10 +462,11 @@ def test_blast_signal_trusted_requires_components():
     assert blast_signal_trusted(pin) is False
     assert blast_signal_trusted({**full, "sustain_grade": "FAKE-leaning (pin/cap)"}) is False
     # Nifty study gate. Unknown state does not block. WATCH+ and FADE do.
-    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "WATCH+"}) is False
-    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "FADE"}) is False
-    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "LEAN"}) is True
-    assert blast_signal_trusted({**full, "study_gate": "unlabeled", "study_state": None}) is True
+    assert blast_signal_trusted({**full, "study_gate": "on", "study_state": "WATCH+"}) is False
+    assert blast_signal_trusted({**full, "study_gate": "on", "study_state": "FADE"}) is False
+    assert blast_signal_trusted({**full, "study_gate": "on", "study_state": "LEAN"}) is True
+    assert blast_signal_trusted({**full, "study_gate": "nifty", "study_state": "WATCH+"}) is False  # legacy alias
+    assert blast_signal_trusted({**full, "study_gate": "off", "study_state": None}) is True
 
 
 def test_blast_pin_and_imminent_helpers():

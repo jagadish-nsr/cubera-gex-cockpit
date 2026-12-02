@@ -17,15 +17,28 @@ class _Levels:
         self.flip = flip
 
 
-def test_calm_range_iron_condor():
+def test_calm_range_short_strangle_at_walls():
     L = _Levels(spot=23800, call_wall=24000, put_wall=23600)
     cs = suggest_structure(L, "calm", lot_size=65, strike_step=50)
-    assert "condor" in cs.name.lower()
+    assert "strangle" in cs.name.lower()
     sell_calls = [leg for leg in cs.legs if leg[:2] == ("SELL", "C")]
     sell_puts = [leg for leg in cs.legs if leg[:2] == ("SELL", "P")]
-    assert sell_calls[0][2] == 24050  # one step above the call-gamma strike
-    assert sell_puts[0][2] == 23550   # one step below the put-gamma strike
+    assert sell_calls[0][2] == 24000  # sell the call wall
+    assert sell_puts[0][2] == 23600   # sell the put wall
     assert cs.exit_by  # forced exit-by present
+
+
+def test_calm_coincident_walls_step_out():
+    from structures.suggest import suggest_structures
+
+    L = _Levels(spot=24000, call_wall=24000, put_wall=24000)
+    cands = suggest_structures(L, "calm", lot_size=65, strike_step=50)
+    assert cands
+    sell_calls = [leg for leg in cands[0].legs if leg[:2] == ("SELL", "C")]
+    sell_puts = [leg for leg in cands[0].legs if leg[:2] == ("SELL", "P")]
+    assert sell_puts[0][2] == 23950
+    assert sell_calls[0][2] == 24050
+    assert "stepped" in cands[0].rationale.lower() or "share" in cands[0].rationale.lower()
 
 
 def test_wild_long_strangle_buy_premium():
@@ -101,12 +114,12 @@ def test_calm_outside_band_waits():
 def test_suggest_structures_multiple_options():
     from structures.suggest import suggest_structures
 
-    # In calm regime with spot inside range: returns primary (condor) + alternate (credit spread)
+    # In calm regime with spot inside range: short strangle + defined-risk iron condor companion
     L = _Levels(spot=23900, call_wall=24000, put_wall=23600)
     candidates = suggest_structures(L, "calm", lot_size=65)
     assert len(candidates) == 2
-    assert "condor" in candidates[0].name.lower()
-    assert "call spread" in candidates[1].name.lower()  # spot closer to call wall
+    assert "strangle" in candidates[0].name.lower()
+    assert "condor" in candidates[1].name.lower()
 
     # In wild regime: returns primary (strangle) + alternate (debit spread)
     L_wild = _Levels(spot=23000, call_wall=23200, put_wall=22800)

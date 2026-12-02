@@ -99,7 +99,7 @@ def test_cross_grade_matches_the_shared_formula(desk):
     assert "TRUE" in out["cross_grade"]
     assert out["sustain_grade"] == out["cross_grade"]
     assert out["ignition_clock"] == "fast"
-    assert out["study_gate"] == "nifty"
+    assert out["study_gate"] == "on"
     assert out["study_state"] == "WATCH+"
     assert out["study_action"] == "No entry yet. Trail 30. Flat 15:25."
     assert "fade" not in str(out.get("pin_flag") or "").lower()
@@ -116,7 +116,7 @@ def test_cross_is_saved_in_the_expiry_book(desk, tmp_path):
     book = json.loads((tmp_path / "NIFTY.json").read_text(encoding="utf-8"))
     assert book["cross"]["score"] == 100
     assert book["cross"]["cross_hhmm"] == "13:47"
-    assert book["cross"]["poll"] == "13:48"
+    assert str(book["cross"]["poll"]).startswith("13:48")
 
 
 def test_sign_flip_without_confirmation_gets_no_grade(desk):
@@ -143,6 +143,45 @@ def test_cross_falls_back_to_premiums_with_fewer_than_two_spot_prints(desk):
     assert cross["direction"] == "down"
 
 
+def test_sub_minute_prints_do_not_overwrite(desk):
+    day = "2026-12-01"
+    chain = _chain(1000, 100)
+    desk._note_point("NIFTY", day, "13:50:10", 24550.0, 24520.0, chain)
+    desk._note_point("NIFTY", day, "13:50:40", 24550.0, 24570.0, chain)
+    pts = desk._load("NIFTY", day)["points"]
+    assert "13:50:10" in pts and "13:50:40" in pts
+    assert pts["13:50:10"]["spot"] == 24520.0
+    assert pts["13:50:40"]["spot"] == 24570.0
+
+
+def test_grade_cross_uses_listed_ahead_wall_frac(desk):
+    # Up-cross with covering at K and eroding call OI one listed strike ahead.
+    points = {
+        "13:47:00": {
+            "spot": 24570.0, "call_ltp": 100.0, "put_ltp": 90.0,
+            "call_oi": 1000.0, "put_oi": 400.0,
+            "ahead_up_call_oi": 900.0, "ahead_dn_put_oi": 200.0,
+        },
+        "13:48:00": {
+            "spot": 24580.0, "call_ltp": 120.0, "put_ltp": 80.0,
+            "call_oi": 700.0, "put_oi": 400.0,
+            "ahead_up_call_oi": 600.0, "ahead_dn_put_oi": 200.0,
+        },
+    }
+    chain = [
+        {"strike": 24550, "call_ltp": 120, "put_ltp": 80, "call_oi": 700, "put_oi": 400},
+        {"strike": 24600, "call_ltp": 80, "put_ltp": 40, "call_oi": 600, "put_oi": 100},
+    ]
+    graded = desk._grade_cross(
+        points, {"state": "crossed", "hhmm": "13:47:00", "direction": "up"},
+        24550.0, chain, 50.0,
+    )
+    assert graded is not None
+    assert graded["wall_frac"] == pytest.approx(-1 / 3, rel=1e-3)
+    # Intact factor uses eroding branch (wall_frac <= -0.15) → path higher than intact wall.
+    assert graded["weights"]["path"] > 0
+
+
 def test_anchor_rows_are_three_even_when_they_share_a_strike(desk):
     dash = _Dash(24520, 1000, 100, at(13, 50))
     out = desk.attach_expiry("NIFTY", dash, {"is_expiry": True, "score": 30}, dash.fetched_at)
@@ -154,14 +193,13 @@ def test_anchor_rows_are_three_even_when_they_share_a_strike(desk):
     assert rows[2]["strike"] == 24500
 
 
-def test_other_indexes_stay_unlabeled(desk):
+def test_other_indexes_run_the_study_gate(desk):
     dash = _Dash(24520, 1000, 100, at(13, 50))
     out = desk.attach_expiry(
         "BANKNIFTY", dash, {"is_expiry": True, "score": 40}, dash.fetched_at,
     )
-    assert out["study_gate"] == "unlabeled"
-    assert out["study_state"] is None
-    assert "Nifty" in out["study_action"]
+    assert out["study_gate"] == "on"
+    assert out["step"] == int(__import__("config").strike_step_for("BANKNIFTY"))
 
 
 def test_non_expiry_writes_nothing(desk, tmp_path):
