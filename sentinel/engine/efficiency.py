@@ -11,14 +11,42 @@ Daily and Weekly basis:
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import config
 from sentinel.storage.db import _get_read_conn, _DB_PATH
+
+log = logging.getLogger(__name__)
+
+# Rolling type gate (last-10d audit 2026-12-02): when confirmed ≥70 expectancy
+# flips negative, suspend that type from recs / FIRE until the window recovers.
+_SUSPEND_LOOKBACK_DAYS = 10
+_SUSPEND_MIN_N = 12
+# Barely-negative expectancy (e.g. ABS_BEAR −4.8 with 50% hit) stays live;
+# hard suspend when avg +5m < −10, or negative with hit rate < 35%.
+_SUSPEND_HARD_RET_5M = -10.0
+_SUSPEND_WEAK_HIT_PCT = 35.0
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+_SUSPEND_CACHE_LOCK = threading.Lock()
+_SUSPEND_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
+_SUSPEND_CACHE_TTL_S = 60.0
+_TAPE_COMP_CACHE: tuple[float, dict[str, Any]] | None = None
+_TAPE_COMP_CACHE_TTL_S = 60.0
+# Fail-closed when DB lookup fails and cache is empty — last-10d toxic set.
+_SUSPEND_FAIL_CLOSED_FALLBACK = frozenset({
+    "ABSORPTION_BULL",
+    "CONTINUATION_BULL",
+    "CVD_DIVERGENCE_BULL",
+    "EXHAUSTION_DOWN",
+})
 
 
 @dataclass
@@ -33,11 +61,11 @@ class PeriodEfficiency:
     avg_mfe_pts: float
     avg_mae_pts: float
     edge_ratio: float
-    avg_ret_1m: float
-    avg_ret_3m: float
-    avg_ret_5m: float
-    avg_ret_15m: float
-    avg_ret_30m: float
+    avg_ret_1m: float | None
+    avg_ret_3m: float | None
+    avg_ret_5m: float | None
+    avg_ret_15m: float | None
+    avg_ret_30m: float | None
 
 
 @dataclass
@@ -66,6 +94,203 @@ class SignalEfficiencyReport:
     by_type: list[CategoryBreakdown] = field(default_factory=list)
     by_alignment: list[CategoryBreakdown] = field(default_factory=list)
     by_category: list[CategoryBreakdown] = field(default_factory=list)
+
+
+def _suspend_cache_key(
+    instrument_id: str | None,
+    lookback_days: int,
+    min_n: int,
+    hard_ret_5m: float,
+    weak_hit_pct: float,
+) -> str:
+    return (
+        f"{instrument_id or 'ALL'}|{int(lookback_days)}|{int(min_n)}|"
+        f"{float(hard_ret_5m)}|{float(weak_hit_pct)}"
+    )
+
+
+def clear_suspend_caches() -> None:
+    """Test helper — drop TTL caches for suspend + tape completeness."""
+    global _TAPE_COMP_CACHE
+    with _SUSPEND_CACHE_LOCK:
+        _SUSPEND_CACHE.clear()
+        _TAPE_COMP_CACHE = None
+
+
+def suspended_signal_types(
+    instrument_id: str | None = None,
+    *,
+    lookback_days: int = _SUSPEND_LOOKBACK_DAYS,
+    min_n: int = _SUSPEND_MIN_N,
+    hard_ret_5m: float = _SUSPEND_HARD_RET_5M,
+    weak_hit_pct: float = _SUSPEND_WEAK_HIT_PCT,
+) -> frozenset[str]:
+    """Return signal types whose recent confirmed ≥70 expectancy is toxic.
+
+    Cohort: CONFIRMED_BAR, score≥70, bar_start within lookback calendar days
+    (IST). Requires ≥min_n outcomes. Suspend when avg +5m < hard_ret_5m, or
+    avg +5m < 0 with hit rate < weak_hit_pct. NULL horizons skipped.
+
+    Cached 60s. On DB error: return last good cache, else fail-closed fallback
+    (never invent an empty clear set — that would re-open toxic FIRE/recs).
+    """
+    key = _suspend_cache_key(instrument_id, lookback_days, min_n, hard_ret_5m, weak_hit_pct)
+    now = time.monotonic()
+    with _SUSPEND_CACHE_LOCK:
+        hit = _SUSPEND_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < _SUSPEND_CACHE_TTL_S:
+            return hit[1]
+
+    try:
+        cutoff = (datetime.now(_IST) - timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
+        conn = _get_read_conn()
+        try:
+            where = (
+                "WHERE o.event_id IS NOT NULL "
+                "AND s.trigger_speed = 'CONFIRMED_BAR' "
+                "AND s.score >= 70 "
+                "AND substr(s.bar_start_ts, 1, 10) >= ?"
+            )
+            params: list[Any] = [cutoff]
+            if instrument_id and str(instrument_id).upper() not in ("ALL", ""):
+                where += " AND s.instrument_id = ?"
+                params.append(instrument_id)
+            rows = conn.execute(
+                f"""
+                SELECT s.type AS typ,
+                       COUNT(*) AS n,
+                       AVG(o.ret_5m_pts) AS avg_ret5,
+                       100.0 * SUM(CASE WHEN o.target_hit = 1 THEN 1 ELSE 0 END)
+                           / COUNT(*) AS hit_pct
+                FROM sentinel_signals s
+                JOIN signal_outcomes o ON s.event_id = o.event_id
+                {where}
+                GROUP BY s.type
+                HAVING n >= ?
+                   AND avg_ret5 IS NOT NULL
+                   AND (
+                        avg_ret5 < ?
+                        OR (avg_ret5 < 0 AND hit_pct < ?)
+                   )
+                """,
+                params + [int(min_n), float(hard_ret_5m), float(weak_hit_pct)],
+            ).fetchall()
+            out = frozenset(str(r["typ"]) for r in rows if r["typ"])
+            if out:
+                log.info(
+                    "sentinel type suspend (lookback=%sd min_n=%s): %s",
+                    lookback_days, min_n, sorted(out),
+                )
+            with _SUSPEND_CACHE_LOCK:
+                _SUSPEND_CACHE[key] = (time.monotonic(), out)
+            return out
+        finally:
+            conn.close()
+    except Exception:
+        log.exception("suspended_signal_types failed — fail-closed")
+        with _SUSPEND_CACHE_LOCK:
+            hit = _SUSPEND_CACHE.get(key)
+            if hit is not None:
+                return hit[1]
+        return frozenset(_SUSPEND_FAIL_CLOSED_FALLBACK)
+
+
+def is_signal_type_suspended(
+    sig_type: str | None,
+    instrument_id: str | None = None,
+    **kwargs: Any,
+) -> bool:
+    """True when ``sig_type`` is in the rolling negative-expectancy set."""
+    t = str(sig_type or "").upper()
+    if not t:
+        return False
+    return t in {x.upper() for x in suspended_signal_types(instrument_id, **kwargs)}
+
+
+def session_tape_completeness(
+    *,
+    lookback_days: int = _SUSPEND_LOOKBACK_DAYS,
+    instrument_id: str | None = None,
+) -> dict[str, Any]:
+    """Compare calendar lookback to days that actually have confirmed signals.
+
+    Weekends are expected gaps. Weekday holes (and near-empty days) are flagged
+    so operators do not treat WR as if every session was taped. Cached 60s.
+    Fail-loud: ``complete=False`` on error.
+    """
+    global _TAPE_COMP_CACHE
+    # Cross-index default path is what GO uses — cache that hot path.
+    cacheable = instrument_id is None or str(instrument_id).upper() in ("ALL", "")
+    now = time.monotonic()
+    if cacheable and lookback_days == _SUSPEND_LOOKBACK_DAYS:
+        with _SUSPEND_CACHE_LOCK:
+            if (
+                _TAPE_COMP_CACHE is not None
+                and (now - _TAPE_COMP_CACHE[0]) < _TAPE_COMP_CACHE_TTL_S
+            ):
+                return dict(_TAPE_COMP_CACHE[1])
+
+    try:
+        now_dt = datetime.now(_IST)
+        cutoff_d = (now_dt - timedelta(days=int(lookback_days))).date()
+        conn = _get_read_conn()
+        try:
+            where = "WHERE substr(bar_start_ts, 1, 10) >= ?"
+            params: list[Any] = [cutoff_d.isoformat()]
+            if instrument_id and str(instrument_id).upper() not in ("ALL", ""):
+                where += " AND instrument_id = ?"
+                params.append(instrument_id)
+            rows = conn.execute(
+                f"""
+                SELECT substr(bar_start_ts, 1, 10) AS d, COUNT(*) AS n
+                FROM sentinel_signals
+                {where}
+                GROUP BY d
+                """,
+                params,
+            ).fetchall()
+            present = {str(r["d"]): int(r["n"]) for r in rows}
+        finally:
+            conn.close()
+
+        expected_weekdays: list[str] = []
+        missing_weekdays: list[str] = []
+        thin_days: list[dict[str, Any]] = []
+        cur = cutoff_d
+        end = now_dt.date()
+        while cur <= end:
+            iso = cur.isoformat()
+            if cur.weekday() < 5:  # Mon–Fri
+                expected_weekdays.append(iso)
+                n = present.get(iso, 0)
+                if n == 0:
+                    missing_weekdays.append(iso)
+                elif n < 5:
+                    thin_days.append({"date": iso, "signals": n})
+            cur += timedelta(days=1)
+        pack = {
+            "lookback_days": int(lookback_days),
+            "expected_weekdays": expected_weekdays,
+            "present_days": sorted(present.keys()),
+            "missing_weekdays": missing_weekdays,
+            "thin_days": thin_days,
+            "complete": len(missing_weekdays) == 0 and len(thin_days) == 0,
+        }
+        if cacheable and lookback_days == _SUSPEND_LOOKBACK_DAYS:
+            with _SUSPEND_CACHE_LOCK:
+                _TAPE_COMP_CACHE = (time.monotonic(), dict(pack))
+        return pack
+    except Exception:
+        log.exception("session_tape_completeness failed")
+        return {
+            "lookback_days": int(lookback_days),
+            "expected_weekdays": [],
+            "present_days": [],
+            "missing_weekdays": [],
+            "thin_days": [],
+            "complete": False,
+            "error": True,
+        }
 
 
 def compute_signal_efficiency(
@@ -107,11 +332,11 @@ def compute_signal_efficiency(
                 SUM(CASE WHEN o.stopped_out = 1 THEN 1 ELSE 0 END) AS stopped_outs,
                 AVG(o.mfe_pts) AS avg_mfe,
                 AVG(o.mae_pts) AS avg_mae,
-                AVG(COALESCE(o.ret_1m_pts, 0)) AS avg_ret_1m,
-                AVG(COALESCE(o.ret_3m_pts, 0)) AS avg_ret_3m,
-                AVG(COALESCE(o.ret_5m_pts, 0)) AS avg_ret_5m,
-                AVG(COALESCE(o.ret_15m_pts, 0)) AS avg_ret_15m,
-                AVG(COALESCE(o.ret_30m_pts, 0)) AS avg_ret_30m
+                AVG(o.ret_1m_pts) AS avg_ret_1m,
+                AVG(o.ret_3m_pts) AS avg_ret_3m,
+                AVG(o.ret_5m_pts) AS avg_ret_5m,
+                AVG(o.ret_15m_pts) AS avg_ret_15m,
+                AVG(o.ret_30m_pts) AS avg_ret_30m
             FROM sentinel_signals s
             JOIN signal_outcomes o ON s.event_id = o.event_id
             {where_clause}
@@ -120,6 +345,11 @@ def compute_signal_efficiency(
             LIMIT ?
         """
         timeline_rows = conn.execute(query, params + [limit_periods]).fetchall()
+
+        def _avg_ret(row: Any, key: str) -> float | None:
+            # NULL horizons stay unknown — never invent 0.0 expectancy.
+            v = row[key] if row is not None else None
+            return round(float(v), 2) if v is not None else None
 
         timeline: list[PeriodEfficiency] = []
         for r in timeline_rows:
@@ -141,11 +371,11 @@ def compute_signal_efficiency(
                     avg_mfe_pts=mfe,
                     avg_mae_pts=mae,
                     edge_ratio=edge,
-                    avg_ret_1m=round(float(r["avg_ret_1m"] or 0.0), 2),
-                    avg_ret_3m=round(float(r["avg_ret_3m"] or 0.0), 2),
-                    avg_ret_5m=round(float(r["avg_ret_5m"] or 0.0), 2),
-                    avg_ret_15m=round(float(r["avg_ret_15m"] or 0.0), 2),
-                    avg_ret_30m=round(float(r["avg_ret_30m"] or 0.0), 2),
+                    avg_ret_1m=_avg_ret(r, "avg_ret_1m"),
+                    avg_ret_3m=_avg_ret(r, "avg_ret_3m"),
+                    avg_ret_5m=_avg_ret(r, "avg_ret_5m"),
+                    avg_ret_15m=_avg_ret(r, "avg_ret_15m"),
+                    avg_ret_30m=_avg_ret(r, "avg_ret_30m"),
                 )
             )
 
@@ -157,11 +387,11 @@ def compute_signal_efficiency(
                 SUM(CASE WHEN o.stopped_out = 1 THEN 1 ELSE 0 END) AS stopped_outs,
                 AVG(o.mfe_pts) AS avg_mfe,
                 AVG(o.mae_pts) AS avg_mae,
-                AVG(COALESCE(o.ret_1m_pts, 0)) AS avg_ret_1m,
-                AVG(COALESCE(o.ret_3m_pts, 0)) AS avg_ret_3m,
-                AVG(COALESCE(o.ret_5m_pts, 0)) AS avg_ret_5m,
-                AVG(COALESCE(o.ret_15m_pts, 0)) AS avg_ret_15m,
-                AVG(COALESCE(o.ret_30m_pts, 0)) AS avg_ret_30m
+                AVG(o.ret_1m_pts) AS avg_ret_1m,
+                AVG(o.ret_3m_pts) AS avg_ret_3m,
+                AVG(o.ret_5m_pts) AS avg_ret_5m,
+                AVG(o.ret_15m_pts) AS avg_ret_15m,
+                AVG(o.ret_30m_pts) AS avg_ret_30m
             FROM sentinel_signals s
             JOIN signal_outcomes o ON s.event_id = o.event_id
             {where_clause}
@@ -174,13 +404,15 @@ def compute_signal_efficiency(
         overall_mae = round(float(tot_r["avg_mae"] or 0.0), 2) if tot_r else 0.0
         overall_edge = round(overall_mfe / overall_mae, 2) if overall_mae > 0.001 else overall_mfe
 
-        expectancy = {
-            "+1m": round(float(tot_r["avg_ret_1m"] or 0.0), 2) if tot_r else 0.0,
-            "+3m": round(float(tot_r["avg_ret_3m"] or 0.0), 2) if tot_r else 0.0,
-            "+5m": round(float(tot_r["avg_ret_5m"] or 0.0), 2) if tot_r else 0.0,
-            "+15m": round(float(tot_r["avg_ret_15m"] or 0.0), 2) if tot_r else 0.0,
-            "+30m": round(float(tot_r["avg_ret_30m"] or 0.0), 2) if tot_r else 0.0,
+        expectancy_raw = {
+            "+1m": _avg_ret(tot_r, "avg_ret_1m"),
+            "+3m": _avg_ret(tot_r, "avg_ret_3m"),
+            "+5m": _avg_ret(tot_r, "avg_ret_5m"),
+            "+15m": _avg_ret(tot_r, "avg_ret_15m"),
+            "+30m": _avg_ret(tot_r, "avg_ret_30m"),
         }
+        # Omit unknown horizons — do not publish NULL as 0.0.
+        expectancy = {k: v for k, v in expectancy_raw.items() if v is not None}
 
         # 3. Breakdown by Signal Type
         type_query = f"""

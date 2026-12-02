@@ -736,6 +736,36 @@ def is_continuation_key(strategy_key: str | None) -> bool:
     return "CONTINUATION" in str(strategy_key or "").upper()
 
 
+def sentinel_side_from_bias(
+    *,
+    bias: str | None = None,
+    category: str | None = None,
+    sentinel_type: str | None = None,
+) -> str | None:
+    """Map Sentinel bias → CE/PE. Never infer from 'BULL' substring alone.
+
+    EXHAUSTION_DOWN is LONG / BULLISH but the type name has no 'BULL' — the old
+    `"BULL" in type else PE` path staged the wrong side. Returns None when side
+    cannot be determined (callers must not invent CE).
+    """
+    b = str(bias or "").upper()
+    if b == "LONG":
+        return "CE"
+    if b == "SHORT":
+        return "PE"
+    cat = str(category or "").upper()
+    if cat == "BULLISH":
+        return "CE"
+    if cat == "BEARISH":
+        return "PE"
+    t = str(sentinel_type or "").upper()
+    if t == "EXHAUSTION_DOWN" or "BULL" in t:
+        return "CE"
+    if t == "EXHAUSTION_UP" or "BEAR" in t:
+        return "PE"
+    return None
+
+
 def continuation_confirmed(
     strategy_key: str | None,
     *,
@@ -851,6 +881,8 @@ def build_directional_decision(
     sentinel_target_1_pts: float | None = None,
     sentinel_target_2_pts: float | None = None,
     sentinel_invalidation: float | None = None,
+    sentinel_bias: str | None = None,
+    sentinel_category: str | None = None,
 ) -> GoDecision:
     """Build directional GO from idea/sentinel confluence inputs.
 
@@ -887,9 +919,13 @@ def build_directional_decision(
     w_primary = weights["sentinel_or_idea"] + (weights["trade_idea"] if sentinel_led else 0.0)
     w_idea = 0.0 if sentinel_led else weights["trade_idea"]
     side_guess = str(getattr(idea, "side", "") or "").upper()
-    if not side_guess and sentinel_type:
-        side_guess = "CE" if "BULL" in str(sentinel_type).upper() else "PE"
-    if not side_guess:
+    if not side_guess and (sentinel_type or sentinel_bias or sentinel_category):
+        side_guess = sentinel_side_from_bias(
+            bias=sentinel_bias,
+            category=sentinel_category,
+            sentinel_type=sentinel_type,
+        ) or ""
+    if not side_guess and idea is not None:
         side_guess = "CE"
     evidence.append(
         _ev(
@@ -1092,7 +1128,14 @@ def build_directional_decision(
         else:
             enter = "NOW_CLOSE"
     elif sent >= SCOUT_MIN and sentinel_type:
-        side = "CE" if "BULL" in str(sentinel_type).upper() else "PE"
+        side = sentinel_side_from_bias(
+            bias=sentinel_bias,
+            category=sentinel_category,
+            sentinel_type=sentinel_type,
+        )
+        if not side:
+            soft.append("sentinel_side_unknown")
+            side = "CE"  # contracts require a side; soft flag keeps trader honest
         atm = round(spot / step) * step if step else spot
         strike = nudge_strike_for_delta(
             float(atm), side=side, strike_step=step, delta_pref=delta_pref
@@ -1175,6 +1218,22 @@ def build_directional_decision(
     if is_continuation_key(strategy_key) and not cont_ok:
         soft.append("continuation_unconfirmed")
         size = "SCOUT"
+    # Rolling type expectancy suspend — last-10d regime flips (CONT_BULL / CVD_BULL).
+    # Fail-closed: lookup errors use cached/fallback suspend set (never invent clear).
+    from sentinel.engine.efficiency import (
+        is_signal_type_suspended,
+        session_tape_completeness,
+    )
+
+    type_suspended = bool(
+        sentinel_type and is_signal_type_suspended(sentinel_type, None)
+    )
+    if type_suspended:
+        soft.append("sentinel_type_suspended")
+        size = "SCOUT"
+    tape_comp = session_tape_completeness(lookback_days=10)
+    if not bool(tape_comp.get("complete", True)):
+        soft.append("tape_incomplete")
     if score < FIRE_MIN:
         size = "SCOUT"
 
@@ -1193,11 +1252,14 @@ def build_directional_decision(
         "dealer_sign_model": "short_call_short_put",
         "continuation_confirmed": cont_ok if is_continuation_key(strategy_key) else None,
         "trigger_speed": str(trigger_speed or "") or None,
+        "tape_completeness": tape_comp,
     }
     # Only run FIRE completeness gate when score would otherwise FIRE
     gate_state: GoState = "FIRE" if provisional == "FIRE" else provisional
-    # Unconfirmed CONT must not enter the FIRE completeness path.
+    # Unconfirmed CONT / suspended types must not enter the FIRE completeness path.
     if is_continuation_key(strategy_key) and not cont_ok and gate_state == "FIRE":
+        gate_state = "SCOUT"
+    if type_suspended and gate_state == "FIRE":
         gate_state = "SCOUT"
     hard = decisive_gate(
         state=gate_state,
@@ -1216,6 +1278,12 @@ def build_directional_decision(
             f"SCOUT — continuation unconfirmed"
             f"{' (micro burst)' if str(trigger_speed or '').upper() == 'MICRO_BURST' else ''}"
             f". Need same-side ABS/CVD. "
+        ) + thesis
+    if type_suspended and state == "FIRE":
+        state = "SCOUT"
+        size = "SCOUT"
+        thesis = (
+            f"SCOUT — {sentinel_type} suspended (rolling confirmed ≥70 expectancy < 0). "
         ) + thesis
 
     entry_side = None

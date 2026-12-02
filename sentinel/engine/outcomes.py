@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sentinel.models import Bar, SentinelSignal, SignalOutcome
+from sentinel.engine.aggregator import lot_size_for_instrument
 
 log = logging.getLogger(__name__)
 
@@ -145,7 +146,11 @@ def evaluate_signal_outcomes(
                     low=min(x.low for x in b_list),
                     close=b_list[-1].close,
                     volume_units=sum(x.volume_units for x in b_list),
-                    volume_lots=round(sum(x.volume_units for x in b_list) / 65.0, 1),
+                    volume_lots=round(
+                        sum(x.volume_units for x in b_list)
+                        / lot_size_for_instrument(signal.instrument_id),
+                        1,
+                    ),
                     buy_vol_est=sum(x.buy_vol_est for x in b_list),
                     sell_vol_est=sum(x.sell_vol_est for x in b_list),
                     delta=sum(x.delta for x in b_list),

@@ -21,6 +21,14 @@ from sentinel.models import Bar
 log = logging.getLogger(__name__)
 
 
+def lot_size_for_instrument(instrument_id: str | None) -> float:
+    """Index lot from config.INDICES — never hardcode 65 (BN=30, SX=20)."""
+    try:
+        return float(config.get_index(config.index_key(instrument_id)).lot_size)
+    except Exception:
+        return float(getattr(config, "NIFTY_LOT_SIZE", 65) or 65)
+
+
 class SessionVWAPTracker:
     """Tracks running intraday Volume Weighted Average Price (VWAP) and ±1σ, ±2σ bands."""
 
@@ -252,7 +260,7 @@ class BarAggregator:
             low=round(self.low_p, 2),
             close=round(self.close_p, 2),
             volume_units=self.bar_volume,
-            volume_lots=round(self.bar_volume / 65.0, 1),
+            volume_lots=round(self.bar_volume / lot_size_for_instrument(self.instrument_id), 1),
             buy_vol_est=round(self.bar_buy_vol, 1),
             sell_vol_est=round(self.bar_sell_vol, 1),
             delta=round(delta, 1),
@@ -323,7 +331,7 @@ def aggregate_bars(bars_1m: list[Bar], target_minutes: int = 5) -> list[Bar]:
             low=min(b.low for b in b_list),
             close=last_b.close,
             volume_units=tot_vol,
-            volume_lots=round(tot_vol / 65.0, 1),
+            volume_lots=round(tot_vol / lot_size_for_instrument(first_b.instrument_id), 1),
             buy_vol_est=sum(b.buy_vol_est for b in b_list),
             sell_vol_est=sum(b.sell_vol_est for b in b_list),
             delta=tot_delta,

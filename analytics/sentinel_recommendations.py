@@ -38,8 +38,10 @@ _ALLOWED_TYPE_PREFIXES = (
 )
 # Empirically toxic on the live outcome tape — still journaled for research,
 # but never mint a recommendation / paper from them.
+# ABSORPTION_BULL: last-10d ≥70 was 5.9% hit / 88% stop (2026-12-02 audit).
 _BLOCKED_SIGNAL_TYPES = frozenset({
     "EXHAUSTION_UP",
+    "ABSORPTION_BULL",
     "TRAPPED_BUYERS_EXHAUSTION",
     "TRAPPED_SELLERS_ABSORPTION",
 })
@@ -119,6 +121,19 @@ def _round_strike(price: float, step: int) -> float:
     return float(round(price / step) * step)
 
 
+def _rolling_suspended_types(instrument_id: str | None = None) -> frozenset[str]:
+    """Types with negative rolling confirmed ≥70 expectancy. Patchable in tests.
+
+    Always uses the cross-index cohort (instrument_id ignored) — regime flips in
+    the last-10d audit were book-wide. Argument kept for call-site compatibility.
+    Fail-closed via ``suspended_signal_types`` (cache / fallback, never empty-on-error).
+    """
+    del instrument_id  # cross-index by design
+    from sentinel.engine.efficiency import suspended_signal_types
+
+    return suspended_signal_types(instrument_id=None)
+
+
 def _signal_passes_quality(signal: SentinelSignal) -> bool:
     score = int(getattr(signal, "score", 0) or 0)
     if score < MIN_SIGNAL_SCORE:
@@ -135,6 +150,8 @@ def _signal_passes_quality(signal: SentinelSignal) -> bool:
         return False
     sig_type = str(getattr(signal, "type", "") or "").upper()
     if sig_type in _BLOCKED_SIGNAL_TYPES:
+        return False
+    if sig_type in _rolling_suspended_types(getattr(signal, "instrument_id", None)):
         return False
     return any(sig_type.startswith(p) for p in _ALLOWED_TYPE_PREFIXES)
 

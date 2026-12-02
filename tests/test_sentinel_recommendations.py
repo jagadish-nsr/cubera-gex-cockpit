@@ -54,6 +54,8 @@ def isolate_databases(tmp_path, monkeypatch):
             "atm_iv": 0.135,
         },
     )
+    # Isolate from live sentinel.db rolling suspend (CONT_BULL / CVD_BULL may be live-toxic).
+    monkeypatch.setattr(sr, "_rolling_suspended_types", lambda instrument_id=None: frozenset())
 
     orig_resolver = rec_store.resolve_live_option_ltp
     def _mock_resolve_ltp(symbol, strike, side, opt_sym, options_ltp_map):
@@ -565,11 +567,12 @@ def test_signal_save_event_triggers_recommendation_engine(tmp_path, monkeypatch)
         assert len(rec1["contributing_signals"]) == 1
 
         # 2. Save a subsequent signal on the same strike with higher target
+        # ABSORPTION_BULL is blocked from recs (last-10d 5.9% hit) — stack with CVD.
         sig2 = _make_signal(
             event_id="sig_evt_02",
             inst="NIFTY-FUT",
             bias="LONG",
-            sig_type="ABSORPTION_BULL",
+            sig_type="CVD_DIVERGENCE_BULL",
             entry=24512.0,
             inval=24490.0,
             target_pts=80.0,  # Elevated target
@@ -580,7 +583,7 @@ def test_signal_save_event_triggers_recommendation_engine(tmp_path, monkeypatch)
         assert rec2 is not None
         assert rec2["rec_id"] == rec1["rec_id"]  # Single active entry per strike preserved
         assert len(rec2["contributing_signals"]) == 2
-        assert rec2["latest_signal_type"] == "ABSORPTION_BULL"
+        assert rec2["latest_signal_type"] == "CVD_DIVERGENCE_BULL"
         assert rec2["spot_target"] == 24512.0 + 80.0  # Elevated max target
     finally:
         sentinel_db.disable_recommendation_listener()
@@ -749,7 +752,7 @@ def test_quality_gate_and_missing_target_refused():
 
 
 def test_quality_gate_allows_cvd_and_blocks_toxic_types():
-    """CVD bull is the best 14d type — must mint. EXHAUSTION_UP / TRAPPED must not."""
+    """CVD bull may mint. EXHAUSTION_UP / ABSORPTION_BULL / TRAPPED must not."""
     sr.reset_refusal_metrics()
     cvd = _make_signal(
         event_id="sig_cvd",
@@ -769,7 +772,17 @@ def test_quality_gate_allows_cvd_and_blocks_toxic_types():
         score=87,
     )
     assert sr.on_sentinel_signal(toxic, current_spot=24540.0) is None
-    assert sr.get_refusal_metrics().get("low_score_or_type", 0) >= 1
+
+    abs_bull = _make_signal(
+        event_id="sig_abs_bull",
+        bias="LONG",
+        sig_type="ABSORPTION_BULL",
+        entry=24512.0,
+        inval=24480.0,
+        score=96,
+    )
+    assert sr.on_sentinel_signal(abs_bull, current_spot=24512.0) is None
+    assert sr.get_refusal_metrics().get("low_score_or_type", 0) >= 2
 
     mid = _make_signal(event_id="sig_mid", entry=24512.0, inval=24480.0, score=68)
     assert sr.on_sentinel_signal(mid, current_spot=24512.0) is None

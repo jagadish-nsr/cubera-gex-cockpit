@@ -6109,6 +6109,7 @@ def _go_sentinel_context(sym: str) -> dict:
         "score": score,
         "type": typ or None,
         "category": cat or None,
+        "bias": str(getattr(best, "bias", "") or "") or None,
         "cvd_aligned": cat in ("BULLISH", "BEARISH") and score >= 65,
         "above_vwap": above_vwap,
         "range_ok": bool(range_ok) if not break_ok else False,
@@ -6588,15 +6589,17 @@ def _compose_go_decision_sync(
         # Live premium at the delta-nudged strike (latch/ATM ± OTM steps).
         chain_ltp = None
         try:
-            from analytics.go_desk import nudge_strike_for_delta
+            from analytics.go_desk import nudge_strike_for_delta, sentinel_side_from_bias
 
             step = float(idx.strike_step)
             spot_f = float(getattr(levels, "spot", 0) or 0)
             atm = round(spot_f / step) * step if step and spot_f > 0 else 0.0
-            side_guess = "CE"
-            st = str(tape.get("type") or "").upper()
-            if "BEAR" in st or "DOWN" in st:
-                side_guess = "PE"
+            # Bias/category first — never '"DOWN" in type' (EXHAUSTION_DOWN is LONG/CE).
+            side_guess = sentinel_side_from_bias(
+                bias=tape.get("bias"),
+                category=tape.get("category"),
+                sentinel_type=tape.get("type"),
+            ) or "CE"
             if top_idea is not None:
                 side_guess = str(getattr(top_idea, "side", side_guess) or side_guess).upper()
                 strike_g = float(getattr(top_idea, "strike", 0) or 0) or atm
@@ -6624,8 +6627,17 @@ def _compose_go_decision_sync(
                     st = str(tape.get("type") or "").upper()
                     if top_idea is not None:
                         side_is_ce = str(getattr(top_idea, "side", "CE") or "CE").upper() == "CE"
-                    elif "BEAR" in st or "DOWN" in st:
-                        side_is_ce = False
+                    else:
+                        from analytics.go_desk import sentinel_side_from_bias
+
+                        side_is_ce = (
+                            sentinel_side_from_bias(
+                                bias=tape.get("bias"),
+                                category=tape.get("category"),
+                                sentinel_type=st,
+                            )
+                            == "CE"
+                        )
                     if side_is_ce:
                         breadth_aligned = int(adv) > int(dec)
                     else:
@@ -6667,6 +6679,8 @@ def _compose_go_decision_sync(
             sentinel_target_1_pts=tape.get("target_1_pts"),
             sentinel_target_2_pts=tape.get("target_2_pts"),
             sentinel_invalidation=tape.get("invalidation_level"),
+            sentinel_bias=tape.get("bias"),
+            sentinel_category=tape.get("category"),
         )
         # Refill leg LTP from the live chain at the final (possibly nudged) strike.
         try:
@@ -9648,7 +9662,7 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
         "straddle_shock_pct": None,
         "projected_strikes": [],
     }
-    from data.pre_post_market import apply_sealed_shocks, shocks_usable
+    from data.pre_post_market import apply_sealed_shocks, save_option_shocks, shocks_usable
     apply_sealed_shocks(pm_state)
     try:
         prev_raw = pm_state.get("prev_close")
@@ -9670,6 +9684,8 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
                 dte_days=dte_pm,
                 atm_iv=atm_iv_pm,
             )
+            if shocks_usable(shocks):
+                save_option_shocks(sym, shocks, trade_date=pm_state.get("date"))
         elif shocks_usable(pm_state):
             shocks = {
                 "atm_strike": None,

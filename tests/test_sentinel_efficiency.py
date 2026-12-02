@@ -5,13 +5,21 @@ import pytest
 
 from sentinel.models import SentinelSignal, SignalOutcome
 from sentinel.storage.db import save_signal, save_outcome, ensure_sentinel_schema, purge_old_sentinel_data, clear_sentinel_data
-from sentinel.engine.efficiency import compute_signal_efficiency
+from sentinel.engine.efficiency import (
+    clear_suspend_caches,
+    compute_signal_efficiency,
+    session_tape_completeness,
+    suspended_signal_types,
+    _SUSPEND_FAIL_CLOSED_FALLBACK,
+)
 
 
 @pytest.fixture(autouse=True)
 def setup_db():
     ensure_sentinel_schema()
+    clear_suspend_caches()
     yield
+    clear_suspend_caches()
 
 
 def test_signal_efficiency_empty():
@@ -183,4 +191,111 @@ def test_calculate_model_calibration_and_expectancy():
     assert first_pt["index_ret_pts"] == 4.0
     assert first_pt["opt_ret_pts"] > 0
     assert first_pt["delta_pnl"] == 2.0  # 0.5 * 4.0
+
+
+def test_suspended_signal_types_requires_toxic_confirmed_cohort():
+    """Hand-check: 12 confirmed ≥70 losers with avg ret5 < −10 → type suspended."""
+    clear_sentinel_data("TEST-SUSPEND")
+    base = datetime.now(timezone(timedelta(hours=5, minutes=30))).replace(
+        hour=10, minute=0, second=0, microsecond=0,
+    )
+    for i in range(12):
+        eid = f"sig_sus_{i}"
+        sig = SentinelSignal(
+            event_id=eid,
+            instrument_id="TEST-SUSPEND",
+            timeframe="1m",
+            bar_start_ts=base.replace(minute=i),
+            type="CONTINUATION_BULL",
+            category="BULLISH",
+            bias="LONG",
+            score=80,
+            confidence="HIGH",
+            rvol_tod=2.0,
+            delta=1000.0,
+            delta_ratio=0.3,
+            oi_change=0,
+            context_tags=["ABOVE_VWAP"],
+            insight_text="suspend test",
+            invalidation_level=24000.0,
+            trigger_speed="CONFIRMED_BAR",
+            gex_alignment="NEUTRAL",
+        )
+        save_signal(sig)
+        save_outcome(SignalOutcome(
+            event_id=eid,
+            instrument_id="TEST-SUSPEND",
+            signal_type="CONTINUATION_BULL",
+            entry_price=24100.0,
+            invalidation_level=24000.0,
+            ret_5m_pts=-50.0,
+            mfe_pts=5.0,
+            mae_pts=60.0,
+            stopped_out=True,
+            target_hit=False,
+        ))
+    suspended = suspended_signal_types("TEST-SUSPEND", lookback_days=2, min_n=12)
+    assert "CONTINUATION_BULL" in suspended
+
+    # Barely-negative with decent hit rate must not suspend.
+    clear_sentinel_data("TEST-SUSPEND2")
+    for i in range(12):
+        eid = f"sig_ok_{i}"
+        hit = i < 6
+        sig = SentinelSignal(
+            event_id=eid,
+            instrument_id="TEST-SUSPEND2",
+            timeframe="1m",
+            bar_start_ts=base.replace(minute=i),
+            type="ABSORPTION_BEAR",
+            category="BEARISH",
+            bias="SHORT",
+            score=90,
+            confidence="HIGH",
+            rvol_tod=2.0,
+            delta=-1000.0,
+            delta_ratio=-0.3,
+            oi_change=0,
+            context_tags=["NEAR_CALL_WALL"],
+            insight_text="ok",
+            invalidation_level=24200.0,
+            trigger_speed="CONFIRMED_BAR",
+            gex_alignment="CONFIRMED_AT_WALL",
+        )
+        save_signal(sig)
+        save_outcome(SignalOutcome(
+            event_id=eid,
+            instrument_id="TEST-SUSPEND2",
+            signal_type="ABSORPTION_BEAR",
+            entry_price=24100.0,
+            invalidation_level=24200.0,
+            ret_5m_pts=-4.0,
+            mfe_pts=40.0,
+            mae_pts=20.0,
+            stopped_out=not hit,
+            target_hit=hit,
+        ))
+    assert "ABSORPTION_BEAR" not in suspended_signal_types(
+        "TEST-SUSPEND2", lookback_days=2, min_n=12,
+    )
+
+
+def test_session_tape_completeness_shape():
+    pack = session_tape_completeness(lookback_days=10)
+    assert "missing_weekdays" in pack
+    assert "present_days" in pack
+    assert "complete" in pack
+
+
+def test_suspended_signal_types_fail_closed_on_db_error(monkeypatch):
+    """DB failure must not invent an empty clear set (would re-open toxic FIRE)."""
+    clear_suspend_caches()
+
+    def _boom(*a, **k):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr("sentinel.engine.efficiency._get_read_conn", _boom)
+    out = suspended_signal_types(lookback_days=2, min_n=12)
+    assert out == _SUSPEND_FAIL_CLOSED_FALLBACK
+    assert "CONTINUATION_BULL" in out
 

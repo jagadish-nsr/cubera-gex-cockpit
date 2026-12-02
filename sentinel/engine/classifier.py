@@ -86,7 +86,31 @@ def _suppress_continuation_choppy(
         return False
 
 
-def _continuation_score_penalty(tags: list[str], gex_alignment: str, score: int) -> int:
+def _continuation_bull_extended_chase(bar: Bar, tags: list[str]) -> bool:
+    """True when CONT_BULL is chasing already-extended / midday tape.
+
+    Last-10d audit (2026-11-23→12-02): CONT_BULL ≥70 was 14.3% hit / −248 pts
+    with 86% stops. Losers were ABOVE_VWAP_2σ or post-10:30 ABOVE_ORB_HIGH
+    prints with MFE≈0. Morning plain ABOVE_VWAP (no 2σ) stays eligible.
+    """
+    if "ABOVE_VWAP_2SIGMA" in tags:
+        return True
+    ts = bar.start_ts
+    ist = ts.astimezone(_IST) if ts.tzinfo is not None else ts.replace(tzinfo=_IST)
+    mins = ist.hour * 60 + ist.minute
+    if mins >= (10 * 60 + 30) and "ABOVE_ORB_HIGH" in tags:
+        return True
+    return False
+
+
+def _continuation_score_penalty(
+    tags: list[str],
+    gex_alignment: str,
+    score: int,
+    *,
+    sig_type: str | None = None,
+    bar: Bar | None = None,
+) -> int:
     """Down-rank boxed / chase / counter-trend continuation below the rec floor.
 
     9 Nov: CONTINUATION_BULL avg score 93 with 8% WR — RVol/Δ bonuses loved the
@@ -98,13 +122,20 @@ def _continuation_score_penalty(tags: list[str], gex_alignment: str, score: int)
     boxed = "INSIDE_ORB" in tags
     counter = gex_alignment == "COUNTER_TREND"
     day_chase = "AT_DAY_HIGH" in tags or "AT_DAY_LOW" in tags
+    bull_ext = (
+        str(sig_type or "") == "CONTINUATION_BULL"
+        and bar is not None
+        and _continuation_bull_extended_chase(bar, tags)
+    )
     if counter:
         score -= 20
     if boxed:
         score -= 15
     if day_chase:
         score -= 15
-    if counter or boxed or day_chase:
+    if bull_ext:
+        score -= 15
+    if counter or boxed or day_chase or bull_ext:
         score = min(score, 69)
     return max(0, min(100, score))
 
@@ -329,7 +360,9 @@ class SignalClassifierEngine:
             score += 8
 
         if sig_type.startswith("CONTINUATION"):
-            score = _continuation_score_penalty(tags, gex_alignment, score)
+            score = _continuation_score_penalty(
+                tags, gex_alignment, score, sig_type=sig_type, bar=bar,
+            )
 
         final_score = min(100, max(0, score))
         confidence = "HIGH" if final_score >= 70 else "MEDIUM" if final_score >= 50 else "LOW"

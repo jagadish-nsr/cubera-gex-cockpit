@@ -22,6 +22,7 @@ from typing import Any, Callable
 IST = timezone(timedelta(hours=5, minutes=30))
 
 from sentinel.models import Bar, SentinelSignal, SignalOutcome
+from sentinel.engine.aggregator import lot_size_for_instrument
 
 log = logging.getLogger(__name__)
 
@@ -460,7 +461,10 @@ def list_recent_bars(
                 timeframe=r["timeframe"],
                 start_ts=datetime.fromisoformat(r["start_ts"]),
                 open=r["open"], high=r["high"], low=r["low"], close=r["close"],
-                volume_units=r["volume_units"], volume_lots=round(r["volume_units"] / 65.0, 1),
+                volume_units=r["volume_units"],
+                volume_lots=round(
+                    r["volume_units"] / lot_size_for_instrument(r["instrument_id"]), 1,
+                ),
                 buy_vol_est=round((r["volume_units"] + r["delta"]) / 2.0, 1),
                 sell_vol_est=round((r["volume_units"] - r["delta"]) / 2.0, 1),
                 delta=r["delta"], delta_ratio=r["delta_ratio"], delta_quality=1.0,
