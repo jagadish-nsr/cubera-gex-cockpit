@@ -499,3 +499,111 @@ def test_once_fire_drops_the_lock_before_oi_backfill(monkeypatch):
     monkeypatch.setattr(log_ts, "_oi_and_futures_followup", follow)
     log_ts.main()
     assert order == ["capture", "capture", "capture", "backfill", "backfill", "backfill"]
+
+
+def test_followup_queues_when_lock_stays_busy(monkeypatch, tmp_path):
+    """Busy follow-up lock must not drop this fire's OI work (Bugbot medium)."""
+    import scripts.log_timeseries as log_ts
+
+    monkeypatch.setattr(log_ts, "ROOT", tmp_path)
+    (tmp_path / "data" / "journal").mkdir(parents=True)
+    captured = [
+        ("[NIFTY] wrote", SimpleNamespace(
+            symbol="NIFTY", source="dhan",
+            fetched_at=datetime(2026, 12, 2, 6, 30, tzinfo=timezone.utc),
+        )),
+        ("[BANKNIFTY] skipped (gap)", SimpleNamespace(
+            symbol="BANKNIFTY", source="dhan",
+            fetched_at=datetime(2026, 12, 2, 6, 30, tzinfo=timezone.utc),
+        )),
+    ]
+    monkeypatch.setattr(log_ts, "_try_followup_lock", lambda wait_s=0: False)
+    called = []
+    monkeypatch.setattr(log_ts, "_oi_and_futures_followup", lambda *a, **k: called.append(a) or "")
+
+    log_ts._finish_once_followup(None, captured, 4.0, wait_s=0.0)
+    assert called == []
+    pending = log_ts._load_pending_followup()
+    assert len(pending) == 1
+    assert pending[0]["symbol"] == "NIFTY"
+    assert pending[0]["date_ist"] == "2026-12-02"
+
+
+def test_followup_holder_drains_pending_queue(monkeypatch, tmp_path):
+    """Next lock holder runs its own captures then the queued jobs."""
+    import scripts.log_timeseries as log_ts
+
+    monkeypatch.setattr(log_ts, "ROOT", tmp_path)
+    (tmp_path / "data" / "journal").mkdir(parents=True)
+    log_ts._append_pending_followup_rows([
+        {"symbol": "SENSEX", "date_ist": "2026-12-02"},
+    ])
+    own = SimpleNamespace(
+        symbol="NIFTY", source="dhan",
+        fetched_at=datetime(2026, 12, 2, 6, 35, tzinfo=timezone.utc),
+    )
+    pending_book = SimpleNamespace(
+        symbol="SENSEX", source="dhan",
+        fetched_at=datetime(2026, 12, 2, 6, 30, tzinfo=timezone.utc),
+    )
+    seen = []
+
+    def follow(data, date_ist, min_gap):
+        seen.append((data.symbol, date_ist))
+        return " +bf1"
+
+    monkeypatch.setattr(log_ts, "_oi_and_futures_followup", follow)
+    monkeypatch.setattr(log_ts, "published_book", lambda sym, max_age_s=180.0: pending_book)
+    monkeypatch.setattr(log_ts, "_try_followup_lock", lambda wait_s=0: True)
+    monkeypatch.setattr(log_ts, "_release_followup_lock", lambda: None)
+
+    log_ts._finish_once_followup(
+        None,
+        [("[NIFTY] wrote", own)],
+        4.0,
+        wait_s=0.0,
+    )
+    assert seen == [("NIFTY", "2026-12-02"), ("SENSEX", "2026-12-02")]
+    assert log_ts._load_pending_followup() == []
+
+
+def test_once_runs_followup_after_blast_and_shuts_down(monkeypatch, tmp_path):
+    """Blast path used to skip follow-up and never call shutdown(ok=True)."""
+    import fcntl
+    import sys
+    import app.obs as obs
+    import scripts.log_timeseries as lt
+
+    monkeypatch.setattr(lt, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["log_timeseries.py", "--once", "--ignore-session"])
+    shutdowns = []
+    monkeypatch.setattr(obs, "boot", lambda *a, **k: None)
+    monkeypatch.setattr(obs, "shutdown", lambda *a, **k: shutdowns.append(dict(k) if k else {"args": a}))
+    def fake_capture(min_gap=0, symbol=None, **_k):
+        return (
+            f"[{symbol}] ok",
+            SimpleNamespace(
+                symbol=symbol, source="dhan",
+                fetched_at=datetime(2026, 11, 26, 8, 0, tzinfo=timezone.utc),
+            ),
+        )
+
+    monkeypatch.setattr(lt, "capture_once", fake_capture)
+    monkeypatch.setattr(lt, "_note_capture", lambda *a, **k: None)
+    monkeypatch.setattr(lt, "_in_blast_window", lambda ist: True)
+    monkeypatch.setattr(lt, "_blast_already_running", lambda: False)
+    monkeypatch.setattr(lt, "_capture_other_blasts", lambda sym: (True, set()))
+    monkeypatch.setattr(lt, "_is_expiry_day", lambda d: True)
+    monkeypatch.setattr(lt, "_run_blast_window", lambda *a, **k: None)
+
+    follow_calls = []
+    monkeypatch.setattr(
+        lt, "_oi_and_futures_followup",
+        lambda data, date_ist, min_gap: follow_calls.append(data.symbol) or " +bf1",
+    )
+    monkeypatch.setattr(lt, "_try_followup_lock", lambda wait_s=0: True)
+    monkeypatch.setattr(lt, "_release_followup_lock", lambda: None)
+
+    lt.main()
+    assert follow_calls == ["NIFTY", "BANKNIFTY", "SENSEX"]
+    assert any(s.get("ok") is True for s in shutdowns)
