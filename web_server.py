@@ -371,8 +371,12 @@ async def _start_ingest_lanes():
     if external:
         # Serve does not own Dhan threads. Readiness watches ingest.heartbeat.
         # Mirror ingest pickles into memory so a zombie leftover cannot age forever.
+        # Manual/scheduled sync still publishes from this process — drop the
+        # off-market dash mem-cache so walls cannot stick on a prior-session as_of.
         log.info("COCKPIT_INGEST_EXTERNAL=1 — skipping broker ingest lanes (HTTP/read only)")
         def _mirror():
+            from app.dhan_sync import on_published
+            on_published(_drop_dash_cache)
             from app.snap_mirror import start_background
             start_background()
         _run_lane("snap.mirror", _mirror)
@@ -1434,7 +1438,27 @@ def _load_active_dashboard(symbol: str, window: Optional[str] = None) -> Dashboa
             cached = cached_entry[1]
             snap_asof = (snap or {}).get("as_of")
             cached_asof = getattr(cached, "snapshot_as_of", None)
-            if (snap_asof and cached_asof == snap_asof) or (snap is None and cached_asof is None):
+            # Prefer a fresher disk pickle over a mem-cache hit keyed only on
+            # SQLite as_of (off-hours sync can refresh the week without restamping
+            # the session registry — otherwise walls stick on the expired book).
+            disk_newer = False
+            try:
+                from app.latest_snap import read_snap_meta
+                meta = read_snap_meta(sym) or {}
+                meta_ts = float(meta.get("fetched_at_epoch") or 0.0)
+                cached_fetched = getattr(cached, "fetched_at", None)
+                if meta_ts > 0 and cached_fetched is not None:
+                    if getattr(cached_fetched, "tzinfo", None) is None:
+                        cached_ts = cached_fetched.replace(tzinfo=timezone.utc).timestamp()
+                    else:
+                        cached_ts = cached_fetched.timestamp()
+                    disk_newer = meta_ts > cached_ts + 1.0
+            except Exception:
+                disk_newer = False
+            if disk_newer:
+                with _DASH_MEM_CACHE_LOCK:
+                    _DASH_MEM_CACHE.pop(ckey, None)
+            elif (snap_asof and cached_asof == snap_asof) or (snap is None and cached_asof is None):
                 # Clone before refresh — never mutate the cached sealed object.
                 out = _refresh_book_view(_clone_dash_for_read(cached))
                 # Walls stay on the sealed book; header spot may move in cash auction.

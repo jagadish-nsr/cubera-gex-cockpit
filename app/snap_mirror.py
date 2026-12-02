@@ -61,6 +61,13 @@ def mirror_once(symbols: Iterable[str] = _DEFAULT_SYMBOLS) -> dict[str, bool]:
         adopted = live_fetcher.adopt_disk_snap(sym)
         if adopted:
             out[sym] = True
+            try:
+                import sys
+                ws_mod = sys.modules.get("web_server")
+                if ws_mod is not None and hasattr(ws_mod, "_drop_dash_cache"):
+                    ws_mod._drop_dash_cache(sym)
+            except Exception:
+                log.debug("snap mirror dash-cache drop %s failed", sym, exc_info=True)
             continue
         # Memory present but older than meta and adopt failed — drop the zombie.
         rec = live_fetcher.latest(sym)
@@ -69,6 +76,14 @@ def mirror_once(symbols: Iterable[str] = _DEFAULT_SYMBOLS) -> dict[str, bool]:
             if cur is not None and cur < meta_ts - 1.0:
                 live_fetcher.drop_symbol(sym)
                 out[sym] = bool(live_fetcher.adopt_disk_snap(sym))
+                if out[sym]:
+                    try:
+                        import sys
+                        ws_mod = sys.modules.get("web_server")
+                        if ws_mod is not None and hasattr(ws_mod, "_drop_dash_cache"):
+                            ws_mod._drop_dash_cache(sym)
+                    except Exception:
+                        log.debug("snap mirror dash-cache drop %s failed", sym, exc_info=True)
                 continue
         out[sym] = False
     return out
