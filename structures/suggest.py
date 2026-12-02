@@ -342,47 +342,52 @@ def _base_structures(
             )
         ]
 
-    # --- CALM (high |GEX|) -> defined-risk short premium, shorts outside the strikes --
+    # --- CALM (high |GEX|) -> illustrative short strangle at the walls; IC as defined-risk companion --
     if vol_regime == "calm":
         if pw <= spot <= cw:
+            # PRD: sell call at call wall, put at put wall. Coincident walls step out one listed strike.
+            strangle_cw, strangle_pw = cw, pw
+            coincident_note = ""
+            if strangle_cw == strangle_pw:
+                strangle_cw = cw + step
+                strangle_pw = pw - step
+                coincident_note = (
+                    f" Call and put walls share {cw:,}; stepped each leg one strike outward "
+                    f"({strangle_pw:,} put / {strangle_cw:,} call) so the credit band is non-zero."
+                )
+            strangle_cw = _nudge_short_off_magnet(strangle_cw, avoid, step, +1)
+            strangle_pw = _nudge_short_off_magnet(strangle_pw, avoid, step, -1)
+            if strangle_cw <= strangle_pw:
+                strangle_cw = strangle_pw + step
+            primary = CandidateStructure(
+                name="Short strangle (sell walls)",
+                legs=[("SELL", "C", strangle_cw), ("SELL", "P", strangle_pw)],
+                rationale=(
+                    f"Absolute GEX is in the high-concentration bucket, which has meant "
+                    f"calmer forward vol. Illustrative short strangle at the put-gamma strike "
+                    f"{strangle_pw:,} and the call-gamma strike {strangle_cw:,}."
+                    f"{coincident_note} Paper only — wings are undefined risk. You confirm."
+                ),
+                risk_note=(
+                    f"Illustrative. Max loss on either wing is undefined without a hedge. "
+                    f"Break-evens ≈ {strangle_pw:,} − credit and {strangle_cw:,} + credit "
+                    f"(credit from live premiums on the card). Lot {lot_size}."
+                ),
+                exit_by=exit_by,
+            )
+
             ic_legs = [
                 ("SELL", "C", short_call), ("BUY", "C", short_call + spread_width),
                 ("SELL", "P", short_put), ("BUY", "P", short_put - spread_width),
             ]
-            primary = CandidateStructure(
-                name="Iron condor (sell premium)",
-                legs=ic_legs,
-                rationale=f"Absolute GEX is in the high-concentration bucket, which has meant "
-                f"calmer forward vol. Spot is between the put-gamma strike {pw:,} and the "
-                f"call-gamma strike {cw:,}. Short strikes sit one step outside those "
-                f"concentrations ({short_put:,} put / {short_call:,} call). You confirm.",
-                risk_note=f"Defined risk per side ~ {risk_def} minus the credit collected.",
-                exit_by=exit_by,
-            )
-
-            mid = (pw + cw) / 2.0
-            if spot >= mid:
-                alt_legs = [("SELL", "C", short_call), ("BUY", "C", short_call + spread_width)]
-                alt_name = "Bear call spread (alt: sell upside wall)"
-                alt_rationale = (
-                    f"Alternative to the condor. Spot ({spot:,.0f}) is in the upper half of the "
-                    f"concentrations. Short call at {short_call:,}, one step above the call-gamma "
-                    f"strike, defined risk ({risk_def})."
-                )
-            else:
-                alt_legs = [("SELL", "P", short_put), ("BUY", "P", short_put - spread_width)]
-                alt_name = "Bull put spread (alt: sell downside floor)"
-                alt_rationale = (
-                    f"Alternative to the condor. Spot ({spot:,.0f}) is in the lower half of the "
-                    f"concentrations. Short put at {short_put:,}, one step below the put-gamma "
-                    f"strike, defined risk ({risk_def})."
-                )
-
             alt = CandidateStructure(
-                name=alt_name,
-                legs=alt_legs,
-                rationale=alt_rationale,
-                risk_note=f"Defined risk ~ {risk_def} minus credit collected.",
+                name="Iron condor (defined-risk companion)",
+                legs=ic_legs,
+                rationale=(
+                    f"Defined-risk companion to the wall strangle. Shorts sit one step outside "
+                    f"the concentrations ({short_put:,} put / {short_call:,} call). You confirm."
+                ),
+                risk_note=f"Defined risk per side ~ {risk_def} minus the credit collected.",
                 exit_by=exit_by,
             )
             return [primary, alt]

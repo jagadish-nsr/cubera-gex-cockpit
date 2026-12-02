@@ -243,11 +243,23 @@ def _wall_ahead_from_book(
     primary: float,
     side: str,
     step: float,
+    symbol: str | None = None,
+    now: datetime | None = None,
 ) -> tuple[float | None, float | None]:
-    """Same-side OI at the next listed strike vs primary (live path component)."""
-    if not oi_strikes or primary <= 0 or step <= 0:
+    """Same-side OI at the next **listed** strike vs primary (live path component).
+
+    ``wall_ratio`` is ahead/primary from the current book. ``wall_frac`` is the OI drift
+    at the ahead strike from the shared cover tape when ``symbol`` + ``now`` are given
+    (None when the tape is too short — Path then uses the size-only branch).
+    """
+    if not oi_strikes or primary <= 0:
         return None, None
-    ahead_k = primary + step if side == "call" else primary - step
+    direction = "up" if side == "call" else "down"
+    ahead_k = next_strike(oi_strikes, float(primary), direction)
+    if ahead_k is None and step and step > 0:
+        ahead_k = float(primary) + (step if direction == "up" else -step)
+    if ahead_k is None:
+        return None, None
     by_k: dict[float, dict] = {}
     for row in oi_strikes:
         try:
@@ -266,7 +278,14 @@ def _wall_ahead_from_book(
         return None, None
     if oi_p <= 0 or oi_a <= 0:
         return None, None
-    return oi_a / oi_p, None  # drift unknown on a single snapshot
+    wall_ratio = oi_a / oi_p
+    wall_frac = None
+    if symbol and now is not None:
+        try:
+            wall_frac = window_cover_frac(symbol, float(ahead_k), side, now)
+        except Exception:
+            wall_frac = None
+    return wall_ratio, wall_frac
 
 
 def _seq_ends(seq, key):
@@ -723,15 +742,16 @@ def blast_imminent_coil(blast: dict | None) -> bool:
 
 
 def _study_allows_siren(blast: dict | None) -> bool:
-    """Nifty study gate. Unknown state (<3 prints) does not block.
+    """Study gate when the expiry desk is running the study model (``on`` / legacy ``nifty``).
 
-    WATCH (no 10-pt/45s break yet), WATCH+ (pre-15:00 break), and FADE (failed
+    WATCH (no persistence break yet), WATCH+ (pre-15:00 break), and FADE (failed
     break) block the loud siren so settlement OI decay on pins does not false-fire.
-    LEAN and RUN leave the existing location-score siren allowed. Other indexes
-    stay on today's rules (``study_gate`` is not ``nifty``).
+    LEAN and RUN leave the existing location-score siren allowed. Unknown state
+    (<3 prints) does not block. ``off`` / unlabeled leave today's rules alone.
     """
     gb = blast or {}
-    if str(gb.get("study_gate") or "") != "nifty":
+    gate = str(gb.get("study_gate") or "").lower()
+    if gate not in {"on", "nifty"}:
         return True
     state = gb.get("study_state")
     if state in (None, ""):
@@ -762,6 +782,20 @@ def _note_spot_sample(symbol: str, spot: float, now: datetime) -> None:
             hist.append((wall, float(spot)))
         cutoff = wall - _SPOT_STALL_KEEP
         _SPOT_SAMPLES[key] = [(ts, s) for ts, s in hist if ts >= cutoff]
+
+
+def spot_series_for(symbol: str, *, since: datetime | None = None) -> list[dict]:
+    """Fast-lane spot samples for expiry crossover timing: [{time_ist, spot}, ...] IST."""
+    key = (symbol or "NIFTY").upper()
+    with _OI_LOCK:
+        hist = list(_SPOT_SAMPLES.get(key) or [])
+    out: list[dict] = []
+    floor = _as_ist_naive(since) if since is not None else None
+    for ts, spot in hist:
+        if floor is not None and ts < floor:
+            continue
+        out.append({"time_ist": ts.strftime("%H:%M:%S"), "spot": float(spot)})
+    return out
 
 
 def _spot_is_stalled(symbol: str, spot: float, now: datetime, step: float) -> bool:
@@ -935,7 +969,7 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
         return _blast_card(
             state="NO_TRIGGER",
             badge="GAMMA BLAST: SESSION CONCLUDED",
-            description="Market session closed at 15:30 IST. The gamma-blast watch is off.",
+            description="Market session closed at 15:40 IST (F&O close). The gamma-blast watch is off.",
             score=0,
             is_expiry=False,
             in_blast_window=False,
@@ -1119,6 +1153,7 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
     if primary_strike and cover_side:
         wall_ratio, wall_frac = _wall_ahead_from_book(
             oi_strikes, float(primary_strike), cover_side, step,
+            symbol=symbol, now=dt_ist,
         )
     sustain = secondary_sustain_grade(
         cover_frac=cover_frac,
