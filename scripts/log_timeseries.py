@@ -23,6 +23,7 @@ this). Add the holiday calendar later if it matters.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time as _time
@@ -286,22 +287,40 @@ def _oi_and_futures_followup(data, date_ist: str, min_gap: float) -> str:
 
 
 _FOLLOWUP_FH = None
+# Fire lock is already released before we wait, so other 5-min GEX rows keep writing.
+# 2 Dec backfills ran 6–8 min/index; wait long enough for one full three-index pass.
+_FOLLOWUP_WAIT_S = 20 * 60.0
+_FOLLOWUP_POLL_S = 2.0
 
 
-def _try_followup_lock() -> bool:
-    """One OI backfill at a time. A busy lock means the previous fire is still filling."""
+def _followup_lock_path() -> Path:
+    return ROOT / "data" / "journal" / ".log_timeseries_followup.lock"
+
+
+def _followup_pending_path() -> Path:
+    return ROOT / "data" / "journal" / ".log_timeseries_followup_pending.jsonl"
+
+
+def _try_followup_lock(*, wait_s: float = 0.0) -> bool:
+    """One OI backfill at a time. Optionally wait after the fire lock is released."""
     global _FOLLOWUP_FH
     import fcntl
-    path = ROOT / "data" / "journal" / ".log_timeseries_followup.lock"
+    path = _followup_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(path, "a+", encoding="utf-8")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close()
-        return False
-    _FOLLOWUP_FH = fh
-    return True
+    deadline = _time.monotonic() + max(0.0, float(wait_s))
+    while True:
+        fh = open(path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                return False
+            _time.sleep(min(_FOLLOWUP_POLL_S, remaining))
+            continue
+        _FOLLOWUP_FH = fh
+        return True
 
 
 def _release_followup_lock() -> None:
@@ -312,24 +331,150 @@ def _release_followup_lock() -> None:
         _release_fire_lock(fh)
 
 
-def _finish_once_followup(lock_fh, captured, min_gap: float) -> None:
+def _append_pending_followup_rows(rows: list[dict]) -> int:
+    """Append symbol/date follow-up jobs. Dedupes within this write only."""
+    if not rows:
+        return 0
+    path = _followup_pending_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[tuple[str, str]] = set()
+    n = 0
+    with open(path, "a", encoding="utf-8") as fh:
+        for row in rows:
+            sym = str(row.get("symbol") or "").upper()
+            date_ist = str(row.get("date_ist") or "")
+            if not sym or not date_ist or (sym, date_ist) in seen:
+                continue
+            seen.add((sym, date_ist))
+            fh.write(json.dumps({
+                "symbol": sym,
+                "date_ist": date_ist,
+                "enqueued_at": datetime.now(timezone.utc).isoformat(),
+            }) + "\n")
+            n += 1
+    return n
+
+
+def _enqueue_pending_followup(captured) -> int:
+    """Persist symbol/date work when the follow-up lock stays busy past the wait.
+
+    The other fire only knows its own ``captured`` list — "leave it to them" was a
+    silent drop. A later holder drains this queue.
+    """
+    rows = []
+    for msg, data in captured or []:
+        if data is None or "skipped" in (msg or ""):
+            continue
+        try:
+            fetched = getattr(data, "fetched_at", None)
+            if fetched is None:
+                continue
+            ist = fetched + timedelta(hours=5, minutes=30)
+            rows.append({
+                "symbol": str(getattr(data, "symbol", "") or "").upper(),
+                "date_ist": f"{ist:%Y-%m-%d}",
+            })
+        except Exception:
+            continue
+    return _append_pending_followup_rows(rows)
+
+
+def _load_pending_followup() -> list[dict]:
+    path = _followup_pending_path()
+    if not path.is_file():
+        return []
+    rows: list[dict] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("symbol") and row.get("date_ist"):
+            rows.append(row)
+    return rows
+
+
+def _clear_pending_followup() -> None:
+    path = _followup_pending_path()
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _run_followup_jobs(captured, min_gap: float) -> None:
+    """Own captures first, then any pending jobs left by a busy earlier fire."""
+    seen: set[tuple[str, str]] = set()
+    for msg, data in captured or []:
+        if data is None or "skipped" in (msg or ""):
+            continue
+        try:
+            ist = data.fetched_at + timedelta(hours=5, minutes=30)
+            date_ist = f"{ist:%Y-%m-%d}"
+            sym = str(getattr(data, "symbol", "") or "").upper()
+        except Exception:
+            continue
+        if not sym:
+            continue
+        key = (sym, date_ist)
+        if key in seen:
+            continue
+        seen.add(key)
+        tag = _oi_and_futures_followup(data, date_ist, min_gap)
+        if tag:
+            _print(f"[{sym}] follow-up{tag}")
+
+    pending = _load_pending_followup()
+    if pending:
+        _clear_pending_followup()
+    requeue: list[dict] = []
+    for row in pending:
+        sym = str(row.get("symbol") or "").upper()
+        date_ist = str(row.get("date_ist") or "")
+        key = (sym, date_ist)
+        if not sym or not date_ist or key in seen:
+            continue
+        seen.add(key)
+        data = published_book(sym, max_age_s=6 * 3600.0)
+        if data is None:
+            _print(f"[{sym}] pending follow-up deferred — no published book")
+            requeue.append({"symbol": sym, "date_ist": date_ist})
+            continue
+        tag = _oi_and_futures_followup(data, date_ist, min_gap)
+        if tag:
+            _print(f"[{sym}] pending follow-up{tag}")
+        else:
+            _print(f"[{sym}] pending follow-up done")
+    if requeue:
+        _append_pending_followup_rows(requeue)
+
+
+def _finish_once_followup(lock_fh, captured, min_gap: float,
+                          *, wait_s: float = _FOLLOWUP_WAIT_S) -> None:
     """Release the 5-min fire lock, then run the slow Dhan follow-up.
 
     The tape row is already on disk. Holding the fire lock across the follow-up
-    is what dropped the later 5-minute fires on 2 Dec.
+    is what dropped the later 5-minute fires on 2 Dec. After releasing it we wait
+    for the follow-up lock; if it stays busy we enqueue and a later holder drains.
     """
     _release_fire_lock(lock_fh)
-    if not _try_followup_lock():
-        _print("oi backfill already running — leaving it to the other fire")
+    if not _try_followup_lock(wait_s=wait_s):
+        n = _enqueue_pending_followup(captured)
+        _print(
+            f"oi backfill still busy after {wait_s:.0f}s — "
+            f"queued {n} follow-up job(s) for the next holder"
+        )
         return
     try:
-        for msg, data in captured:
-            if data is None or "skipped" in (msg or ""):
-                continue
-            ist = data.fetched_at + timedelta(hours=5, minutes=30)
-            tag = _oi_and_futures_followup(data, f"{ist:%Y-%m-%d}", min_gap)
-            if tag:
-                _print(f"[{getattr(data, 'symbol', '?')}] follow-up{tag}")
+        _run_followup_jobs(captured, min_gap)
     finally:
         _release_followup_lock()
 
@@ -560,6 +705,8 @@ def _print(s: str) -> None:
 
 def _release_fire_lock(lock_fh) -> None:
     import fcntl
+    if lock_fh is None:
+        return
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         lock_fh.close()
@@ -647,15 +794,17 @@ def main() -> None:
                     # The blast loop has its own lock. Holding the 5-min fire lock through it
                     # skipped every later fire: 26 Nov, no timeseries rows 13:05 → close.
                     _release_fire_lock(lock_fh)
+                    lock_fh = None
                     entered_blast = True
                     _run_blast_window(args.symbol, not_today)
-        if not entered_blast:
-            # 2 Dec: the backfill ran 6–8 min per index under this lock, so every
-            # other 5-min fire was skipped and the tapes stopped at 33 rows.
-            _finish_once_followup(lock_fh, captured, args.min_gap)
+        # Always run deferred OI/futures follow-up after the fire lock is free.
+        # After a blast loop the window has ended, so backfill is no longer skipped
+        # by _in_blast_window. A busy follow-up lock queues work for the next holder.
+        _finish_once_followup(lock_fh, captured, args.min_gap)
         if failed and args.symbol:
             shutdown(ok=False, error="capture failed")
             sys.exit(1)
+        shutdown(ok=True, message="once complete")
         return
 
     # Never let the guard block the loop's own cadence: keep it below the interval.

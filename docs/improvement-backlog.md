@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 2, READY_FOR_PROMOTE 4, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 19
+Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 
 ## REGRESSION
 
@@ -34,64 +34,6 @@ Status counts: REGRESSION 2, READY_FOR_PROMOTE 4, PLANNED 7, DEFERRED 2, PROMOTE
 - Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-## READY_FOR_PROMOTE
-
-### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
-
-- Workflow: market_data; category: completeness
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
-- Fingerprint: `36de2d8f7b5ffc8a`
-- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
-- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
-- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
-- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
-- Success metric: missing NIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
-- Plan hash: `d060e4535b12`
-- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0007 [P1] BANKNIFTY tape has 33 of ~76 rows (last 13:03)
-
-- Workflow: market_data; category: completeness
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
-- Fingerprint: `d7aca58c538b4838`
-- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
-- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
-- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
-- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
-- Success metric: missing BANKNIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
-- Plan hash: `8b48cd57a224`
-- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0008 [P1] SENSEX tape has 32 of ~76 rows (last 13:04)
-
-- Workflow: market_data; category: completeness
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
-- Fingerprint: `a13ea97213c7ed29`
-- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
-- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
-- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
-- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
-- Success metric: missing SENSEX tape rows versus ~76 (baseline 43, expect down, min sample 1)
-- Plan hash: `e814972ef639`
-- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0019 [P2] Burst of slow HTTP responses
-
-- Workflow: topology; category: live-PERFORMANCE
-- Seen 3 time(s), first 2026-11-30, last 2026-12-02
-- Fingerprint: `211ae4683a799215`
-- Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
-- Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
-- Test plan: tests/test_obs.py::test_middleware_journals_server_timing_even_without_the_contextvar sends a response that only sets Server-Timing and asserts observe_request receives load and build. tests/test_obs.py::test_slow_event_records_the_server_timing_split asserts the http.slow row stores stages_ms. Both fail before the header is copied.
-- Target files: `app/obs/http.py`, `tests/test_obs.py`
-- Success metric: share of session http.slow /api/cockpit-data events that include stages_ms (baseline 0, expect up, min sample 1)
-- Plan hash: `35b5b1f91447`
-- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ## PLANNED
 
@@ -195,6 +137,48 @@ Status counts: REGRESSION 2, READY_FOR_PROMOTE 4, PLANNED 7, DEFERRED 2, PROMOTE
 
 ## PROMOTED
 
+### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `36de2d8f7b5ffc8a`
+- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
+- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
+- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
+- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
+- Success metric: missing NIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `d060e4535b12`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
+
+### CI-0007 [P1] BANKNIFTY tape has 33 of ~76 rows (last 13:03)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `d7aca58c538b4838`
+- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
+- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
+- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
+- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
+- Success metric: missing BANKNIFTY tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `8b48cd57a224`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
+
+### CI-0008 [P1] SENSEX tape has 32 of ~76 rows (last 13:04)
+
+- Workflow: market_data; category: completeness
+- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Fingerprint: `a13ea97213c7ed29`
+- Root cause: On 2 Dec the 5-minute fire wrote the tape row from the published book, then held .log_timeseries_ALL.lock while maybe_backfill_oi fetched a full-day 1-min option matrix. The prod timeseries log shows that pull taking 6-8 minutes per index (+bf13 to +bf18), and the next fires logging 'already running'. Each index kept 33 of ~76 rows, with gaps of 15-25 minutes, and the last rows still reached the close. This is not the 26 Nov blast-lock hold.
+- Fix plan: In scripts/log_timeseries.py, the --once fire writes the three tape rows with defer_followup=True, then _finish_once_followup releases the fire lock before _oi_and_futures_followup. A separate non-blocking follow-up lock keeps two matrix pulls from stacking. The expiry blast path still releases the fire lock and does not wait on the backfill. Loop mode is unchanged. Historical rows are not backfilled.
+- Test plan: tests/test_timeseries.py::test_deferred_capture_writes_the_row_without_the_oi_matrix asserts capture_once(defer_followup=True) does not call maybe_backfill_oi. tests/test_timeseries.py::test_once_fire_drops_the_lock_before_oi_backfill runs main --once and takes the fire lock again from inside the follow-up; it fails if the backfill runs while the lock is held.
+- Target files: `scripts/log_timeseries.py`, `tests/test_timeseries.py`
+- Success metric: missing SENSEX tape rows versus ~76 (baseline 43, expect down, min sample 1)
+- Plan hash: `e814972ef639`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
+
 ### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
 
 - Workflow: order_flow; category: completeness
@@ -208,6 +192,20 @@ Status counts: REGRESSION 2, READY_FOR_PROMOTE 4, PLANNED 7, DEFERRED 2, PROMOTE
 - Plan hash: `2a935cf9132a`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+
+### CI-0019 [P2] Burst of slow HTTP responses
+
+- Workflow: topology; category: live-PERFORMANCE
+- Seen 3 time(s), first 2026-11-30, last 2026-12-02
+- Fingerprint: `211ae4683a799215`
+- Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
+- Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
+- Test plan: tests/test_obs.py::test_middleware_journals_server_timing_even_without_the_contextvar sends a response that only sets Server-Timing and asserts observe_request receives load and build. tests/test_obs.py::test_slow_event_records_the_server_timing_split asserts the http.slow row stores stages_ms. Both fail before the header is copied.
+- Target files: `app/obs/http.py`, `tests/test_obs.py`
+- Success metric: share of session http.slow /api/cockpit-data events that include stages_ms (baseline 0, expect up, min sample 1)
+- Plan hash: `35b5b1f91447`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
 
 ## VERIFIED
 
