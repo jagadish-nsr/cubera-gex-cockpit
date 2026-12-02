@@ -457,3 +457,41 @@ def test_obs_http_middleware_does_not_stall_loop_when_db_lock_is_held():
 
     rows = db.list_ops_events(event="http.error")
     assert any(r["fields"].get("route") == "/boom" for r in rows)
+
+
+def test_slow_event_records_the_server_timing_split():
+    """The route's ContextVar does not survive the middleware, so the header is the record."""
+    from app.obs.http import stages_from_server_timing
+
+    parsed = stages_from_server_timing("load;dur=40.0, build;dur=2400.5")
+    assert parsed == {"load": 40.0, "build": 2400.5}
+    observe_request(
+        "GET", "/api/cockpit-data", 200, 2440.0, "trace",
+        stages=parsed,
+    )
+    rows = db.list_ops_events(event="http.slow")
+    assert rows[0]["fields"]["stages_ms"] == {"load": 40.0, "build": 2400.5}
+
+
+def test_middleware_journals_server_timing_even_without_the_contextvar(monkeypatch):
+    captured = {}
+
+    def spy(method, path, status, duration_ms, trace_id, *, async_journal=False, stages=None):
+        captured["stages"] = stages
+        captured["route"] = path
+
+    monkeypatch.setattr("app.obs.http.observe_request", spy)
+    app = FastAPI()
+    install(app)
+
+    @app.get("/api/cockpit-data")
+    def cockpit():
+        return Response(
+            content=b"{}",
+            media_type="application/json",
+            headers={"Server-Timing": "load;dur=40.0, build;dur=2400.0"},
+        )
+
+    status, _headers, _body = _asgi(app, "GET", "/api/cockpit-data")
+    assert status == 200
+    assert captured["stages"] == {"load": 40.0, "build": 2400.0}
