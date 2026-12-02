@@ -724,16 +724,66 @@ def test_continuation_orb_breakout_can_clear_rec_floor():
         orb_low=24800.0,
         orb_complete=True,
     )
-    t0 = datetime(2026, 11, 9, 5, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 11, 9, 4, 45, tzinfo=timezone.utc)  # 10:15 IST — pre-gate
     bar = _cont_bull_bar("NIFTY-FUT", t0, 24950.0)
+    # Keep below 2σ so the extended-chase gate does not fire.
+    bar.vwap_sigma_2 = 24980.0
     tags = ctx.get_context_tags(bar)
     assert "ABOVE_ORB_HIGH" in tags
+    assert "ABOVE_VWAP_2SIGMA" not in tags
     assert "INSIDE_ORB" not in tags
     sig = engine.evaluate_bar(bar, ctx)
     assert sig is not None
     assert sig.type == "CONTINUATION_BULL"
     assert sig.gex_alignment == "NEUTRAL"
     assert sig.score >= 70
+
+
+def test_continuation_bull_midday_orb_chase_capped_below_rec_floor():
+    """≥10:30 IST ABOVE_ORB CONT_BULL chase — SCOUT-only (score ≤69)."""
+    engine = SignalClassifierEngine()
+    ctx = MarketContext(
+        symbol="NIFTY",
+        call_wall=26000.0,
+        magnet=26000.0,
+        orb_high=24900.0,
+        orb_low=24800.0,
+        orb_complete=True,
+    )
+    # 10:35 IST = 05:05 UTC
+    t0 = datetime(2026, 11, 25, 5, 5, tzinfo=timezone.utc)
+    bar = _cont_bull_bar("NIFTY-FUT", t0, 24950.0)
+    bar.vwap_sigma_2 = 24980.0
+    tags = ctx.get_context_tags(bar)
+    assert "ABOVE_ORB_HIGH" in tags
+    sig = engine.evaluate_bar(bar, ctx)
+    assert sig is not None
+    assert sig.type == "CONTINUATION_BULL"
+    assert sig.score <= 69
+
+
+def test_continuation_bull_2sigma_chase_capped_below_rec_floor():
+    """ABOVE_VWAP_2SIGMA CONT_BULL chase → score ≤69 even in the morning."""
+    engine = SignalClassifierEngine()
+    ctx = MarketContext(
+        symbol="NIFTY",
+        call_wall=26000.0,
+        magnet=26000.0,
+        orb_high=24900.0,
+        orb_low=24800.0,
+        orb_complete=True,
+    )
+    t0 = datetime(2026, 11, 9, 4, 0, tzinfo=timezone.utc)  # 09:30 IST
+    bar = _cont_bull_bar("NIFTY-FUT", t0, 24950.0)
+    bar.vwap = 24900.0
+    bar.vwap_sigma_1 = 24920.0
+    bar.vwap_sigma_2 = 24940.0  # close 24950 ≥ 2σ
+    tags = ctx.get_context_tags(bar)
+    assert "ABOVE_VWAP_2SIGMA" in tags
+    sig = engine.evaluate_bar(bar, ctx)
+    assert sig is not None
+    assert sig.type == "CONTINUATION_BULL"
+    assert sig.score <= 69
 
 
 def test_largest_1m_gap_minutes():

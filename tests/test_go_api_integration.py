@@ -37,6 +37,21 @@ def _iso_go_dbs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "is_market_open", lambda *a, **k: True)
     # The 15:30 entry cutoff reads the wall clock; keep these runs clock-independent.
     monkeypatch.setattr(web_server, "_GO_AUTO_STAGE_LAST_ENTRY_MIN", 24 * 60)
+    monkeypatch.setattr(
+        "sentinel.engine.efficiency.is_signal_type_suspended",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        "sentinel.engine.efficiency.session_tape_completeness",
+        lambda **k: {
+            "lookback_days": 10,
+            "expected_weekdays": [],
+            "present_days": [],
+            "missing_weekdays": [],
+            "thin_days": [],
+            "complete": True,
+        },
+    )
     journal_store.ensure_schema()
     go_eff.ensure_schema()
     web_server._GO_PREFS.update({

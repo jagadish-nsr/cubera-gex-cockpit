@@ -370,11 +370,50 @@ def apply_sealed_shocks(state: dict, trade_date: str | None = None) -> dict:
     return state
 
 
-def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None) -> None:
-    """Persist Black-76 option shocks into the daily auction record and memory cache.
+def _option_shocks_journal_path(symbol: str, trade_date: str) -> Path:
+    return Path("data/journal/option_shocks") / f"{trade_date}_{symbol.upper()}.json"
 
-    First usable seal wins (COALESCE). Empty / None payloads are refused so a later
-    mid-session miss cannot wipe the pre-bell matrix from the cache.
+
+def write_option_shocks_journal(symbol: str, shocks: dict, trade_date: str | None = None) -> Path | None:
+    """First-write journal file for cross-ref. Never overwrites a sealed day."""
+    if not shocks_usable(shocks):
+        return None
+    try:
+        sym = symbol.upper().strip()
+        t_date = trade_date or datetime.now(IST).strftime("%Y-%m-%d")
+        path = _option_shocks_journal_path(sym, t_date)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            return path
+        payload = {
+            "symbol": sym,
+            "trade_date": t_date,
+            "sealed_at": datetime.now(timezone.utc).isoformat(),
+            "atm_straddle_prev": shocks.get("atm_straddle_prev"),
+            "atm_straddle_projected": shocks.get("atm_straddle_projected"),
+            "straddle_shock_pct": shocks.get("straddle_shock_pct"),
+            "atm_strike": shocks.get("atm_strike"),
+            "discovered_spot": shocks.get("discovered_spot"),
+            "prev_close": shocks.get("prev_close"),
+            "gap_pts": shocks.get("gap_pts"),
+            "narrative": shocks.get("narrative"),
+            "projected_strikes": list(shocks.get("projected_strikes") or []),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return path
+    except Exception as e:
+        log.debug("option shocks journal failed for %s: %s", symbol, e)
+        return None
+
+
+def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None) -> None:
+    """Persist Black-76 option shocks into the auction row, cache, and journal file.
+
+    First usable seal wins (COALESCE / journal no-overwrite). Empty payloads are
+    refused. Discovery used to skip save when IV was not passed on the poller path;
+    the auction UPDATE alone also silently no-oped when the row was not yet written.
     """
     if not shocks_usable(shocks):
         return
@@ -391,7 +430,7 @@ def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None)
         shocks_json = json.dumps(strikes)
 
         with _DB_LOCK, _get_db_conn() as conn:
-            conn.execute("""
+            cur = conn.execute("""
                 UPDATE market_auctions_history
                 SET straddle_shock_pct = COALESCE(?, straddle_shock_pct),
                     atm_straddle_prev = COALESCE(?, atm_straddle_prev),
@@ -400,6 +439,15 @@ def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None)
                     updated_at = ?
                 WHERE trade_date = ? AND symbol = ?
             """, (straddle_shock, straddle_prev, straddle_proj, shocks_json, now_iso, t_date, sym))
+            if cur.rowcount == 0:
+                # Auction row not sealed yet (attach raced ahead of save_pre_market_state).
+                conn.execute("""
+                    INSERT INTO market_auctions_history (
+                        trade_date, symbol, is_discovered, straddle_shock_pct,
+                        atm_straddle_prev, atm_straddle_projected, option_shocks_json,
+                        updated_at, gap_fill_status
+                    ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'UNFILLED')
+                """, (t_date, sym, straddle_shock, straddle_prev, straddle_proj, shocks_json, now_iso))
             conn.commit()
 
         with _CACHE_LOCK:
@@ -410,6 +458,8 @@ def save_option_shocks(symbol: str, shocks: dict, trade_date: str | None = None)
                 cached["atm_straddle_projected"] = straddle_proj
                 cached["projected_strikes"] = strikes
                 cached["shocks_sealed"] = True
+
+        write_option_shocks_journal(sym, shocks, trade_date=t_date)
     except Exception as e:
         log.debug(f"Failed to save option shocks for {symbol}: {e}")
 
@@ -1143,7 +1193,12 @@ def get_pre_market_state(
         if gap_fill_to_persist is not None:
             update_gap_fill_status(symbol.upper(), gap_fill_to_persist, today_str)
         # Cache can lose the matrix after an LTP→open upgrade; restore the sealed seal.
-        return apply_sealed_shocks(discovered_cached, today_str)
+        # If the first discovery poll had no published IV yet, keep trying on later polls
+        # so the matrix is sealed without waiting for a cockpit HTTP hit.
+        apply_sealed_shocks(discovered_cached, today_str)
+        if not shocks_usable(discovered_cached):
+            attach_pre_market_shocks(discovered_cached)
+        return discovered_cached
     if fresh_cached is not None:
         return _apply_missed_open(fresh_cached, symbol, now_ist)
 
@@ -1674,14 +1729,27 @@ def attach_pre_market_shocks(state: dict, contracts_df: Any = None, dte_days: fl
     """Black-76 ATM-band shocks onto a discovered pre-open state. No network.
 
     First usable seal wins and is frozen for the session — a mid-day IV miss must not
-    blank the card. Missing IV or DTE falls back to the sealed auction row. A 3-day or
-    14% stand-in is not a shock.
+    blank the card. The discovery poller calls this without IV; resolve ATM IV + DTE
+    from the published chain/pickle so the matrix is sealed without waiting for a
+    cockpit HTTP poll. A 3-day or 14% stand-in is not a shock.
     """
     if not state or not state.get("is_discovered"):
         return state
     apply_sealed_shocks(state)
     if shocks_usable(state):
         return state
+    sym = str(state.get("symbol") or "NIFTY")
+    pub = None
+    if contracts_df is None or dte_days is None or atm_iv is None:
+        pub = _published_dash(sym)
+    if contracts_df is None and pub is not None:
+        contracts_df = getattr(pub, "contracts", None)
+    if dte_days is None or atm_iv is None:
+        resolved_iv, resolved_dte = _iv_dte_from_dash(pub)
+        if atm_iv is None:
+            atm_iv = resolved_iv
+        if dte_days is None:
+            dte_days = resolved_dte
     if dte_days is None or atm_iv is None:
         return state
     try:
@@ -1693,14 +1761,12 @@ def attach_pre_market_shocks(state: dict, contracts_df: Any = None, dte_days: fl
     prev = float(state.get("prev_close") or 0.0)
     if disc <= 0 or prev <= 0:
         return state
-    if contracts_df is None:
-        contracts_df = _contracts_from_published(state.get("symbol") or "NIFTY")
     try:
         shocks = calculate_pre_market_option_shocks(
             discovered_spot=disc,
             prev_close=prev,
             contracts_df=contracts_df,
-            symbol=str(state.get("symbol") or "NIFTY"),
+            symbol=sym,
             dte_days=dte_days,
             atm_iv=atm_iv,
         )
@@ -1711,20 +1777,21 @@ def attach_pre_market_shocks(state: dict, contracts_df: Any = None, dte_days: fl
         state["straddle_shock_pct"] = shocks.get("straddle_shock_pct")
         state["projected_strikes"] = list(shocks.get("projected_strikes") or [])
         state["shocks_sealed"] = True
-        save_option_shocks(str(state.get("symbol") or "NIFTY"), shocks, trade_date=state.get("date"))
+        save_option_shocks(sym, shocks, trade_date=state.get("date"))
     except Exception as exc:
         log.debug("pre-market shocks failed: %s", exc)
         apply_sealed_shocks(state)
     return state
 
 
-def _contracts_from_published(symbol: str):
+def _published_dash(symbol: str):
+    """In-memory chain publisher first, ingest pickle second. No network."""
     try:
         from app.live_fetcher import latest as chain_latest
         pub = chain_latest(symbol, "current_week") or chain_latest(symbol)
         dash = pub.get("data") if pub else None
         if dash is not None:
-            return getattr(dash, "contracts", None)
+            return dash
     except Exception:
         pass
     try:
@@ -1733,11 +1800,49 @@ def _contracts_from_published(symbol: str):
         if p.exists():
             with open(p, "rb") as f:
                 wrap = pickle.load(f)
-            dash = wrap.get("data") if isinstance(wrap, dict) else wrap
-            return getattr(dash, "contracts", None)
+            return wrap.get("data") if isinstance(wrap, dict) else wrap
     except Exception:
         pass
     return None
+
+
+def _iv_dte_from_dash(dash: Any) -> tuple[float | None, float | None]:
+    """ATM IV (decimal) and DTE from a published dash. No inventing."""
+    if dash is None:
+        return None, None
+    atm_iv = None
+    dte_days = None
+    try:
+        lv = getattr(dash, "levels", None)
+        raw_iv = getattr(lv, "atm_iv", None) if lv is not None else None
+        if raw_iv is not None and float(raw_iv) > 0.01:
+            atm_iv = float(raw_iv)
+    except (TypeError, ValueError):
+        atm_iv = None
+    try:
+        raw_dte = getattr(dash, "dte_now", None)
+        if raw_dte is not None and float(raw_dte) >= 0:
+            dte_days = float(raw_dte)
+    except (TypeError, ValueError):
+        dte_days = None
+    if dte_days is None:
+        try:
+            expiries = getattr(dash, "expiries", None) or []
+            if expiries:
+                near = expiries[0]
+                exp_date = near.date() if hasattr(near, "date") else near
+                today = datetime.now(IST).date()
+                diff = (exp_date - today).days
+                if diff >= 0:
+                    dte_days = float(diff)
+        except Exception:
+            dte_days = None
+    return atm_iv, dte_days
+
+
+def _contracts_from_published(symbol: str):
+    dash = _published_dash(symbol)
+    return getattr(dash, "contracts", None) if dash is not None else None
 
 
 def _published_book(symbol: str, now_ist: datetime) -> dict | None:
@@ -2334,10 +2439,8 @@ def calculate_pre_market_option_shocks(
         "straddle_shock_pct": straddle_shock_pct,
         "narrative": narrative,
     }
-    try:
-        save_option_shocks(symbol, res)
-    except Exception as e:
-        log.debug(f"Failed to persist option shocks: {e}")
+    # Persistence is the caller's job (attach_pre_market_shocks / commentary) so a
+    # historical replay cannot seal today's auction row by accident.
     return res
 
 

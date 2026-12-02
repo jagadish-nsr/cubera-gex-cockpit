@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from analytics.go_desk import (
     FIRE_MIN,
     SCOUT_MIN,
@@ -21,12 +23,33 @@ from analytics.go_desk import (
     is_continuation_key,
     nudge_strike_for_delta,
     rank_feed,
+    sentinel_side_from_bias,
     sides_conflict,
     sides_same,
     state_from_score,
     working_fire_advisory,
 )
 from structures.suggest import CandidateStructure
+
+
+@pytest.fixture(autouse=True)
+def _no_live_type_suspend(monkeypatch):
+    """Isolate from live sentinel.db rolling suspend / tape gaps during unit tests."""
+    monkeypatch.setattr(
+        "sentinel.engine.efficiency.is_signal_type_suspended",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        "sentinel.engine.efficiency.session_tape_completeness",
+        lambda **k: {
+            "lookback_days": 10,
+            "expected_weekdays": [],
+            "present_days": [],
+            "missing_weekdays": [],
+            "thin_days": [],
+            "complete": True,
+        },
+    )
 
 
 def _levels(spot=25400.0, cw=25600.0, pw=25200.0, flip=25350.0, magnet=25400.0):
@@ -384,6 +407,66 @@ def test_sentinel_spot_targets_helper_is_hand_checkable():
     assert ce["spot_sl"] == 25150.0
     empty = sentinel_spot_targets(side="CE", entry=0.0, spot=0.0, t1_pts=50.0)
     assert empty == {}
+
+
+def test_sentinel_side_from_bias_not_type_substring():
+    """EXHAUSTION_DOWN is LONG → CE; substring 'BULL' must not be required."""
+    assert sentinel_side_from_bias(bias="LONG", sentinel_type="EXHAUSTION_DOWN") == "CE"
+    assert sentinel_side_from_bias(bias="SHORT", sentinel_type="EXHAUSTION_UP") == "PE"
+    assert sentinel_side_from_bias(sentinel_type="EXHAUSTION_DOWN") == "CE"
+    assert sentinel_side_from_bias(category="BEARISH", sentinel_type="ABSORPTION_BEAR") == "PE"
+    assert sentinel_side_from_bias(sentinel_type="UNKNOWN_PRINT") is None
+
+
+def test_sentinel_led_exhaustion_down_stages_ce_not_pe():
+    d = build_directional_decision(
+        symbol="NIFTY",
+        lot_size=65,
+        strike_step=50,
+        levels=_levels(spot=25400, cw=25600, pw=25200, flip=25350, magnet=25400),
+        trade_ideas=[],
+        sentinel_score=82,
+        sentinel_type="EXHAUSTION_DOWN",
+        sentinel_bias="LONG",
+        sentinel_category="BULLISH",
+        cvd_aligned=True,
+        above_vwap=True,
+        breadth_aligned=True,
+        target_confluence=60,
+        oi_ts="2026-12-02T10:00:00+05:30",
+        chain_ok=True,
+        chain_ltp=80.0,
+        sentinel_entry=25400.0,
+        sentinel_target_1_pts=60.0,
+        sentinel_invalidation=25350.0,
+    )
+    assert d.contracts and d.contracts[0].opt_type == "CE"
+    assert d.targets.get("spot_t1") == 25460.0  # LONG: entry + 60
+
+
+def test_suspended_type_demotes_fire_to_scout(monkeypatch):
+    monkeypatch.setattr(
+        "sentinel.engine.efficiency.is_signal_type_suspended",
+        lambda typ, *a, **k: str(typ).upper() == "CONTINUATION_BULL",
+    )
+    d = build_directional_decision(
+        symbol="NIFTY",
+        lot_size=65,
+        strike_step=50,
+        levels=_levels(spot=25650, cw=25600, pw=25200, flip=25400, magnet=25450),
+        trade_ideas=[_idea(82)],
+        sentinel_score=90,
+        sentinel_type="CONTINUATION_BULL",
+        cvd_aligned=True,
+        above_vwap=True,
+        breadth_aligned=True,
+        target_confluence=70,
+        oi_ts="2026-12-02T10:00:00+05:30",
+        chain_ok=True,
+        confirming_types=["ABSORPTION_BULL"],
+    )
+    assert d.state == "SCOUT"
+    assert "sentinel_type_suspended" in d.soft_flags
 
 
 def test_sentinel_led_stays_scout_without_premium():
