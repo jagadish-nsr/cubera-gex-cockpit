@@ -240,11 +240,14 @@ prod = Path(os.environ["PROD_DIR"])
 (prod / "logs").mkdir(parents=True, exist_ok=True)
 ingest_log = open(prod / "logs" / "ingest.log", "a")
 serve_log = open(prod / "logs" / "prod.log", "a")
+ingest_env = os.environ.copy()
+ingest_env["CUBERA_DHAN_CHAIN_OWNER"] = "1"
 ingest = subprocess.Popen(
     ["python3", "scripts/run_ingest.py"],
     cwd=prod,
     stdout=ingest_log,
     stderr=subprocess.STDOUT,
+    env=ingest_env,
     start_new_session=True,
 )
 env = os.environ.copy()

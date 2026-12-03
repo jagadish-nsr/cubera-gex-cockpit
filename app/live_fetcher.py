@@ -387,9 +387,32 @@ def _persist_session_close(symbol: str, data) -> None:
             getattr(lv, "put_wall", None),
             src,
         )
+        # Auction discovery holds the prior cash close. WS ticks sometimes write a
+        # different prev_close into the snapshot (3-Dec Sensex 83,548 vs 83,630).
+        prev_close = None
+        if session_day:
+            try:
+                import sqlite3
+                from pathlib import Path
+                db = Path(__file__).resolve().parents[1] / "data" / "journal" / "market_snapshot.db"
+                if db.is_file():
+                    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                    try:
+                        row = con.execute(
+                            "SELECT prev_close FROM market_auctions_history "
+                            "WHERE trade_date = ? AND symbol = ?",
+                            (session_day, str(symbol).upper()),
+                        ).fetchone()
+                        if row and row[0] is not None and float(row[0]) > 0:
+                            prev_close = float(row[0])
+                    finally:
+                        con.close()
+            except Exception:
+                prev_close = None
         save_snapshot(
             symbol,
             spot=getattr(lv, "spot", None),
+            prev_close=prev_close,
             call_wall=call_wall,
             put_wall=put_wall,
             gamma_flip=getattr(lv, "flip", None),

@@ -69,7 +69,10 @@ SAME_SIDE_COOLDOWN_MIN = 90
 
 # Opposite FIRE may flatten a dead never-armed open instead of protecting it.
 ROTATE_MIN_AGE_MIN = 30
+ROTATE_MIN_HOLD_MIN = 5        # underwater/MAE alone cannot yield before this age
 ROTATE_MAE_PCT = 0.15          # mae ≥15% of entry abs, or underwater (pnl < 0)
+ROTATE_MAX_PER_SYMBOL_DAY = 2  # 3-Dec Sensex: 9 rotates churned iceberg fades
+ROTATE_COOLDOWN_MIN = 20       # no second rotate on the same index inside this window
 
 
 def _parse_ist(ts: Any) -> datetime | None:
@@ -1146,7 +1149,8 @@ def open_is_yieldable(row: dict[str, Any], *, now: datetime | None = None) -> bo
     """True when an OPEN never-armed directional should yield to an opposite FIRE.
 
     2-Dec gap 4: opposite FIREs were skipped while a dead PE open kept bleeding.
-    Yield when age ≥30m or MAE ≥15% of entry, or mark is already underwater.
+    Yield when age ≥30m, or (age ≥5m and MAE ≥15% / underwater). A brand-new
+    mark must not rotate every minute (3-Dec Sensex iceberg thrash).
     """
     if not row or bool(row.get("trail_armed")):
         return False
@@ -1158,6 +1162,9 @@ def open_is_yieldable(row: dict[str, Any], *, now: datetime | None = None) -> bo
     age = _open_age_minutes(row.get("opened_at"), now)
     if age is not None and age >= ROTATE_MIN_AGE_MIN:
         return True
+    # Underwater / MAE yield needs a short hold so opposite FIRE cannot thrash.
+    if age is not None and age < ROTATE_MIN_HOLD_MIN:
+        return False
     entry_abs = abs(entry)
     mae = float(row.get("mae") or 0)
     if entry_abs > 0 and mae >= entry_abs * ROTATE_MAE_PCT:
@@ -1166,6 +1173,46 @@ def open_is_yieldable(row: dict[str, Any], *, now: datetime | None = None) -> bo
     if mark is not None and (entry - float(mark)) < 0:
         return True
     return False
+
+
+def rotate_budget(
+    symbol: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Whether another ROTATE_STOP is allowed on this index today.
+
+    Returns ``{"ok": True}`` or ``{"ok": False, "reason": ..., ...}``.
+    """
+    sym = str(symbol or "").upper()
+    if not sym:
+        return {"ok": True}
+    ist = timezone(timedelta(hours=5, minutes=30))
+    when = (now or datetime.now(ist)).astimezone(ist)
+    rotates = [
+        r for r in list_closed_today(sym, now=when)
+        if str(r.get("exit_reason") or "") == "ROTATE_STOP"
+    ]
+    if len(rotates) >= ROTATE_MAX_PER_SYMBOL_DAY:
+        return {
+            "ok": False,
+            "reason": "rotate_cap",
+            "count": len(rotates),
+            "max": ROTATE_MAX_PER_SYMBOL_DAY,
+        }
+    if rotates:
+        last = _parse_ist(rotates[0].get("closed_at"))
+        if last is not None:
+            age_min = (when - last).total_seconds() / 60.0
+            if 0 <= age_min < ROTATE_COOLDOWN_MIN:
+                return {
+                    "ok": False,
+                    "reason": "rotate_cooldown",
+                    "age_min": round(age_min, 1),
+                    "cooldown_min": ROTATE_COOLDOWN_MIN,
+                    "last_closed_at": rotates[0].get("closed_at"),
+                }
+    return {"ok": True, "count": len(rotates)}
 
 
 def same_side_cooldown_hit(

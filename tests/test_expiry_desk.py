@@ -339,3 +339,30 @@ def test_verdict_primary_is_location_before_cross(desk):
     assert out.get("cross_score") is None
     assert out["verdict_primary"] == "location"
     assert out["location_score"] == 40
+
+
+def test_note_point_carries_forward_premiums(desk):
+    """A thin poll without premiums must not open a desk hole when a prior print exists."""
+    day = "2026-12-01"
+    chain = [
+        {"strike": 24550, "call_ltp": 100.0, "put_ltp": 90.0, "call_oi": 1000, "put_oi": 400},
+    ]
+    desk._note_point("NIFTY", day, "13:50:10", 24550.0, 24520.0, chain)
+    desk._note_point("NIFTY", day, "13:50:40", 24550.0, 24570.0, [{"strike": 24550}])
+    pts = desk._load("NIFTY", day)["points"]
+    assert "13:50:40" in pts
+    assert pts["13:50:40"]["call_ltp"] == 100.0
+    assert pts["13:50:40"]["put_ltp"] == 90.0
+    assert pts["13:50:40"]["spot"] == 24570.0
+
+
+def test_desk_with_book_merges_concurrent_points(desk):
+    """Two writers under _with_book keep each other's points (file-flock path)."""
+    day = "2026-12-01"
+    chain = [
+        {"strike": 24550, "call_ltp": 100.0, "put_ltp": 90.0, "call_oi": 1000, "put_oi": 400},
+    ]
+    desk._note_point("NIFTY", day, "13:50:10", 24550.0, 24520.0, chain)
+    desk._note_point("NIFTY", day, "13:50:40", 24550.0, 24570.0, chain)
+    pts = desk._load("NIFTY", day)["points"]
+    assert "13:50:10" in pts and "13:50:40" in pts

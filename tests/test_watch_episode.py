@@ -301,6 +301,11 @@ def test_session_end_sweep_expires_a_watch_nobody_evaluated(tmp_path, monkeypatc
     """27 Nov: an ACTIVE Sensex watch was still open after the session."""
     import analytics.watch_episode as we
     monkeypatch.setattr(we, "_WATCH_SESSION_END_DATE", None)
+    # Keep the settle above the kill so this case is EXPIRED, not INVALIDATED.
+    monkeypatch.setattr(
+        we, "_spot_for_session_expire",
+        lambda symbol, *, day, fallback: float(fallback or 83900),
+    )
     now = datetime(2026, 11, 27, 12, 51, tzinfo=IST)
     ep = _open_call(tmp_path, monkeypatch, now)
     assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 20, tzinfo=IST)) == 0
@@ -311,6 +316,37 @@ def test_session_end_sweep_expires_a_watch_nobody_evaluated(tmp_path, monkeypatc
     assert on_disk["status"] == "EXPIRED"
     assert on_disk["resolved_at"] == "2026-11-27 15:30:00 IST"
     assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 50, tzinfo=IST)) == 0
+
+
+def test_session_end_sweep_uses_settlement_not_entry_spot(tmp_path, monkeypatch):
+    """3-Dec: expired puts stamped resolve_spot = entry. Prefer settlement."""
+    import analytics.watch_episode as we
+    monkeypatch.setattr(we, "_journal_path", lambda: tmp_path)
+    monkeypatch.setattr(we, "_WATCH_SESSION_END_DATE", None)
+    monkeypatch.setattr(
+        we,
+        "_spot_for_session_expire",
+        lambda symbol, *, day, fallback: 63275.7,
+    )
+    now = datetime(2026, 12, 3, 13, 29, tzinfo=IST)
+    ep = open_watch_episode(
+        symbol="BANKNIFTY",
+        side="PUT",
+        stance="PUT WATCH",
+        spot=63193.35,
+        now_ist=now,
+        kill_text="Price gets back through ₹63,585",
+        stretch={"next_map_strike": 63043.3, "last_wall": 63200, "strike_step": 100},
+        strike_step=100,
+        zone="BELOW_MAGNET",
+        source="ALERT_TAPE",
+    )
+    assert ep is not None
+    assert we.expire_active_at_session_end(now=datetime(2026, 12, 3, 15, 41, tzinfo=IST)) == 1
+    on_disk = json.loads((tmp_path / f"{ep.episode_id}.json").read_text())
+    assert on_disk["status"] == "EXPIRED"
+    assert on_disk["resolve_spot"] == 63275.7
+    assert on_disk["resolve_spot"] != on_disk["spot"]
 
 
 def test_unresolved_watch_expires_three_hours_after_trigger(tmp_path, monkeypatch):

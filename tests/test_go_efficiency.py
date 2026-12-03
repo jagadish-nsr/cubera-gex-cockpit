@@ -703,6 +703,65 @@ def test_rotate_stop_excluded_from_same_side_cooldown():
     ) is None
 
 
+def test_rotate_budget_caps_and_cools_after_rotate():
+    """3-Dec Sensex: iceberg fades rotated nine times — cap at 2/day + 20m cool-off."""
+    from datetime import datetime, timezone, timedelta
+    from data.journal import go_efficiency as go_eff
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    t0 = datetime(2026, 12, 3, 9, 30, tzinfo=ist)
+
+    def _stage_and_rotate(i: int, when: datetime) -> None:
+        decision = {
+            "id": f"d_rot_cap_{i}",
+            "symbol": "SENSEX",
+            "mode": "directional",
+            "state": "FIRE",
+            "score": 80,
+            "strategy_key": "ICEBERG_FADE",
+            "contracts": [{"action": "BUY", "opt_type": "PE", "strike": 84000, "ltp": 100}],
+            "context": {"spot": 84100, "lot_size": 20},
+            "risk": {"credit_or_debit": -100},
+        }
+        go_eff.record_event("STAGE", decision, trade_id=f"pt_rot_cap_{i}")
+        go_eff.close_open(
+            f"d_rot_cap_{i}",
+            status="CLOSED",
+            exit_premium=-90.0,
+            exit_reason="ROTATE_STOP",
+            closed_at=when.isoformat(timespec="seconds"),
+        )
+
+    assert go_eff.rotate_budget("SENSEX", now=t0)["ok"] is True
+    _stage_and_rotate(1, t0)
+    cool = go_eff.rotate_budget("SENSEX", now=t0 + timedelta(minutes=5))
+    assert cool["ok"] is False and cool["reason"] == "rotate_cooldown"
+    assert go_eff.rotate_budget("SENSEX", now=t0 + timedelta(minutes=25))["ok"] is True
+    _stage_and_rotate(2, t0 + timedelta(minutes=25))
+    capped = go_eff.rotate_budget("SENSEX", now=t0 + timedelta(minutes=50))
+    assert capped["ok"] is False and capped["reason"] == "rotate_cap"
+
+
+def test_open_is_yieldable_needs_hold_before_underwater_rotate():
+    """Underwater alone must not yield a brand-new open (3-Dec 1-minute thrash)."""
+    from datetime import datetime, timezone, timedelta
+    from data.journal.go_efficiency import open_is_yieldable
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    opened = datetime(2026, 12, 3, 9, 40, tzinfo=ist)
+    row = {
+        "mode": "directional",
+        "trail_armed": False,
+        "entry_premium": -100.0,
+        "mark_premium": -80.0,  # underwater for long debit
+        "mae": 0.0,
+        "opened_at": opened.isoformat(timespec="seconds"),
+    }
+    assert open_is_yieldable(row, now=opened + timedelta(minutes=2)) is False
+    assert open_is_yieldable(row, now=opened + timedelta(minutes=6)) is True
+    assert open_is_yieldable(row, now=opened + timedelta(minutes=35)) is True
+
+
 def test_recommendations_expire_active_at_session_end(tmp_path, monkeypatch):
     """25-Nov: ACTIVE recs must expire after F&O close (15:40 IST), once per day."""
     from datetime import datetime, timezone, timedelta

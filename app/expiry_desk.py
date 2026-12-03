@@ -73,34 +73,102 @@ def _stamp(dt: datetime) -> str:
     return dt.strftime("%H:%M:%S")
 
 
-def _load(symbol: str, day: str) -> dict:
-    key = _key(symbol)
-    with _LOCK:
-        cur = _STORE.get(key)
-        if cur and cur.get("date") == day:
-            return cur
-        path = _ROOT / f"{key}.json"
-        fresh = {"date": day, "freeze": None, "points": {}}
-        if path.exists():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if raw.get("date") == day:
-                    fresh = raw
-            except (OSError, json.JSONDecodeError):
-                fresh = {"date": day, "freeze": None, "points": {}}
-        _STORE[key] = fresh
+def _flock_desk(lock_file) -> bool:
+    """Best-effort exclusive flock (no-op when unavailable)."""
+    try:
+        import fcntl
+
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        return True
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def _read_book_unlocked(path: Path, day: str) -> dict:
+    fresh = {"date": day, "freeze": None, "points": {}}
+    if not path.exists():
         return fresh
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw.get("date") == day:
+            return raw
+    except (OSError, json.JSONDecodeError):
+        pass
+    return fresh
+
+
+def _write_book_unlocked(path: Path, book: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(book), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _with_book(symbol: str, day: str, fn):
+    """Load → ``fn(book)`` → save under thread lock + per-symbol file flock.
+
+    Headless capture and the cockpit both mutate the desk JSON; without a file
+    flock concurrent writers can clobber each other's points/cross.
+    ``fn`` may mutate ``book`` in place and optionally return a value.
+    """
+    key = _key(symbol)
+    path = _ROOT / f"{key}.json"
+    lock_path = _ROOT / f".{key}.desk.lock"
+    _ROOT.mkdir(parents=True, exist_ok=True)
+    with _LOCK:
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            _flock_desk(lock_file)
+            book = _read_book_unlocked(path, day)
+            out = fn(book)
+            _write_book_unlocked(path, book)
+            _STORE[key] = book
+            return book if out is None else out
+
+
+def _load(symbol: str, day: str) -> dict:
+    """Fresh on-disk book for ``day`` (under flock). Updates the in-process cache."""
+    key = _key(symbol)
+    path = _ROOT / f"{key}.json"
+    lock_path = _ROOT / f".{key}.desk.lock"
+    _ROOT.mkdir(parents=True, exist_ok=True)
+    with _LOCK:
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            _flock_desk(lock_file)
+            book = _read_book_unlocked(path, day)
+            _STORE[key] = book
+            return book
 
 
 def _save(symbol: str) -> None:
+    """Persist the cached book under flock. Prefer ``_with_book`` for mutations."""
     key = _key(symbol)
     book = _STORE.get(key)
     if not book:
         return
+    day = str(book.get("date") or "")
+    if not day:
+        return
+    path = _ROOT / f"{key}.json"
+    lock_path = _ROOT / f".{key}.desk.lock"
     try:
         _ROOT.mkdir(parents=True, exist_ok=True)
-        path = _ROOT / f"{key}.json"
-        path.write_text(json.dumps(book), encoding="utf-8")
+        with _LOCK:
+            with lock_path.open("a+", encoding="utf-8") as lock_file:
+                _flock_desk(lock_file)
+                # Re-merge points from disk so a concurrent writer is not clobbered
+                # when a legacy caller still does load→mutate→_save.
+                disk = _read_book_unlocked(path, day)
+                if disk.get("points") or book.get("points"):
+                    merged_pts = dict(disk.get("points") or {})
+                    merged_pts.update(book.get("points") or {})
+                    book = dict(book)
+                    book["points"] = merged_pts
+                    if disk.get("freeze") and not book.get("freeze"):
+                        book["freeze"] = disk["freeze"]
+                    if disk.get("cross") and not book.get("cross"):
+                        book["cross"] = disk["cross"]
+                _write_book_unlocked(path, book)
+                _STORE[key] = book
     except OSError:
         return
 
@@ -154,60 +222,88 @@ def freeze_now(symbol: str, oi_strikes, spot: float, magnet: float, now=None) ->
     if not expiry_session(symbol, dt):
         raise NotExpiryError("not_expiry")
     day = dt.strftime("%Y-%m-%d")
-    book = _load(symbol, day)
     anchors = pick_anchors(oi_strikes, float(spot or 0), float(magnet or 0) if magnet else None)
-    book["freeze"] = {
-        "atm": anchors.get("atm"),
-        "magnet": anchors.get("magnet"),
-        "parity": parity_strike(oi_strikes, float(spot or 0)),
-        "manual": True,
-        "hhmm": _hhmm(dt),
-    }
-    _save(symbol)
-    return dict(book["freeze"])
+    parity = parity_strike(oi_strikes, float(spot or 0))
+
+    def mut(book):
+        book["freeze"] = {
+            "atm": anchors.get("atm"),
+            "magnet": anchors.get("magnet"),
+            "parity": parity,
+            "manual": True,
+            "hhmm": _hhmm(dt),
+        }
+        return dict(book["freeze"])
+
+    return _with_book(symbol, day, mut)
 
 
 def _ensure_freeze(symbol: str, oi_strikes, spot: float, magnet: float, dt: datetime) -> dict | None:
     day = dt.strftime("%Y-%m-%d")
-    book = _load(symbol, day)
-    if book.get("freeze"):
-        return book["freeze"]
     if _mins(dt) < 13 * 60 + 45:
-        return None
+        book = _load(symbol, day)
+        return book.get("freeze")
     anchors = pick_anchors(oi_strikes, float(spot or 0), float(magnet or 0) if magnet else None)
-    book["freeze"] = {
-        "atm": anchors.get("atm"),
-        "magnet": anchors.get("magnet"),
-        "parity": parity_strike(oi_strikes, float(spot or 0)),
-        "manual": False,
-        "hhmm": "13:45",
-    }
-    _save(symbol)
-    return book["freeze"]
+    parity = parity_strike(oi_strikes, float(spot or 0))
+
+    def mut(book):
+        if book.get("freeze"):
+            return book["freeze"]
+        book["freeze"] = {
+            "atm": anchors.get("atm"),
+            "magnet": anchors.get("magnet"),
+            "parity": parity,
+            "manual": False,
+            "hhmm": "13:45",
+        }
+        return book["freeze"]
+
+    return _with_book(symbol, day, mut)
 
 
 def _note_point(symbol: str, day: str, stamp: str, strike: float, spot: float, oi_strikes) -> None:
     call, put, coi, poi = _premiums(oi_strikes, strike)
-    if call is None or put is None or not spot:
+    if not spot:
         return
     ahead_up = next_strike(oi_strikes, float(strike), "up")
     ahead_dn = next_strike(oi_strikes, float(strike), "down")
     _, _, up_c, _ = _premiums(oi_strikes, ahead_up) if ahead_up is not None else (None, None, None, None)
     _, _, _, dn_p = _premiums(oi_strikes, ahead_dn) if ahead_dn is not None else (None, None, None, None)
-    book = _load(symbol, day)
-    pts = book.setdefault("points", {})
-    pts[stamp] = {
-        "spot": float(spot),
-        "call_ltp": float(call),
-        "put_ltp": float(put),
-        "call_oi": None if coi is None else float(coi),
-        "put_oi": None if poi is None else float(poi),
-        "ahead_up": None if ahead_up is None else float(ahead_up),
-        "ahead_dn": None if ahead_dn is None else float(ahead_dn),
-        "ahead_up_call_oi": None if up_c is None else float(up_c),
-        "ahead_dn_put_oi": None if dn_p is None else float(dn_p),
-    }
-    _save(symbol)
+
+    def mut(book):
+        nonlocal call, put, coi, poi
+        pts = book.setdefault("points", {})
+        # Thin polls must not open desk holes — carry last premiums under the flock.
+        if call is None or put is None:
+            if not pts:
+                return False
+            from app.blast_study import _mins as _m
+            last_key = max(pts, key=lambda t: _m(t))
+            prior = pts.get(last_key) or {}
+            if call is None:
+                call = prior.get("call_ltp")
+            if put is None:
+                put = prior.get("put_ltp")
+            if coi is None:
+                coi = prior.get("call_oi")
+            if poi is None:
+                poi = prior.get("put_oi")
+            if call is None or put is None:
+                return False
+        pts[stamp] = {
+            "spot": float(spot),
+            "call_ltp": float(call),
+            "put_ltp": float(put),
+            "call_oi": None if coi is None else float(coi),
+            "put_oi": None if poi is None else float(poi),
+            "ahead_up": None if ahead_up is None else float(ahead_up),
+            "ahead_dn": None if ahead_dn is None else float(ahead_dn),
+            "ahead_up_call_oi": None if up_c is None else float(up_c),
+            "ahead_dn_put_oi": None if dn_p is None else float(dn_p),
+        }
+        return True
+
+    _with_book(symbol, day, mut)
 
 
 def _disp_series(points: dict, k: float) -> tuple[list[tuple[str, float]], str]:
@@ -663,9 +759,12 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
         blast["cross_basis"] = cross.get("basis")
         graded = _grade_cross(points, cross, k, oi, step) if cross.get("confirmed") else None
         if graded:
-            book = _load(symbol, day)
-            book["cross"] = {**graded, "poll": _stamp(dt)}
-            _save(symbol)
+            cross_row = {**graded, "poll": _stamp(dt)}
+
+            def _mut_cross(book):
+                book["cross"] = cross_row
+
+            _with_book(symbol, day, _mut_cross)
             blast["cross_state"] = "confirmed"
             blast["cross_grade"] = graded["grade"]
             blast["cross_score"] = graded["score"]

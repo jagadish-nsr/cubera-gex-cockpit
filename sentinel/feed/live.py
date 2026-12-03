@@ -39,6 +39,10 @@ _LOCK = threading.Lock()
 # Tape completeness: a hole ≥ this many minutes forces a broker resync (rate-limited).
 _GAP_RESYNC_MINUTES = 3
 _GAP_RESYNC_COOLDOWN_SEC = 180.0
+# Mid-session holes while the tip is live (3-Dec Sensex: 18 gaps of 2–3 min with
+# fresh ticks). Heal those on a longer cooldown so we do not reset a live tip.
+_INTERNAL_GAP_RESYNC_MINUTES = 2
+_INTERNAL_GAP_COOLDOWN_SEC = 600.0
 # Fresh ticks plus a live aggregator own the tip. A history lag of a few
 # minutes (Sensex 1 Dec: tick_age=0, trailing_gap=3, 34 resyncs) must not
 # reset that aggregator. A much larger lag means the writer itself is stuck.
@@ -789,32 +793,56 @@ class LiveSentinelManager:
                 session_only=True, _auto_populate=False,
             )
             trail_gap = trailing_1m_gap_minutes(bars, now_ist=now_ist) if bars else 0
+            # Internal holes only — do not fold trailing lag into this (that is trail_gap).
+            internal_gap = largest_1m_gap_minutes(bars) if bars else 0
             ticks_fresh = last_tick > 0 and silent_sec < _TICK_SILENCE_SEC
             aggregator_live = instrument_id in self._aggregators
+            need_trail = (
+                silent_sec >= _TICK_SILENCE_SEC or trail_gap >= _GAP_RESYNC_MINUTES
+            )
+            need_internal = internal_gap >= _INTERNAL_GAP_RESYNC_MINUTES
             # Boot with today's bars already on disk but no tick yet this process:
             # trailing_gap heals the prod-style hard stop. Cold start (no bars)
             # waits for the normal session sync — do not spam.
             # A live aggregator with fresh ticks owns the tip. Resetting it
-            # because history lags a few minutes loops (Sensex 1 Dec).
+            # because history lags a few minutes loops (Sensex 1 Dec). Still
+            # allow an internal-hole fill when the tip is live (3-Dec Sensex).
             if (
                 ticks_fresh
                 and aggregator_live
                 and trail_gap < _GAP_RESYNC_STUCK_MINUTES
+                and not need_internal
             ):
                 continue
-            if silent_sec >= _TICK_SILENCE_SEC or trail_gap >= _GAP_RESYNC_MINUTES:
+            if need_trail or need_internal:
                 log.warning(
-                    "Sentinel silence/gap on %s: tick_age=%.0fs trailing_gap=%dm — scheduling resync",
-                    instrument_id, silent_sec, trail_gap,
+                    "Sentinel silence/gap on %s: tick_age=%.0fs trailing_gap=%dm "
+                    "internal_gap=%dm — scheduling resync",
+                    instrument_id, silent_sec, trail_gap, internal_gap,
                 )
-                self._schedule_gap_resync(instrument_id, symbol)
+                self._schedule_gap_resync(
+                    instrument_id,
+                    symbol,
+                    cooldown_s=(
+                        _INTERNAL_GAP_COOLDOWN_SEC
+                        if (need_internal and not need_trail)
+                        else _GAP_RESYNC_COOLDOWN_SEC
+                    ),
+                )
 
-    def _schedule_gap_resync(self, instrument_id: str, symbol: str) -> None:
+    def _schedule_gap_resync(
+        self,
+        instrument_id: str,
+        symbol: str,
+        *,
+        cooldown_s: float | None = None,
+    ) -> None:
         """Force a live session sync after a detected 1m tape hole (rate-limited)."""
         now = time.time()
+        cool = float(_GAP_RESYNC_COOLDOWN_SEC if cooldown_s is None else cooldown_s)
         with _LOCK:
             last = self._gap_resync_at.get(instrument_id, 0.0)
-            if (now - last) < _GAP_RESYNC_COOLDOWN_SEC:
+            if (now - last) < cool:
                 return
             self._gap_resync_at[instrument_id] = now
         try:

@@ -3156,6 +3156,33 @@ def _with_stage_timing(payload, stages: dict[str, float], status_code: int = 200
     )
 
 
+# 3-Dec: /api/cockpit-data logged 586 slow responses. Tabs poll faster than the
+# build; share one payload for a short TTL and single-flight concurrent builds.
+_COCKPIT_DATA_TTL_S = 2.0
+_COCKPIT_DATA_CACHE: Dict[tuple, tuple] = {}  # key -> (expires_at, payload)
+_COCKPIT_DATA_LOCK = threading.RLock()
+_COCKPIT_DATA_INFLIGHT: Dict[tuple, threading.Event] = {}
+
+
+def _cockpit_data_cached(sym: str, win: str) -> Optional[dict]:
+    key = (sym, win)
+    with _COCKPIT_DATA_LOCK:
+        hit = _COCKPIT_DATA_CACHE.get(key)
+        if hit and hit[0] > time.time():
+            return dict(hit[1])
+    return None
+
+
+def _cockpit_data_store(sym: str, win: str, payload: dict) -> None:
+    key = (sym, win)
+    with _COCKPIT_DATA_LOCK:
+        _COCKPIT_DATA_CACHE[key] = (time.time() + _COCKPIT_DATA_TTL_S, dict(payload))
+        if len(_COCKPIT_DATA_CACHE) > 24:
+            now = time.time()
+            for old in [k for k, v in _COCKPIT_DATA_CACHE.items() if v[0] <= now]:
+                _COCKPIT_DATA_CACHE.pop(old, None)
+
+
 @app.get("/api/cockpit-data")
 @app.get("/api/market/dashboard")
 async def get_cockpit_data(
@@ -3166,19 +3193,61 @@ async def get_cockpit_data(
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     win = window or _ACTIVE_STATE["window"]
     idx = config.get_index(sym)
-    started = time.perf_counter()
-    dash = await _aload_active_dashboard(sym, win)
-    load_ms = (time.perf_counter() - started) * 1000.0
-    if dash is None or getattr(dash, "levels", None) is None:
-        return _with_stage_timing(
-            {"symbol": sym, "spot": 0, "kpis": {}, "error": "dashboard_unavailable"},
-            {"load": load_ms},
-            status_code=503,
-        )
-    started = time.perf_counter()
-    payload = await asyncio.to_thread(_build_cockpit_data_sync, sym, win, idx, dash)
-    build_ms = (time.perf_counter() - started) * 1000.0
-    return _with_stage_timing(payload, {"load": load_ms, "build": build_ms})
+    key = (sym, win)
+    # Two attempts: follow an in-flight build, or steal the slot if the leader hung.
+    # Never let a timed-out follower stampede a second full build beside a live leader.
+    for _attempt in range(2):
+        cached = _cockpit_data_cached(sym, win)
+        if cached is not None:
+            return _with_stage_timing(cached, {"load": 0.0, "build": 0.0, "cache": 1.0})
+        leader = False
+        waiter: Optional[threading.Event] = None
+        with _COCKPIT_DATA_LOCK:
+            inflight = _COCKPIT_DATA_INFLIGHT.get(key)
+            if inflight is not None:
+                waiter = inflight
+            else:
+                waiter = threading.Event()
+                _COCKPIT_DATA_INFLIGHT[key] = waiter
+                leader = True
+        if not leader:
+            finished = await asyncio.to_thread(waiter.wait, 8.0)
+            cached = _cockpit_data_cached(sym, win)
+            if cached is not None:
+                return _with_stage_timing(cached, {"load": 0.0, "build": 0.0, "cache": 1.0})
+            with _COCKPIT_DATA_LOCK:
+                # Hung or empty leader: clear only our waited event, then retry as leader.
+                if _COCKPIT_DATA_INFLIGHT.get(key) is waiter:
+                    _COCKPIT_DATA_INFLIGHT.pop(key, None)
+            if finished:
+                # Leader finished without a cacheable payload (e.g. 503) — one rebuild.
+                continue
+            continue
+        started = time.perf_counter()
+        try:
+            dash = await _aload_active_dashboard(sym, win)
+            load_ms = (time.perf_counter() - started) * 1000.0
+            if dash is None or getattr(dash, "levels", None) is None:
+                return _with_stage_timing(
+                    {"symbol": sym, "spot": 0, "kpis": {}, "error": "dashboard_unavailable"},
+                    {"load": load_ms},
+                    status_code=503,
+                )
+            started = time.perf_counter()
+            payload = await asyncio.to_thread(_build_cockpit_data_sync, sym, win, idx, dash)
+            build_ms = (time.perf_counter() - started) * 1000.0
+            _cockpit_data_store(sym, win, payload)
+            return _with_stage_timing(payload, {"load": load_ms, "build": build_ms})
+        finally:
+            with _COCKPIT_DATA_LOCK:
+                if _COCKPIT_DATA_INFLIGHT.get(key) is waiter:
+                    _COCKPIT_DATA_INFLIGHT.pop(key, None)
+            waiter.set()
+    return _with_stage_timing(
+        {"symbol": sym, "spot": 0, "kpis": {}, "error": "dashboard_unavailable"},
+        {"load": 0.0, "build": 0.0},
+        status_code=503,
+    )
 
 
 @app.post("/api/expiry/freeze")
@@ -3549,20 +3618,11 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         except Exception as exc:
             log.debug("futures state: %s", exc)
 
-    # Gamma Blast Verdict (Evaluated dynamically via app.gammablast)
+    # Gamma Blast Verdict — evaluate → attach desk → journal (headless + UI share one path).
     try:
-        from app.gammablast import evaluate_dashboard_gamma_blast, journal_blast_read
-        gamma_blast = evaluate_dashboard_gamma_blast(dash, sym)
-        try:
-            if gamma_blast.get("is_expiry"):
-                # Walls ride with the score so the minute tape is self-contained.
-                levels = getattr(dash, "levels", None)
-                gamma_blast = dict(gamma_blast)
-                gamma_blast["call_wall"] = float(getattr(levels, "call_wall", 0.0) or 0.0) or None
-                gamma_blast["put_wall"] = float(getattr(levels, "put_wall", 0.0) or 0.0) or None
-                journal_blast_read(sym, spot, gamma_blast, getattr(dash, "fetched_at", None))
-        except Exception as journal_exc:
-            log.debug("gamma blast score journal: %s", journal_exc)
+        from app.gammablast import capture_expiry_blast_tape
+        gamma_blast = capture_expiry_blast_tape(dash, sym, journal=True)
+        gamma_blast.pop("_score_journaled", None)
         # Re-open the gated hedge-pressure note with observed cover when available.
         try:
             _refresh_book_view(
@@ -3605,14 +3665,15 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             "primary_strike": None,
             "blast_error": str(exc),
         }
+        if fallback_expiry:
+            try:
+                from app.expiry_desk import attach_expiry
+                gamma_blast = attach_expiry(sym, dash, gamma_blast)
+            except Exception as desk_exc:
+                log.warning("expiry desk attach failed: %s", desk_exc)
+                gamma_blast = {**gamma_blast, "expiry_desk_error": str(desk_exc)}
 
     session_desk = {}
-    try:
-        from app.expiry_desk import attach_expiry
-        gamma_blast = attach_expiry(sym, dash, gamma_blast)
-    except Exception as exc:
-        log.warning("expiry desk attach failed: %s", exc)
-        gamma_blast = {**gamma_blast, "expiry_desk_error": str(exc)}
     try:
         from app.expiry_desk import build_session_desk
         session_desk = build_session_desk(
@@ -5468,6 +5529,21 @@ def _go_book_side_gates(
         )
         if sides_conflict(open_side, new_side):
             if allow_rotate and go_eff.open_is_yieldable(o):
+                budget = go_eff.rotate_budget(sym) if sym else {"ok": True}
+                if not budget.get("ok"):
+                    why = budget.get("reason") or "rotate_budget"
+                    return {
+                        "status": "blocked_conflict",
+                        "open_decision_id": o.get("decision_id"),
+                        "open_strategy_key": o.get("strategy_key"),
+                        "open_side": open_side,
+                        "new_side": new_side,
+                        "detail": (
+                            f"Rotate budget exhausted ({why}) — flatten or wait "
+                            f"before opposite stage"
+                        ),
+                        "rotate_budget": budget,
+                    }
                 # Settle only at a real mark — never invent PnL from entry alone
                 # (Bugbot: ROTATE at stale/missing mark).
                 mark = o.get("mark_premium")

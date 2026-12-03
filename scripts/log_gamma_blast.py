@@ -96,8 +96,8 @@ def capture_once(force: bool = False, symbol: str | None = None) -> str:
     from app.timeseries import write_gamma_blast
     rows = write_gamma_blast(data)
     try:
-        from app.gammablast import journal_blast_from_dashboard
-        journal_blast_from_dashboard(data, getattr(data, "symbol", "NIFTY"))
+        from app.gammablast import capture_expiry_blast_tape
+        capture_expiry_blast_tape(data, getattr(data, "symbol", "NIFTY"), journal=True)
     except Exception:  # noqa: BLE001
         pass
     if not rows:

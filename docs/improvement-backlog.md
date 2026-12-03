@@ -3,14 +3,14 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
+Status counts: REGRESSION 5, PLANNED 7, PROPOSED 1, DEFERRED 2, PROMOTED 4, VERIFIED 17
 
 ## REGRESSION
 
 ### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
 
 - Workflow: topology; category: latency
-- Seen 4 time(s), first 2026-11-26, last 2026-12-02
+- Seen 5 time(s), first 2026-11-26, last 2026-12-03
 - Fingerprint: `aedfdabb73cc79db`
 - Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
 - Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
@@ -21,10 +21,52 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
+### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
+
+- Workflow: order_flow; category: completeness
+- Seen 2 time(s), first 2026-12-01, last 2026-12-03
+- Fingerprint: `185f236b86f8393f`
+- Root cause: SENSEX-FUT logged tick_age=0 and trailing_gap=3, and the silence watchdog resynced it 34 times up to 14:02. Each resync reset the live aggregator, so the tip never caught the clock.
+- Fix plan: When ticks are fresh and the aggregator is live, a tip lag under 8 minutes does not schedule a resync. A silent feed, a missing aggregator, or a tip lag of 8 minutes or more still resyncs.
+- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag and test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck.
+- Target files: `sentinel/feed/live.py`
+- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.763, expect up, min sample 1)
+- Plan hash: `cb9afa14dc43`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0019 [P2] Burst of slow HTTP responses
+
+- Workflow: topology; category: live-PERFORMANCE
+- Seen 4 time(s), first 2026-11-30, last 2026-12-03
+- Fingerprint: `211ae4683a799215`
+- Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
+- Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
+- Test plan: tests/test_obs.py::test_middleware_journals_server_timing_even_without_the_contextvar sends a response that only sets Server-Timing and asserts observe_request receives load and build. tests/test_obs.py::test_slow_event_records_the_server_timing_split asserts the http.slow row stores stages_ms. Both fail before the header is copied.
+- Target files: `app/obs/http.py`, `tests/test_obs.py`
+- Success metric: share of session http.slow /api/cockpit-data events that include stages_ms (baseline 0, expect up, min sample 1)
+- Plan hash: `35b5b1f91447`
+- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
+
+### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 2 time(s), first 2026-12-01, last 2026-12-03
+- Fingerprint: `1479d9e91fc845fb`
+- Root cause: BANKNIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
+- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
+- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
+- Target files: `app/live_fetcher.py`
+- Success metric: BANKNIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
+- Plan hash: `963b74413692`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
 ### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 3 time(s), first 2026-11-27, last 2026-12-01
+- Seen 4 time(s), first 2026-11-27, last 2026-12-03
 - Fingerprint: `0d8ffd4625bb2349`
 - Root cause: A degraded chain was written with stale left false, so one bad row was not flagged.
 - Fix plan: A degraded chain marks the tape row stale. Already on dev; this promote ships it.
@@ -100,7 +142,7 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 2 time(s), first 2026-11-30, last 2026-12-01
+- Seen 3 time(s), first 2026-11-30, last 2026-12-03
 - Fingerprint: `aa6907e4c79ac70d`
 - Root cause: E1 shows one stale row on the BANKNIFTY tape. The session has 46 of 76 expected rows, and the largest gap between rows is 17 minutes. In scripts/log_timeseries.py, capture_once() sets row['stale'] from three sources: OI staleness, a degraded chain, and the spot-vs-parity check in annotate_spot_check(). It then writes the row and returns a log line. That line does not say the row is stale or why. _note_capture() emits the same 'timeseries.appended' event for a stale row as for a clean one. The only visible tag is '[published book]', which does not mean stale. So the flag lands in the CSV, but the operator and obs stream get no warning and no cause (stale chain, degraded feed, or stuck spot). The cause of this particular row cannot be determined from E1 alone. The flag itself is correct and should not be suppressed. The problem is that it is silent at capture time, and that silence is the defect I can fix from this file. The 17-minute gap and the 46/76 row count are a separate coverage problem. E1 does not show that they are related to the stale row.
 - Fix plan: In capture_once() in scripts/log_timeseries.py, when row['stale'] is truthy, add a '  [STALE: <reasons>]' tag to the returned log line. Build the reasons from what the function already has in hand: the spot_stale flag on strike_rows[0], getattr(data, 'is_degraded', False), getattr(levels, 'oi_stale', False), and from_published. In _note_capture(), when the message contains '[STALE', emit a WARNING 'timeseries.stale' event with ok=False and workflow='timeseries', next to the existing event. Keep writing the row with stale=1 exactly as now. Do not drop, repair, or relabel it, and do not change the GEX convention or any lot size.
@@ -112,7 +154,7 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 ### CI-0018 [P3] SENSEX tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 3 time(s), first 2026-11-30, last 2026-12-02
+- Seen 4 time(s), first 2026-11-30, last 2026-12-03
 - Fingerprint: `1e5529fb58663605`
 - Root cause: E1 shows 1 stale row out of 45 captured on SENSEX. The flag itself is correct. It comes from build_row, where stale is oi_stale or is_degraded, and from the strike-level spot_stale check that capture_once ORs into row['stale']. The problem is that the capture path never says why the row is stale. The log line printed by capture_once, the 'timeseries.appended' event from _note_capture, and the published-book fallback all carry the same text for a stale row as for a clean one. The only trace is the stale CSV column. So the cause of the one stale row (OI staleness, degraded chain, stuck chain spot, or a reused published pickle up to 180s old) cannot be told from the evidence. E1 gives no reason and no per-row detail. E1 also shows a coverage gap: 45 rows against 76 expected, a max gap of 14 min, and a last row at 15:27. That gap is a separate issue and is not explained by the stale flag. This item is a visibility defect in the capture path, not wrong data. Stale data is already flagged in the CSV, but it is not announced loudly or attributed to a cause when it is captured.
 - Fix plan: Change only scripts/log_timeseries.py, and leave the flag logic untouched. Do not suppress, drop, or relabel any stale row. In capture_once, work out the reasons for a stale row from existing fields: levels.oi_stale, data.is_degraded, strike_rows[0].get('spot_stale'), and from_published. Then (1) add a visible 'STALE(<reasons>)' tag to the returned log line, in the same place as the existing published_tag, so a stale row is never printed like a live one. (2) Have _note_capture emit a WARNING 'timeseries.stale' event with the symbol and the reason list when the returned row or line is stale. Keep the 'skipped' and 'appended' events as they are. Reasons are plain strings, with no substring matching on symbol names. No change to the lot sizes, the GEX sign model, or the CSV schema.
@@ -120,6 +162,14 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 - Target files: `scripts/log_timeseries.py`
 - Success metric: stale_rows per SENSEX session, as in the E1 tape evaluation; the fix adds attribution, so a drop depends on the next fix targeting the attributed reason (baseline 1, expect down, min sample 5)
 - Plan hash: `1d54986df7fc`
+
+## PROPOSED
+
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-03, last 2026-12-03
+- Fingerprint: `8f34d7708fa57a6b`
 
 ## DEFERRED
 
@@ -132,7 +182,7 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 ### CI-0005 [P2] /api/cockpit-data logged 536 slow responses in one session
 
 - Workflow: topology; category: latency
-- Seen 2 time(s), first 2026-11-26, last 2026-12-02
+- Seen 3 time(s), first 2026-11-26, last 2026-12-03
 - Fingerprint: `ed5b41d44d1b751f`
 
 ## PROMOTED
@@ -193,20 +243,6 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
 
-### CI-0019 [P2] Burst of slow HTTP responses
-
-- Workflow: topology; category: live-PERFORMANCE
-- Seen 3 time(s), first 2026-11-30, last 2026-12-02
-- Fingerprint: `211ae4683a799215`
-- Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
-- Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
-- Test plan: tests/test_obs.py::test_middleware_journals_server_timing_even_without_the_contextvar sends a response that only sets Server-Timing and asserts observe_request receives load and build. tests/test_obs.py::test_slow_event_records_the_server_timing_split asserts the http.slow row stores stages_ms. Both fail before the header is copied.
-- Target files: `app/obs/http.py`, `tests/test_obs.py`
-- Success metric: share of session http.slow /api/cockpit-data events that include stages_ms (baseline 0, expect up, min sample 1)
-- Plan hash: `35b5b1f91447`
-- Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
-
 ## VERIFIED
 
 ### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
@@ -264,20 +300,6 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 - Plan hash: `cac4e14a3ab7`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `185f236b86f8393f`
-- Root cause: SENSEX-FUT logged tick_age=0 and trailing_gap=3, and the silence watchdog resynced it 34 times up to 14:02. Each resync reset the live aggregator, so the tip never caught the clock.
-- Fix plan: When ticks are fresh and the aggregator is live, a tip lag under 8 minutes does not schedule a resync. A silent feed, a missing aggregator, or a tip lag of 8 minutes or more still resyncs.
-- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag and test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck.
-- Target files: `sentinel/feed/live.py`
-- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.763, expect up, min sample 1)
-- Plan hash: `cb9afa14dc43`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0025 [P1] 483 recommendation cycles refused for a missing VWAP after the open
 
@@ -432,20 +454,6 @@ Status counts: REGRESSION 2, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 - Plan hash: `ed21d31a4826`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
-
-### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `1479d9e91fc845fb`
-- Root cause: BANKNIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
-- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
-- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
-- Target files: `app/live_fetcher.py`
-- Success metric: BANKNIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
-- Plan hash: `963b74413692`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
 

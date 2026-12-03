@@ -97,7 +97,10 @@ start_ingest() {
     INGEST_NEXT_RESTART_AT=$((now + wait_s))
   fi
   INGEST_STARTED_AT=${now}
-  "${PYTHON}" scripts/run_ingest.py >>logs/ingest.log 2>&1 &
+  # Owner lease must be explicit so a stripped environment cannot share the
+  # Dhan chain quota with the blast / timeseries lanes (3-Dec gate wait P1).
+  CUBERA_DHAN_CHAIN_OWNER=1 \
+    "${PYTHON}" scripts/run_ingest.py >>logs/ingest.log 2>&1 &
   INGEST_PID=$!
   echo "${INGEST_PID}" > logs/ingest.pid
   echo "  ingest PID ${INGEST_PID}"

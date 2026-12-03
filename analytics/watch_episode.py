@@ -414,6 +414,70 @@ _WATCH_SESSION_END_DATE: str | None = None
 _FNO_CLOSE_MIN = 15 * 60 + 40
 
 
+def _spot_for_session_expire(symbol: str, *, day: str, fallback: float) -> float:
+    """Last cash print for an EXPIRED stamp — never the entry spot alone.
+
+    3-Dec Bank Nifty / Nifty puts expired with resolve_spot = entry because the
+    session-end sweep passed ``ep.spot``. Prefer auction settlement, then that
+    day's timeseries last row. The live snapshot is last: at ~15:41 it may still
+    be an intraday print, not the cash close.
+    """
+    sym = str(symbol or "").upper()
+    if not sym:
+        return float(fallback or 0.0)
+    # 1) Auction settlement for the day (cash close once post-market sealed it)
+    try:
+        import sqlite3
+        from pathlib import Path
+        db = Path(__file__).resolve().parents[1] / "data" / "journal" / "market_snapshot.db"
+        if db.is_file():
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                r = con.execute(
+                    "SELECT settlement_spot, last_continuous_spot, post_market_settled "
+                    "FROM market_auctions_history WHERE trade_date = ? AND symbol = ?",
+                    (day, sym),
+                ).fetchone()
+                if r:
+                    settle, last_cont, sealed = r[0], r[1], r[2]
+                    if settle is not None and float(settle) > 0:
+                        return float(settle)
+                    # Prefer continuous only once the post-market path has sealed.
+                    if sealed and last_cont is not None and float(last_cont) > 0:
+                        return float(last_cont)
+            finally:
+                con.close()
+    except Exception:
+        pass
+    # 2) Last timeseries row that day (same session's journal, not a live quote)
+    try:
+        import csv
+        from pathlib import Path
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "data" / "journal" / "timeseries" / sym / f"{day}.csv"
+        )
+        if path.is_file():
+            rows = list(csv.DictReader(path.open(encoding="utf-8")))
+            if rows:
+                spot = float(rows[-1].get("spot") or 0)
+                if spot > 0:
+                    return spot
+    except Exception:
+        pass
+    # 3) Session snapshot — only when its as_of is this IST day
+    try:
+        from data.market_snapshot import get_snapshot, snapshot_session_date
+        snap = get_snapshot(sym) or {}
+        if snapshot_session_date(snap) == day:
+            spot = float(snap.get("spot") or 0)
+            if spot > 0:
+                return spot
+    except Exception:
+        pass
+    return float(fallback or 0.0)
+
+
 def expire_active_at_session_end(*, now: datetime | None = None, force: bool = False) -> int:
     """Expire leftover ACTIVE watches after the F&O close, once per IST day.
 
@@ -438,7 +502,8 @@ def expire_active_at_session_end(*, now: datetime | None = None, force: bool = F
     for ep in list(list_active_episodes("")):
         if ep.status != "ACTIVE":
             continue
-        evaluate_watch_episode(ep, spot=float(ep.spot or 0), now_ts=ts.timestamp())
+        spot = _spot_for_session_expire(ep.symbol, day=day, fallback=float(ep.spot or 0))
+        evaluate_watch_episode(ep, spot=spot, now_ts=ts.timestamp())
         saved = load_episode(ep.episode_id)
         if saved is not None and saved.status != "ACTIVE":
             expired += 1
