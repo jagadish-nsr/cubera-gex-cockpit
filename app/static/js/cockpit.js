@@ -4213,12 +4213,20 @@
     const spotEl = document.getElementById("strike-sr-spot");
     const resEl = document.getElementById("strike-sr-resistances");
     const supEl = document.getElementById("strike-sr-supports");
+    const ideasEl = document.getElementById("strike-sr-ideas");
+    const effEl = document.getElementById("strike-sr-efficiency");
     const brEl = document.getElementById("strike-sr-broken");
+    const autoEl = document.getElementById("strike-sr-auto-paper");
     if (!resEl || !supEl) return;
     const sr = payload || {};
     const spot = Number(sr.spot);
     if (spotEl) {
       spotEl.textContent = spot > 0 ? `Spot ${Math.round(spot).toLocaleString("en-IN")}` : "Spot —";
+    }
+    if (autoEl && typeof sr.auto_paper === "boolean" && !autoEl.dataset.bound) {
+      autoEl.checked = !!sr.auto_paper;
+    } else if (autoEl && typeof sr.auto_paper === "boolean" && document.activeElement !== autoEl) {
+      autoEl.checked = !!sr.auto_paper;
     }
     const tierClass = (t) => {
       const u = String(t || "PROMOTE").toUpperCase();
@@ -4248,15 +4256,69 @@
         <span class="sr-dist">${distTxt}</span>
       </div>`;
     };
+    const ideaHtml = (idea) => {
+      const strike = Math.round(Number(idea.opt_strike) || 0);
+      const side = String(idea.opt_type || "");
+      const entry = Number(idea.option_entry) || 0;
+      const tgt = Math.round(Number(idea.spot_target) || 0);
+      const inval = Math.round(Number(idea.spot_invalidation) || 0);
+      const sl = Number(idea.option_sl) || 0;
+      const maxLoss = Number(idea.max_loss_inr) || 0;
+      const paper = idea.paper_trade_id
+        ? `<span class="sr-idea-paper">${idea.paper_trade_id}</span>`
+        : `<button type="button" class="btn-ghost strike-sr-confirm-paper" data-idea-id="${idea.idea_id}">Paper</button>`;
+      return `<div class="strike-sr-idea">
+        <span class="sr-idea-contract">${strike}${side} · ${idea.tier || ""}</span>
+        <span class="sr-idea-levels">fade ${idea.sr_side || ""} · entry ₹${entry.toFixed(1)} · tgt ${tgt} · inval ${inval} · SL ₹${sl.toFixed(1)} · max ₹${Math.round(maxLoss)}</span>
+        <span class="sr-idea-actions">${paper}</span>
+      </div>`;
+    };
     const resistances = Array.isArray(sr.resistances) ? sr.resistances : [];
     const supports = Array.isArray(sr.supports) ? sr.supports : [];
     const broken = Array.isArray(sr.broken) ? sr.broken : [];
+    const ideas = Array.isArray(sr.ideas) ? sr.ideas : [];
     resEl.innerHTML = resistances.length
       ? `<div class="strike-sr-label">Resistances (above)</div>${resistances.map(rowHtml).join("")}`
       : `<div class="structural-map-empty">No active resistance rejects.</div>`;
     supEl.innerHTML = supports.length
       ? `<div class="strike-sr-label">Supports (below)</div>${supports.map(rowHtml).join("")}`
       : `<div class="structural-map-empty">No active support rejects.</div>`;
+    if (ideasEl) {
+      ideasEl.innerHTML = ideas.length
+        ? `<div class="strike-sr-label">Fade ideas</div>${ideas.map(ideaHtml).join("")}`
+        : `<div class="structural-map-empty">No near-spot fade idea yet.</div>`;
+      ideasEl.querySelectorAll(".strike-sr-confirm-paper").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-idea-id");
+          if (!id) return;
+          btn.disabled = true;
+          try {
+            const r = await fetch(`/api/strike-sr/ideas/${encodeURIComponent(id)}/confirm-paper`, { method: "POST" });
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            const idea = await r.json();
+            showToast(`Paper ${idea.paper_trade_id || id}`, "📄");
+            const next = Array.isArray(sr.ideas) ? sr.ideas.slice() : [];
+            const ix = next.findIndex((x) => String(x.idea_id) === String(id));
+            if (ix >= 0) next[ix] = { ...next[ix], ...idea };
+            else next.unshift(idea);
+            paintStrikeSr({ ...sr, ideas: next });
+          } catch (err) {
+            showToast(`Paper failed: ${err.message || err}`, "⚠️");
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+    if (effEl) {
+      const e = sr.efficiency || {};
+      const closed = Number(e.closed) || 0;
+      if (closed || e.open) {
+        const wr = e.win_rate != null ? `${Math.round(Number(e.win_rate) * 100)}%` : "—";
+        effEl.textContent = `Paper today: ${e.open || 0} open · ${closed} closed · WR ${wr} · net ₹${Number(e.net_pnl || 0).toLocaleString("en-IN")}`;
+      } else {
+        effEl.textContent = "Paper today: no Strike S/R trades yet.";
+      }
+    }
     if (brEl) {
       brEl.innerHTML = broken.length
         ? `Broken / invalidated: ${broken.map((b) => `${Math.round(b.strike)} (${b.status})`).join(" · ")}`
@@ -4264,6 +4326,27 @@
     }
     processStrikeSrAlerts(sr.alerts || []);
   }
+
+  (function bindStrikeSrAutoPaper() {
+    const autoEl = document.getElementById("strike-sr-auto-paper");
+    if (!autoEl || autoEl.dataset.bound) return;
+    autoEl.dataset.bound = "1";
+    autoEl.addEventListener("change", async () => {
+      try {
+        const r = await fetch("/api/strike-sr/auto-paper", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: !!autoEl.checked }),
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        autoEl.checked = !!j.auto_paper;
+        showToast(`Strike S/R auto paper ${j.auto_paper ? "ON" : "OFF"}`, "📄");
+      } catch (err) {
+        showToast(`Auto paper toggle failed: ${err.message || err}`, "⚠️");
+      }
+    });
+  })();
 
   function processStrikeSrAlerts(alerts) {
     if (!Array.isArray(alerts) || !alerts.length) return;

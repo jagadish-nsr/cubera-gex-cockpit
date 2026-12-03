@@ -184,6 +184,17 @@ def evaluate_symbol_cash_sr(
     except Exception:
         log.debug("strike_sr break apply failed", exc_info=True)
 
+    ref_spot = float(spot) if spot and spot > 0 else float(b5[-1].close)
+
+    # Idea lifecycle every 5m close (target / 1-strike-against inval / paper close).
+    idea_events: list[dict] = []
+    try:
+        from analytics.strike_sr_ideas import evaluate_ideas_lifecycle
+
+        idea_events = evaluate_ideas_lifecycle(sym, spot=ref_spot)
+    except Exception:
+        log.debug("strike_sr ideas lifecycle failed", exc_info=True)
+
     tip5 = b5[-1].start_ts.isoformat()
     run_promote = force or _LAST_PROMOTE_EVAL.get(sym) != tip5
     if not run_promote:
@@ -191,17 +202,27 @@ def evaluate_symbol_cash_sr(
             "symbol": sym,
             "levels": [],
             "alerts": [],
+            "ideas": [],
+            "idea_events": idea_events,
             "reason": "breaks_only",
-            "spot": float(spot) if spot and spot > 0 else float(b5[-1].close),
+            "spot": ref_spot,
         }
     _LAST_PROMOTE_EVAL[sym] = tip5
 
     if len(b15) < 4:
-        return {"symbol": sym, "levels": [], "alerts": [], "reason": "insufficient_15m"}
+        return {
+            "symbol": sym,
+            "levels": [],
+            "alerts": [],
+            "ideas": [],
+            "idea_events": idea_events,
+            "reason": "insufficient_15m",
+            "spot": ref_spot,
+        }
 
-    ref_spot = float(spot) if spot and spot > 0 else float(b5[-1].close)
     levels = detect_strike_sr(sym, b5, b15, spot=ref_spot)
     alerts: list[dict] = []
+    minted: list[dict] = []
 
     existing = {
         (float(x["strike"]), x["kind"], x.get("session_date")): x
@@ -223,7 +244,8 @@ def evaluate_symbol_cash_sr(
         store.upsert_level(payload)
         prev_tier = (prev or {}).get("tier")
         prev_n = int((prev or {}).get("reject_count") or 0)
-        if prev is None or lv.tier != prev_tier or lv.reject_count > prev_n:
+        newly = prev is None or lv.tier != prev_tier or lv.reject_count > prev_n
+        if newly:
             msg = (
                 f"{sym} {int(lv.strike)} → {lv.tier} "
                 f"({lv.reject_count}× wick reject, {lv.side})"
@@ -242,6 +264,26 @@ def evaluate_symbol_cash_sr(
                 ),
             )
             alerts.append({"event_id": eid, "message": msg, "tier": lv.tier, "strike": lv.strike})
+        # Mint / refresh fade idea when spot is near the level (auto paper optional).
+        try:
+            from analytics.strike_sr_ideas import mint_idea_for_level
+
+            idea = mint_idea_for_level(payload, spot=ref_spot)
+            if idea and newly:
+                minted.append(idea)
+                alerts.append({
+                    "event_id": f"idea_{idea['idea_id']}",
+                    "message": (
+                        f"{sym} idea {int(idea['opt_strike'])}{idea['opt_type']} "
+                        f"fade {idea['sr_side']} · tgt {int(idea['spot_target'])} "
+                        f"inval {int(idea['spot_invalidation'])}"
+                        + (f" · paper {idea['paper_trade_id']}" if idea.get("paper_trade_id") else "")
+                    ),
+                    "tier": idea.get("tier"),
+                    "strike": idea.get("sr_strike"),
+                })
+        except Exception:
+            log.debug("strike_sr idea mint failed", exc_info=True)
 
     try:
         store.prune_old_sessions()
@@ -253,4 +295,6 @@ def evaluate_symbol_cash_sr(
         "spot": ref_spot,
         "levels": [lv.to_dict(spot=ref_spot) for lv in levels],
         "alerts": alerts,
+        "ideas": minted,
+        "idea_events": idea_events,
     }

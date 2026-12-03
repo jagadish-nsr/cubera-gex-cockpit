@@ -2400,6 +2400,54 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.strike-sr-auto-paper {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  color: var(--ink-mute);
+  cursor: pointer;
+  user-select: none;
+}
+.strike-sr-ideas {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.strike-sr-idea {
+  display: grid;
+  grid-template-columns: minmax(88px, 110px) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  padding: 8px 10px;
+  border-top: 1px solid color-mix(in srgb, var(--ink-faint) 35%, transparent);
+  font-size: 0.78rem;
+}
+.strike-sr-idea .sr-idea-contract {
+  font-family: var(--mono);
+  font-weight: 700;
+}
+.strike-sr-idea .sr-idea-levels {
+  color: var(--ink-mute);
+  font-size: 0.72rem;
+}
+.strike-sr-idea .sr-idea-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.strike-sr-idea button {
+  font-size: 0.68rem;
+  padding: 3px 8px;
+}
+.strike-sr-efficiency {
+  margin: 8px 10px 0;
+  font-size: 0.72rem;
+  color: var(--ink-mute);
+  font-family: var(--mono);
+}
 @media (max-width: 480px) {
   .structural-map-row {
     grid-template-columns: minmax(72px, 96px) minmax(0, 1fr) 58px;

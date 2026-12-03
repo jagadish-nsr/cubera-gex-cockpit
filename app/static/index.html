@@ -615,10 +615,16 @@
             <div class="structural-map-head">
               <h3>Strike S/R (cash)</h3>
               <span id="strike-sr-spot" class="structural-map-spot-pill">Spot —</span>
+              <label class="strike-sr-auto-paper" title="Measurement only — no broker send">
+                <input type="checkbox" id="strike-sr-auto-paper" checked />
+                Auto paper
+              </label>
             </div>
-            <p class="structural-map-summary">Wick-only 15m rejects ×2 (spaced), 5m confirm. GOLD / GOLD+ on 3rd or deep pullback.</p>
+            <p class="structural-map-summary">Wick-only 15m rejects ×2 (spaced), 5m confirm. Fade idea: R→PE / S→CE · inval 1 strike against · tgt 2 strikes.</p>
             <div id="strike-sr-resistances" class="strike-sr-block" aria-label="Resistances above spot"></div>
             <div id="strike-sr-supports" class="strike-sr-block" aria-label="Supports below spot"></div>
+            <div id="strike-sr-ideas" class="strike-sr-ideas" aria-label="Fade trade ideas"></div>
+            <div id="strike-sr-efficiency" class="strike-sr-efficiency" aria-label="Strike S/R paper efficiency"></div>
             <div id="strike-sr-broken" class="strike-sr-broken" aria-label="Broken or invalidated"></div>
           </section>
 
