@@ -482,6 +482,39 @@ def test_a_real_fed_previous_close_wins_over_the_stored_spot(tmp_path, monkeypat
     assert get_snapshot("NIFTY")["prev_close"] == 25819.25
 
 
+def test_auction_prev_close_overrides_divergent_ws_feed(tmp_path, monkeypatch):
+    """3-Dec Sensex: WS wrote 83,548 while discovery had 83,630.69 — auction wins."""
+    import sqlite3
+
+    db = tmp_path / "snap.db"
+    monkeypatch.setattr("data.market_snapshot.DB_PATH", db)
+    init_db()
+    with sqlite3.connect(str(db)) as con:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_auctions_history (
+                trade_date TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                prev_close REAL,
+                PRIMARY KEY (trade_date, symbol)
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO market_auctions_history (trade_date, symbol, prev_close) VALUES (?,?,?)",
+            ("2026-12-03", "SENSEX", 83630.69),
+        )
+        con.commit()
+    save_snapshot(
+        symbol="SENSEX",
+        spot=84133.8,
+        prev_close=83548.20,
+        as_of="2026-12-03T03:45:00+00:00",
+        source="ws-tick",
+    )
+    assert get_snapshot("SENSEX")["prev_close"] == 83630.69
+
+
 def test_expired_near_book_stores_no_flip_and_no_gex(tmp_path, monkeypatch):
     """26 Nov 15:40 Sensex stored flip = spot (84,328.59) and net GEX 0 as if they were levels."""
     monkeypatch.setattr("data.market_snapshot.DB_PATH", tmp_path / "snap.db")

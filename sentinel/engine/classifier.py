@@ -103,6 +103,22 @@ def _continuation_bull_extended_chase(bar: Bar, tags: list[str]) -> bool:
     return False
 
 
+def _continuation_bear_extended_chase(bar: Bar, tags: list[str]) -> bool:
+    """True when CONT_BEAR is chasing already-extended / midday tape.
+
+    3-Dec Nifty: CONTINUATION_BEAR hit 2 of 31 (28 stopped) on a choppy fade.
+    Mirror the bull gate: BELOW_VWAP_2σ or post-10:30 BELOW_ORB_LOW is a chase.
+    """
+    if "BELOW_VWAP_2SIGMA" in tags:
+        return True
+    ts = bar.start_ts
+    ist = ts.astimezone(_IST) if ts.tzinfo is not None else ts.replace(tzinfo=_IST)
+    mins = ist.hour * 60 + ist.minute
+    if mins >= (10 * 60 + 30) and "BELOW_ORB_LOW" in tags:
+        return True
+    return False
+
+
 def _continuation_score_penalty(
     tags: list[str],
     gex_alignment: str,
@@ -127,15 +143,20 @@ def _continuation_score_penalty(
         and bar is not None
         and _continuation_bull_extended_chase(bar, tags)
     )
+    bear_ext = (
+        str(sig_type or "") == "CONTINUATION_BEAR"
+        and bar is not None
+        and _continuation_bear_extended_chase(bar, tags)
+    )
     if counter:
         score -= 20
     if boxed:
         score -= 15
     if day_chase:
         score -= 15
-    if bull_ext:
+    if bull_ext or bear_ext:
         score -= 15
-    if counter or boxed or day_chase or bull_ext:
+    if counter or boxed or day_chase or bull_ext or bear_ext:
         score = min(score, 69)
     return max(0, min(100, score))
 

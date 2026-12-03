@@ -1282,6 +1282,10 @@ _SCORE_FIELDS = (
     "ignition_pts", "proximity_pts", "regime_pts",
     "pin_geometry", "sustain_score", "sustain_grade",
     "spot_stalled",
+    # Desk-enriched (after attach_expiry). Empty on pre-desk morning prints.
+    "location_score", "cross_score", "verdict_primary",
+    "study_state", "study_trade", "study_action",
+    "near_book_expired",
 )
 _score_written: dict[str, tuple] = {}
 BLAST_SCORE_DIR = (
@@ -1342,6 +1346,21 @@ def _row_components_complete(row: dict) -> bool:
     if row.get("primary_strike") in (None, ""):
         return False
     return True
+
+
+def _desk_fields_richer(new: dict, prior: dict) -> bool:
+    """True when ``new`` carries desk columns that ``prior`` still has blank.
+
+    Allows same-minute backfill of cross/study without replacing the first
+    location-score print (first TRIGGERED / score trajectory stays).
+    """
+    for key in (
+        "cross_score", "verdict_primary", "study_state", "study_trade",
+        "location_score", "study_action",
+    ):
+        if new.get(key) not in (None, "") and prior.get(key) in (None, ""):
+            return True
+    return False
 
 
 def _rewrite_score_csv(path: Path, rows: list[dict]) -> None:
@@ -1434,6 +1453,13 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
         "sustain_score": _fmt(result.get("sustain_score")),
         "sustain_grade": result.get("sustain_grade") or "",
         "spot_stalled": _fmt(bool(result.get("spot_stalled"))),
+        "location_score": _fmt(result.get("location_score", result.get("score"))),
+        "cross_score": _fmt(result.get("cross_score")),
+        "verdict_primary": result.get("verdict_primary") or "",
+        "study_state": result.get("study_state") or "",
+        "study_trade": result.get("study_trade") or "",
+        "study_action": (result.get("study_action") or "")[:160],
+        "near_book_expired": _fmt(bool(result.get("near_book_expired"))),
     }
 
     # Cross-process critical section: flock → load → replace-or-append.
@@ -1447,7 +1473,19 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
         same = [r for r in existing if (r.get("time_ist") or "") == minute]
         if same:
             prior = same[0]
-            if (not _row_components_complete(prior)) and _row_components_complete(row):
+            upgrade = (not _row_components_complete(prior)) and _row_components_complete(row)
+            enrich = _desk_fields_richer(row, prior)
+            if upgrade or enrich:
+                if enrich and not upgrade:
+                    # Keep the first print's trajectory; fill blank desk columns only.
+                    merged = dict(prior)
+                    for k in (
+                        "location_score", "cross_score", "verdict_primary",
+                        "study_state", "study_trade", "study_action", "near_book_expired",
+                    ):
+                        if row.get(k) not in (None, "") and merged.get(k) in (None, ""):
+                            merged[k] = row[k]
+                    row = merged
                 kept = [r for r in existing if (r.get("time_ist") or "") != minute]
                 kept.append(row)
                 kept.sort(key=lambda r: (r.get("time_ist") or "", r.get("timestamp_utc") or ""))
@@ -1477,21 +1515,67 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
 def journal_blast_from_dashboard(dash, symbol: str = "NIFTY") -> bool:
     """Evaluate + journal from a live pull (timeseries / blast loop). Fail soft."""
     try:
+        result = capture_expiry_blast_tape(dash, symbol, journal=True)
+    except Exception:
+        return False
+    return bool(result.get("_score_journaled"))
+
+
+def capture_expiry_blast_tape(dash, symbol: str = "NIFTY", *, journal: bool = True) -> dict:
+    """Evaluate → attach expiry desk → optional score journal.
+
+    Headless capture (log_timeseries / log_gamma_blast) and the cockpit share this
+    path so desk points and cross/study fields do not depend on a browser tab.
+    Returns the desk-enriched blast card. ``_score_journaled`` is True when a
+    score-tape row was written this call.
+    """
+    symbol = (symbol or getattr(dash, "symbol", None) or "NIFTY").upper()
+    try:
         result = evaluate_dashboard_gamma_blast(dash, symbol)
     except Exception:
-        return False
-    if not result.get("is_expiry"):
-        return False
+        return {"is_expiry": False, "_score_journaled": False}
+    result = dict(result or {})
+    eval_expiry = bool(result.get("is_expiry"))
     levels = getattr(dash, "levels", None)
-    spot = float(getattr(levels, "spot", 0.0) or 0.0)
-    # Persist walls beside the score so later studies need no second join.
-    result = dict(result)
     result["call_wall"] = float(getattr(levels, "call_wall", 0.0) or 0.0) or None
     result["put_wall"] = float(getattr(levels, "put_wall", 0.0) or 0.0) or None
+    result["near_book_expired"] = bool(getattr(levels, "near_book_expired", False))
+    # attach_expiry marks calendar-expiry after cash close and writes desk points on
+    # freeze — always run it so headless capture stays tab-free.
+    attach_ok = True
     try:
-        return journal_blast_read(symbol, spot, result, getattr(dash, "fetched_at", None))
-    except Exception:
-        return False
+        from app.expiry_desk import attach_expiry
+        result = attach_expiry(symbol, dash, result)
+    except Exception as attach_exc:
+        attach_ok = False
+        result["_attach_failed"] = True
+        result["attach_error"] = str(attach_exc)
+        try:
+            import logging
+            logging.getLogger(__name__).warning(
+                "expiry desk attach failed for %s: %s", symbol, attach_exc,
+            )
+        except Exception:
+            pass
+    if result.get("location_score") is None and result.get("score") is not None:
+        result["location_score"] = result.get("score")
+    wrote = False
+    # Score tape: evaluator expiry + successful desk attach (no silent empty desk cols).
+    if journal and eval_expiry and attach_ok and result.get("score") is not None:
+        try:
+            spot = float(getattr(levels, "spot", 0.0) or 0.0)
+            wrote = bool(journal_blast_read(
+                symbol, spot, result, getattr(dash, "fetched_at", None),
+            ))
+        except Exception:
+            wrote = False
+    elif journal and eval_expiry and not attach_ok:
+        result["study_action"] = (
+            result.get("study_action")
+            or "Desk attach failed — score tape skipped this poll."
+        )
+    result["_score_journaled"] = wrote
+    return result
 
 
 def collapse_blast_score_first_print(rows: list[dict]) -> list[dict]:

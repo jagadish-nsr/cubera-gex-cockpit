@@ -307,6 +307,23 @@ def save_snapshot(
         ex_day = snapshot_session_date(ex)
         if not fed_pc and in_day and ex_day and in_day > ex_day and ex.get("spot"):
             new_pc = float(ex["spot"])
+        # Prefer the auction's sealed prior close over a mid-session WS quote,
+        # even when the feed supplied an explicit prev_close (fed_pc). 3-Dec
+        # Sensex: ticks wrote 83,548 while discovery had 83,630.69 — that value
+        # is outside the copy-from-spot band, so the fed_pc gate used to keep it.
+        if in_day:
+            try:
+                row = conn.execute(
+                    "SELECT prev_close FROM market_auctions_history "
+                    "WHERE trade_date = ? AND symbol = ?",
+                    (in_day, sym),
+                ).fetchone()
+                if row and row[0] is not None and float(row[0]) > min_valid:
+                    auction_pc = float(row[0])
+                    if new_pc is None or abs(float(new_pc) - auction_pc) > max(15.0, auction_pc * 0.0005):
+                        new_pc = auction_pc
+            except Exception:
+                pass
         new_open = float(open_px) if open_px is not None and open_px > min_valid else ex.get("open")
         new_high = float(high) if high is not None and high > min_valid else ex.get("high")
         new_low = float(low) if low is not None and low > min_valid else ex.get("low")

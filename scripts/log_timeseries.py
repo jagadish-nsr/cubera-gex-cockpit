@@ -104,22 +104,35 @@ def next_blast_due(finished: datetime) -> datetime:
 
 
 def _is_expiry_day(data) -> bool:
-    """True if the nearest expiry in this pull is today (IST) — the live,
-    file-free expiry check that drives the bundled gamma-blast capture."""
-    ist_today = (data.fetched_at + timedelta(hours=5, minutes=30)).date()
-    return bool(data.expiries) and data.expiries[0] == ist_today
+    """True on a 0-DTE day for this index.
+
+    When the chain lists expiries, trust nearest == today (a later nearest means
+    not 0-DTE). When ``expiries`` is empty (thin pull / published-book gap), fall
+    back to the same calendar gate the evaluator and ``attach_expiry`` use so
+    morning score journaling does not silently skip.
+    """
+    ist = data.fetched_at + timedelta(hours=5, minutes=30)
+    ist_today = ist.date()
+    if data.expiries:
+        return data.expiries[0] == ist_today
+    try:
+        from data.session_flags import is_expiry_day
+        sym = getattr(data, "symbol", None) or "NIFTY"
+        return bool(is_expiry_day(sym, ist.strftime("%Y-%m-%d")))
+    except Exception:
+        return False
 
 
 def _save_blast(data) -> int:
     """Write this pull's per-strike rows to the 1-min gamma-blast journal, routed to the feed's own
-    tree (Dhan -> gamma_blast_dhan/<SYMBOL>/). Also journals the blast score for the minute
-    (headless — does not depend on a cockpit tab being open). Returns the strike count (0 on demo)."""
+    tree (Dhan -> gamma_blast_dhan/<SYMBOL>/). Also evaluates → attaches the expiry desk → journals
+    the blast score (headless — does not depend on a cockpit tab). Returns the strike count (0 on demo)."""
     from app.timeseries import write_gamma_blast
     rows = write_gamma_blast(data)
     try:
-        from app.gammablast import journal_blast_from_dashboard
-        journal_blast_from_dashboard(data, getattr(data, "symbol", "NIFTY"))
-    except Exception:  # noqa: BLE001 - score tape must not block the strike tape
+        from app.gammablast import capture_expiry_blast_tape
+        capture_expiry_blast_tape(data, getattr(data, "symbol", "NIFTY"), journal=True)
+    except Exception:  # noqa: BLE001 - score/desk must not block the strike tape
         pass
     if not rows:
         return 0
@@ -129,6 +142,19 @@ def _save_blast(data) -> int:
             f"parity {rows[0]['parity_spot']}"
         )
     return len(rows)
+
+
+def _save_expiry_score_only(data) -> bool:
+    """On an expiry day outside the 1-min blast window, still journal the score + desk attach.
+
+    Fills the morning score-tape hole without writing the finer gamma_blast strike CSV.
+    """
+    try:
+        from app.gammablast import capture_expiry_blast_tape
+        out = capture_expiry_blast_tape(data, getattr(data, "symbol", "NIFTY"), journal=True)
+        return bool(out.get("_score_journaled"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # The live process rewrites this pickle on every publish. A cron fetch that
@@ -216,6 +242,7 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
     # Bundled gamma-blast: expiry day + blast window -> 1-min per-strike stream.
     # The minute loop holds the lock. A later 15-minute fire must not append
     # a second snapshot of the same minute into that file.
+    # Outside the window on expiry, still journal the score + desk (morning gap fix).
     blast_tag = ""
     if _is_expiry_day(data) and _in_blast_window(ist):
         if _blast_already_running():
@@ -223,6 +250,9 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
         else:
             blast_n = _save_blast(data)
             blast_tag = f"  [blast +{blast_n}]" if blast_n else ""
+    elif _is_expiry_day(data):
+        if _save_expiry_score_only(data):
+            blast_tag = "  [expiry score]"
 
     published_tag = "  [published book]" if from_published else ""
     levels = getattr(data, "levels", None)

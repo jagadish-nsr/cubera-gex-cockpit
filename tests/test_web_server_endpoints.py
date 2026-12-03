@@ -1544,6 +1544,7 @@ def test_cockpit_and_go_publish_stage_timing(monkeypatch):
         time.sleep(delay)
         return {"symbol": sym, "window": win, "decision": decision.to_dict()}
 
+    web_server._reset_cockpit_data_cache()
     monkeypatch.setattr(web_server, "_aload_active_dashboard", _load)
     monkeypatch.setattr(web_server, "_build_cockpit_data_sync", _build)
     status, headers, content = asyncio.run(asgi_request("GET", "/api/cockpit-data?symbol=NIFTY"))
@@ -1568,6 +1569,7 @@ def test_cockpit_unavailable_still_reports_the_load_stage(monkeypatch):
         time.sleep(0.03)
         return None
 
+    web_server._reset_cockpit_data_cache()
     monkeypatch.setattr(web_server, "_aload_active_dashboard", _load)
     status, headers, content = asyncio.run(asgi_request("GET", "/api/cockpit-data?symbol=NIFTY"))
     body = json.loads(content)

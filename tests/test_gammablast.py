@@ -685,3 +685,142 @@ def test_sensex_pin_trigger_uses_100_step(tmp_path, monkeypatch):
     assert blast_pin_trusted(res) is True
     assert blast_signal_trusted(res) is False
 
+
+
+def test_capture_expiry_blast_tape_journals_desk_fields(tmp_path, monkeypatch):
+    """Headless path: evaluate → attach → journal carries cross/study columns."""
+    from datetime import date, datetime, timezone
+    from types import SimpleNamespace
+    import app.gammablast as gb
+    import app.expiry_desk as ed
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path)
+    monkeypatch.setattr(ed, "_ROOT", tmp_path / "desk")
+    ed.reset_expiry_desk()
+    gb._score_written.clear()
+
+    fetched = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)  # 14:30 IST
+    oi = [
+        {"strike": 83400, "call_ltp": 80.0, "put_ltp": 90.0, "call_oi": 1000, "put_oi": 800},
+        {"strike": 83500, "call_ltp": 40.0, "put_ltp": 120.0, "call_oi": 900, "put_oi": 700},
+        {"strike": 83300, "call_ltp": 120.0, "put_ltp": 50.0, "call_oi": 700, "put_oi": 900},
+    ]
+    levels = SimpleNamespace(
+        spot=83350.0, call_wall=83500.0, put_wall=83300.0, magnet=83400.0,
+        max_pain=83400.0, total_net_gex=-1e9, flags=[], near_book_expired=False,
+    )
+    dash = SimpleNamespace(
+        levels=levels, oi_strikes=oi, fetched_at=fetched, source="dhan",
+        expiries=[date(2026, 12, 3)], symbol="SENSEX",
+    )
+
+    def fake_eval(d, sym):
+        return {
+            "score": 40, "state": "COILING", "badge": "GAMMA BLAST: COILING",
+            "is_expiry": True, "in_blast_window": True, "primary_strike": 83400.0,
+            "cover_known": True, "cover_frac": -0.1, "cover_side": "call",
+            "ignition_pts": 10, "proximity_pts": 20, "regime_pts": 5,
+            "pin_geometry": False, "sustain_score": 40, "sustain_grade": "WEAK / unconfirmed",
+            "spot_stalled": False,
+        }
+
+    monkeypatch.setattr(gb, "evaluate_dashboard_gamma_blast", fake_eval)
+    out = gb.capture_expiry_blast_tape(dash, "SENSEX", journal=True)
+    assert out.get("study_gate") == "on"
+    assert out.get("verdict_primary") in ("location", "cross")
+    assert out.get("location_score") == 40
+    csv = (tmp_path / "SENSEX" / "2026-12-03.csv").read_text()
+    header = csv.splitlines()[0]
+    assert "verdict_primary" in header and "study_state" in header and "cross_score" in header
+    assert "location_score" in header and "near_book_expired" in header
+    book = ed._load("SENSEX", "2026-12-03")
+    assert book.get("points"), "headless attach must write desk points"
+
+
+def test_score_journal_header_migrates_desk_columns(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import csv
+    import app.gammablast as gb
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path)
+    gb._score_written.clear()
+    day_dir = tmp_path / "NIFTY"
+    day_dir.mkdir(parents=True)
+    path = day_dir / "2026-11-03.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["timestamp_utc", "time_ist", "date_ist", "symbol", "score"])
+        w.writeheader()
+        w.writerow({"timestamp_utc": "t", "time_ist": "14:00", "date_ist": "2026-11-03",
+                    "symbol": "NIFTY", "score": "20"})
+    fetched = datetime(2026, 11, 3, 9, 1, tzinfo=timezone.utc)  # 14:31 IST
+    result = {
+        "score": 45, "state": "COILING", "primary_strike": 23700,
+        "badge": "GAMMA BLAST: COILING", "in_blast_window": True,
+        "cover_known": True, "cover_frac": -0.1, "cover_side": "call",
+        "ignition_pts": 10, "proximity_pts": 20, "regime_pts": 5,
+        "location_score": 45, "verdict_primary": "location",
+        "study_state": "WATCH+", "study_trade": "—", "study_action": "No entry yet.",
+        "near_book_expired": False,
+    }
+    assert gb.journal_blast_read("NIFTY", 23700.0, result, fetched) is True
+    assert "verdict_primary" in path.read_text().splitlines()[0]
+    rows = list(csv.DictReader(path.open()))
+    assert any(r.get("time_ist") == "14:31" and r.get("verdict_primary") == "location" for r in rows)
+
+
+
+def test_score_journal_backfills_desk_fields_same_minute(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import csv
+    import app.gammablast as gb
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path)
+    gb._score_written.clear()
+    fetched = datetime(2026, 11, 3, 9, 30, tzinfo=timezone.utc)
+    base = {
+        "score": 40, "state": "COILING", "primary_strike": 23700,
+        "badge": "GAMMA BLAST: COILING", "in_blast_window": True,
+        "cover_known": True, "cover_frac": -0.1, "cover_side": "call",
+        "ignition_pts": 10, "proximity_pts": 20, "regime_pts": 5,
+        "location_score": 40,
+    }
+    assert gb.journal_blast_read("NIFTY", 23700.0, base, fetched) is True
+    richer = dict(base, cross_score=72, verdict_primary="cross", study_state="WATCH+", study_trade="—")
+    assert gb.journal_blast_read("NIFTY", 23700.0, richer, fetched) is True
+    rows = list(csv.DictReader((tmp_path / "NIFTY" / "2026-11-03.csv").open()))
+    assert len(rows) == 1
+    assert rows[0]["score"] == "40"
+    assert rows[0]["cross_score"] == "72"
+    assert rows[0]["verdict_primary"] == "cross"
+
+
+def test_capture_skips_score_journal_when_attach_fails(tmp_path, monkeypatch):
+    from datetime import date, datetime, timezone
+    from types import SimpleNamespace
+    import app.gammablast as gb
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path)
+    gb._score_written.clear()
+    fetched = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    levels = SimpleNamespace(
+        spot=83350.0, call_wall=83500.0, put_wall=83300.0, magnet=83400.0,
+        near_book_expired=False,
+    )
+    dash = SimpleNamespace(
+        levels=levels, oi_strikes=[], fetched_at=fetched, source="dhan",
+        expiries=[date(2026, 12, 3)], symbol="SENSEX",
+    )
+    monkeypatch.setattr(gb, "evaluate_dashboard_gamma_blast", lambda d, s: {
+        "score": 40, "state": "COILING", "badge": "GAMMA BLAST: COILING",
+        "is_expiry": True, "in_blast_window": True, "primary_strike": 83400.0,
+        "cover_known": True, "cover_frac": -0.1, "cover_side": "call",
+        "ignition_pts": 10, "proximity_pts": 20, "regime_pts": 5,
+    })
+    monkeypatch.setattr(
+        "app.expiry_desk.attach_expiry",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    out = gb.capture_expiry_blast_tape(dash, "SENSEX", journal=True)
+    assert out.get("_attach_failed") is True
+    assert out.get("_score_journaled") is False
+    assert not (tmp_path / "SENSEX").exists()

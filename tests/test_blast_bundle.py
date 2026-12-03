@@ -77,14 +77,18 @@ def test_other_process_does_not_append_the_blast_file(tmp_path, monkeypatch):
 
 
 def test_is_expiry_day_matches_nearest_expiry_today():
-    # fetched 05:00 UTC 2026-06-30 -> 10:30 IST 2026-06-30.
+    # fetched 05:00 UTC 2026-06-30 -> 10:30 IST 2026-06-30 (Nifty Tuesday).
     fa = datetime(2026, 6, 30, 5, 0, tzinfo=timezone.utc)
-    today = SimpleNamespace(fetched_at=fa, expiries=[date(2026, 6, 30), date(2026, 7, 7)])
-    later = SimpleNamespace(fetched_at=fa, expiries=[date(2026, 7, 7)])
-    empty = SimpleNamespace(fetched_at=fa, expiries=[])
+    today = SimpleNamespace(fetched_at=fa, expiries=[date(2026, 6, 30), date(2026, 7, 7)], symbol="NIFTY")
+    later = SimpleNamespace(fetched_at=fa, expiries=[date(2026, 7, 7)], symbol="NIFTY")
+    empty = SimpleNamespace(fetched_at=fa, expiries=[], symbol="NIFTY")
+    wed = SimpleNamespace(
+        fetched_at=datetime(2026, 7, 1, 5, 0, tzinfo=timezone.utc), expiries=[], symbol="NIFTY",
+    )
     assert lt._is_expiry_day(today) is True     # nearest expiry == today
-    assert lt._is_expiry_day(later) is False    # nearest is a week out
-    assert lt._is_expiry_day(empty) is False    # no expiries -> never
+    assert lt._is_expiry_day(later) is False    # nearest is a week out (trust chain)
+    assert lt._is_expiry_day(empty) is True     # empty chain → calendar fallback (Tue)
+    assert lt._is_expiry_day(wed) is False      # empty chain on Wednesday → not expiry
 
 
 def _blast_row(spot, call, put, fetched):
