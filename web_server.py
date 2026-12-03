@@ -3183,6 +3183,13 @@ def _cockpit_data_store(sym: str, win: str, payload: dict) -> None:
                 _COCKPIT_DATA_CACHE.pop(old, None)
 
 
+def _reset_cockpit_data_cache() -> None:
+    """Tests clear the short TTL + inflight table so cases do not poison each other."""
+    with _COCKPIT_DATA_LOCK:
+        _COCKPIT_DATA_CACHE.clear()
+        _COCKPIT_DATA_INFLIGHT.clear()
+
+
 @app.get("/api/cockpit-data")
 @app.get("/api/market/dashboard")
 async def get_cockpit_data(
