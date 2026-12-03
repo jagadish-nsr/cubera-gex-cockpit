@@ -356,28 +356,43 @@ def _hhmm_delta(a: str, b: str) -> int | None:
 
 
 def _study(points: dict, k: float, *, step: float | None = None) -> dict | None:
-    from app.blast_study import hero_verdict_at, series_from_points, study_margin_pts
+    """Live study uses the same point-in-time engine as offline replay (incl. trail / flat exits)."""
+    from app.blast_study import FLAT_BY, TRAIL_PTS, replay_series, series_from_points, study_margin_pts
 
     frame = series_from_points(points, k)
     if frame is None:
         return None
-    verdict = hero_verdict_at(
-        frame, k, float(frame["mins"].iloc[-1]),
-        margin=study_margin_pts(step), step=step,
-    )
-    state = verdict.get("state") or "WATCH"
-    if state in ("LEAN", "RUN") and verdict.get("dir"):
-        action = f"Paper ENTER {verdict['dir']}. Trail 30. Flat 15:25. Nothing is staged."
+    margin = study_margin_pts(step)
+    rows = replay_series(frame, k, margin=margin, step=step)
+    if not rows:
+        return None
+    last = rows[-1]
+    state = last.get("state") or "WATCH"
+    trade = str(last.get("action") or "—")
+    trail = int(TRAIL_PTS)
+    try:
+        if step is not None and float(step) > 0:
+            from app.blast_study import STEP
+            trail = int(round(float(TRAIL_PTS) * (float(step) / float(STEP))))
+    except (TypeError, ValueError):
+        trail = int(TRAIL_PTS)
+    if trade.startswith("ENTER"):
+        action = f"Paper {trade}. Trail {trail}. Flat {FLAT_BY}. Nothing is staged."
+    elif trade.startswith("HOLD"):
+        action = f"Paper HOLD. Trail {trail} from best excursion. Flat {FLAT_BY}. Nothing is staged."
+    elif trade.startswith("EXIT"):
+        action = f"Paper {trade}. Nothing is staged."
     elif state == "FADE":
         action = "Paper flat. The break failed. Nothing is staged."
     else:
-        action = "No entry yet. Trail 30. Flat 15:25."
+        action = f"No entry yet. Trail {trail}. Flat {FLAT_BY}."
     return {
         "state": state,
-        "dir": verdict.get("dir"),
-        "rdelta": verdict.get("rdelta"),
-        "move3": verdict.get("move3"),
+        "dir": last.get("dir"),
+        "rdelta": last.get("rdelta"),
+        "move3": last.get("move3"),
         "action": action,
+        "trade": trade,
         "step": None if step is None else float(step),
     }
 
@@ -672,9 +687,19 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
             blast["study_rdelta"] = study["rdelta"]
             blast["study_move3"] = study["move3"]
             blast["study_action"] = study["action"]
+            blast["study_trade"] = study.get("trade")
         else:
             blast["study_state"] = None
             blast["study_action"] = "Study gate waiting until three timed prints exist at the parity strike."
+            blast["study_trade"] = None
+        # PRD Feature 3: after a confirmed cross, the 0–100 crossover grade is the primary verdict.
+        # Location score stays on the card as a separate map (not overwritten for siren gates).
+        if blast.get("cross_score") is not None:
+            blast["verdict_primary"] = "cross"
+            blast["location_score"] = blast.get("score")
+        else:
+            blast["verdict_primary"] = "location"
+            blast["location_score"] = blast.get("score")
     chart_strike = (freeze or {}).get("atm") or live_strike
     blast["premium_series_strike"] = chart_strike
     blast["premium_series"] = _premium_series(
@@ -930,6 +955,36 @@ def _big_money_profile(symbol: str, day: str, spot: float, *, allow_basis: bool 
     }
 
 
+def session_value_scale(op: float, hi: float, lo: float) -> dict:
+    """TPO candle axis + off-scale threshold from session OHLC.
+
+    Half-range is floored at 0.4% of the open (PRD). ``axis_*`` expands a tight
+    day so the candle scale matches the same floor used for off-scale pins.
+    """
+    half = max((float(hi) - float(lo)) / 2.0, 0.004 * float(op))
+    mid = (float(hi) + float(lo)) / 2.0
+    return {
+        "half_range": half,
+        "mid": mid,
+        "axis_high": max(float(hi), mid + half),
+        "axis_low": min(float(lo), mid - half),
+    }
+
+
+def session_off_scale(levels, mid: float, half: float) -> list[dict]:
+    """Walls/magnet more than 2× half-range from mid are off the TPO candle axis."""
+    off = []
+    for name in ("call_wall", "put_wall", "magnet"):
+        raw = getattr(levels, name, None) if levels is not None else None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val and abs(val - mid) > 2.0 * half:
+            off.append({"label": name.replace("_", " "), "price": round(val, 1)})
+    return off
+
+
 def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> dict:
     """Every-day strip: big-money profile, value map, standing OI + flow, futures board."""
     dt = _ist(now or getattr(dash, "fetched_at", None))
@@ -979,17 +1034,12 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
             close_px = spot or float(series.iloc[-1])
             hi = max(hi, close_px)
             lo = min(lo, close_px)
-            half = max((hi - lo) / 2.0, 0.002 * op)
-            mid = (hi + lo) / 2.0
-            off = []
-            for name in ("call_wall", "put_wall", "magnet"):
-                raw = getattr(levels, name, None) if levels is not None else None
-                try:
-                    val = float(raw)
-                except (TypeError, ValueError):
-                    continue
-                if val and abs(val - mid) > 2.0 * half:
-                    off.append({"label": name.replace("_", " "), "price": round(val, 1)})
+            scale = session_value_scale(op, hi, lo)
+            half = scale["half_range"]
+            mid = scale["mid"]
+            axis_hi = scale["axis_high"]
+            axis_lo = scale["axis_low"]
+            off = session_off_scale(levels, mid, half)
             bins = []
             if prof and prof.get("centers") is not None and prof.get("counts") is not None:
                 # Bucket into at most ~14 visual rungs (preserving POC / VAL / VAH / spot visibility)
@@ -1038,6 +1088,9 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
                 "open": round(op, 1),
                 "high": round(hi, 1),
                 "low": round(lo, 1),
+                "axis_high": round(axis_hi, 1),
+                "axis_low": round(axis_lo, 1),
+                "half_range": round(half, 1),
                 "close": round(close_px, 1),
                 "live_spot": round(spot, 1) if spot else None,
                 "shape": shape.get("shape"),

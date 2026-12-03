@@ -186,13 +186,32 @@ def append_futures_snapshot(rec: dict, timestamp_utc: str, time_ist: str, date_i
     """Append one live futures snapshot (from parse_futures_live) to the intraday
     journal. ``min_gap_minutes`` skips the write if the last row is younger than that
     (keeps a best-effort dashboard capture from double-writing between logger ticks).
-    ``directory`` routes to the feed's own journal (Dhan vs NSE). Returns (path, written)."""
+    ``directory`` routes to the feed's own journal (Dhan vs NSE). Returns (path, written).
+
+    Hard session guard: refuse writes outside the F&O session (through 15:40 IST) so
+    frozen post-close quotes never pollute the intraday tape (PRD §5.7 / NFR-3).
+    """
     if not rec:
         return None, False
     symbol = symbol or rec.get("symbol")
     if not symbol:
         return None, False
     path = _intraday_path(date_ist, symbol, directory)
+    # Session hours through F&O close (15:40). Fail closed on clock parse errors.
+    try:
+        import config
+        from datetime import datetime as _dt
+
+        hhmm = _hhmm(time_ist)
+        if hhmm is None:
+            return path if path.exists() else None, False
+        hour, minute = divmod(int(hhmm), 60)
+        y, m, d = (int(x) for x in str(date_ist).split("-")[:3])
+        wall = _dt(y, m, d, hour, minute, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        if not config.is_market_open(wall, include_fno_extended=True):
+            return path if path.exists() else None, False
+    except Exception:
+        return path if path.exists() else None, False
     if min_gap_minutes and path.exists():
         last = _last_time_ist(path)
         a, b = _hhmm(last), _hhmm(time_ist)

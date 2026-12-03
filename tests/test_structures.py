@@ -229,3 +229,48 @@ def test_calendar_short_nudge_off_magnet_atm():
     assert int(shorts[0][2]) != 25400
     assert shorts[0][3] == "near"
 
+
+
+def test_calm_strangle_prices_credit_and_breakevens():
+    from structures.suggest import suggest_structures
+
+    class L:
+        spot, call_wall, put_wall = 23800, 24000, 23600
+        _oi_strikes = [
+            {"strike": 24000, "call_ltp": 40.0, "put_ltp": 5.0},
+            {"strike": 23600, "call_ltp": 5.0, "put_ltp": 30.0},
+        ]
+
+    cands = suggest_structures(L(), "calm", lot_size=65, strike_step=50)
+    assert cands[0].pricing is not None
+    assert cands[0].pricing["credit_pts"] == 70.0
+    assert cands[0].pricing["credit_inr"] == 70.0 * 65
+    assert cands[0].pricing["breakeven_low"] == 23530.0
+    assert cands[0].pricing["breakeven_high"] == 24070.0
+
+
+def test_news_override_at_impact_5():
+    """PRD: impact ≥5 on the dash surfaces news_override in the structures pack."""
+    from types import SimpleNamespace
+    import web_server as ws
+
+    class Levels:
+        spot, call_wall, put_wall = 23800, 24000, 23600
+        magnet = 23850
+        total_net_gex = 1e12
+
+    dash = SimpleNamespace(
+        levels=Levels(),
+        oi_strikes=[],
+        expiries=[],
+        symbol="NIFTY",
+        view=None,
+        news={"impact": 5, "top": "RBI surprise"},
+    )
+    idx = SimpleNamespace(lot_size=65, strike_step=50, symbol="NIFTY")
+    pack = ws._concentration_structures(dash, idx)
+    assert pack["news_override"] is not None
+    assert pack["news_override"]["impact"] == 5.0
+    assert "RBI surprise" in pack["news_override"]["banner"]
+    dash.news = {"impact": 4, "top": "noise"}
+    assert ws._concentration_structures(dash, idx)["news_override"] is None

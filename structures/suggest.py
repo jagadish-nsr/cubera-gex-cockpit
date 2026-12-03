@@ -22,6 +22,7 @@ class CandidateStructure:
     exit_by: str = ""
     expiry_note: str = ""   # set on expiry day (pin vs gamma-blast context)
     illustrative: bool = True
+    pricing: dict | None = None  # credit / BEs / payoff note when premiums are available
 
 
 def _round_strike(x: float, step: int = 50) -> int:
@@ -300,6 +301,53 @@ def _nudge_short_off_magnet(short_k: int, magnet: float | None, step: int, side:
     return short_k
 
 
+def price_short_strangle(
+    oi_strikes,
+    call_k: int,
+    put_k: int,
+    lot_size: int,
+) -> dict | None:
+    """Net credit, ₹ credit, and expiry break-evens for an illustrative short strangle.
+
+    Uses live call/put LTPs at the wall strikes. None when either premium is missing.
+    """
+    if not oi_strikes or lot_size <= 0:
+        return None
+    call_ltp = put_ltp = None
+    for row in oi_strikes or []:
+        try:
+            k = int(float(row.get("strike")))
+        except (TypeError, ValueError):
+            continue
+        if k == int(call_k) and row.get("call_ltp") is not None:
+            try:
+                call_ltp = float(row["call_ltp"])
+            except (TypeError, ValueError):
+                pass
+        if k == int(put_k) and row.get("put_ltp") is not None:
+            try:
+                put_ltp = float(row["put_ltp"])
+            except (TypeError, ValueError):
+                pass
+    if call_ltp is None or put_ltp is None or call_ltp < 0 or put_ltp < 0:
+        return None
+    credit = round(call_ltp + put_ltp, 2)
+    return {
+        "call_ltp": round(call_ltp, 2),
+        "put_ltp": round(put_ltp, 2),
+        "credit_pts": credit,
+        "credit_inr": round(credit * int(lot_size), 0),
+        "breakeven_low": round(float(put_k) - credit, 1),
+        "breakeven_high": round(float(call_k) + credit, 1),
+        "payoff_note": (
+            f"Max credit {credit:g} pts (₹{credit * int(lot_size):,.0f}/lot). "
+            f"Break-evens {float(put_k) - credit:,.1f} / {float(call_k) + credit:,.1f}. "
+            f"Loss wings beyond those. Paper only."
+        ),
+    }
+
+
+
 def _base_structures(
     levels,
     vol_regime,
@@ -359,6 +407,25 @@ def _base_structures(
             strangle_pw = _nudge_short_off_magnet(strangle_pw, avoid, step, -1)
             if strangle_cw <= strangle_pw:
                 strangle_cw = strangle_pw + step
+            priced = None
+            try:
+                oi = getattr(levels, "oi_strikes", None)
+            except Exception:
+                oi = None
+            # levels may be a plain object; caller can attach oi_strikes on it for pricing
+            if oi is None:
+                oi = getattr(levels, "_oi_strikes", None)
+            priced = price_short_strangle(oi, strangle_cw, strangle_pw, lot_size)
+            if priced:
+                risk = (
+                    f"{priced['payoff_note']} Wings undefined without a hedge. Lot {lot_size}."
+                )
+            else:
+                risk = (
+                    f"Illustrative. Max loss on either wing is undefined without a hedge. "
+                    f"Break-evens ≈ {strangle_pw:,} − credit and {strangle_cw:,} + credit "
+                    f"once premiums price. Lot {lot_size}."
+                )
             primary = CandidateStructure(
                 name="Short strangle (sell walls)",
                 legs=[("SELL", "C", strangle_cw), ("SELL", "P", strangle_pw)],
@@ -368,12 +435,9 @@ def _base_structures(
                     f"{strangle_pw:,} and the call-gamma strike {strangle_cw:,}."
                     f"{coincident_note} Paper only — wings are undefined risk. You confirm."
                 ),
-                risk_note=(
-                    f"Illustrative. Max loss on either wing is undefined without a hedge. "
-                    f"Break-evens ≈ {strangle_pw:,} − credit and {strangle_cw:,} + credit "
-                    f"(credit from live premiums on the card). Lot {lot_size}."
-                ),
+                risk_note=risk,
                 exit_by=exit_by,
+                pricing=priced,
             )
 
             ic_legs = [

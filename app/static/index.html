@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.53">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.55">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -618,11 +618,13 @@
               <span id="book-structure-bucket"
                 style="font-size:0.72rem;font-weight:750;background:var(--surface-2);border:1px solid var(--line);padding:3px 10px;border-radius:5px">—</span>
             </div>
+            <div id="book-structure-news" class="session-desk-sub" style="display:none;color:var(--warn);margin:0 0 8px;font-weight:700"></div>
             <p id="book-structure-playbook" style="font-size:0.82rem;color:var(--ink);margin:0 0 8px"></p>
             <div id="book-structure-variants" style="display:flex;gap:8px;margin-bottom:8px"></div>
             <div id="book-structure-legs"
               style="font-family:var(--mono);font-size:0.84rem;font-weight:700;margin-bottom:6px"></div>
             <p id="book-structure-why" style="font-size:0.8rem;color:var(--ink-mute);margin:0 0 4px"></p>
+            <p id="book-structure-pricing" style="font-size:0.78rem;color:var(--ink);margin:0 0 4px;font-family:var(--mono)"></p>
             <p id="book-structure-risk" style="font-size:0.78rem;color:var(--ink);margin:0"></p>
             <p style="font-size:0.72rem;color:var(--ink-mute);margin:8px 0 0">Paper only. You confirm. Nothing is
               sent.</p>
@@ -940,6 +942,7 @@
             </div>
           </div>
           <div id="expiry-live" style="display:none">
+            <div id="expiry-news-banner" class="session-desk-sub" style="display:none;color:var(--warn);margin:0 0 10px;font-weight:700"></div>
             <div class="exp-grid">
               <div class="exp-col-left">
                 <div class="repricer-card" id="expiry-ladder-card">
@@ -955,7 +958,7 @@
                   </div>
                 </div>
                 <div id="gamma-blast-card" class="gamma-blast-row">
-                  <small>Location score · 13:00 clock
+                  <small id="gamma-blast-score-label">Blast verdict · 0–100
                     <a class="gamma-blast-guide-link" href="/guide/gamma_blast_scoring_guide" target="_blank"
                       title="How the live blast score and true-vs-fake grade are computed">Scoring ↗</a>
                   </small>
@@ -2651,7 +2654,7 @@
               <div
                 style="margin-top:10px;background:var(--surface-2);border-radius:6px;padding:9px 12px;font-size:0.70rem;color:var(--ink-mute);line-height:1.45;border:1px solid var(--line)">
                 <b style="color:var(--ink-2)">Phase B confound control:</b> A headline burst with keyword-weighted
-                impact of 6 or more flags an outside shock. The positioning map does not override the headline.
+                impact of 5 or more flags an outside shock. The positioning map does not override the headline.
               </div>
             </div>
           </div>
@@ -3415,7 +3418,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=6.87"></script>
+  <script src="/static/js/cockpit.js?v=6.90"></script>
 </body>
 
 </html>

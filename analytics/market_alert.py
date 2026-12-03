@@ -470,19 +470,25 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
     step = _f(dash.get("strike_step"), 50.0)
     regime = str((kpis.get("regime") or {}).get("val") or "NEUTRAL").upper()
     blast = dash.get("gamma_blast") or {}
-    try:
-        blast_score = int(blast.get("score") or 0)
-    except (TypeError, ValueError):
-        blast_score = 0
     # Loud EXPIRY BLAST only for non-pin expansion ACTIVE. PIN/COMPRESS is a
     # concentration map (Sensex 19 Nov) — do not siren it as a blast.
+    # Display score follows desk primary (cross_score after confirm).
     is_expiry_blast = False
     is_expiry_pin = False
     try:
-        from app.gammablast import blast_expansion_trusted, blast_pin_trusted
+        from app.gammablast import (
+            blast_expansion_trusted,
+            blast_pin_trusted,
+            blast_primary_score,
+        )
+        blast_score = blast_primary_score(blast)
         is_expiry_blast = blast_expansion_trusted(blast)
         is_expiry_pin = (not is_expiry_blast) and blast_pin_trusted(blast)
     except Exception:
+        try:
+            blast_score = int(blast.get("score") or 0)
+        except (TypeError, ValueError):
+            blast_score = 0
         is_expiry_blast = bool(blast.get("is_expiry")) and blast_score >= 60 and (
             blast.get("cover_known") is True
             and blast.get("pin_geometry") is not True

@@ -1724,14 +1724,25 @@
     return badge.includes("GAMMA PIN") || badge.includes("COMPRESS");
   }
 
+  function blastPrimaryScore(blast) {
+    // Mirrors blast_primary_score: crossover grade after confirm, else location score.
+    const gb = blast || {};
+    const verdict = String(gb.verdict_primary || "").toLowerCase();
+    const cross = Number(gb.cross_score);
+    if ((verdict === "cross" || (gb.is_expiry && Number.isFinite(cross))) && Number.isFinite(cross)) {
+      return cross;
+    }
+    const loc = Number(gb.score);
+    return Number.isFinite(loc) ? loc : 0;
+  }
+
   function blastSignalTrusted(blast) {
     // Expansion ACTIVE only — mirrors blast_expansion_trusted (not PIN/COMPRESS).
     const gb = blast || {};
     if (!gb.is_expiry) return false;
     if (gb.spot_stalled) return false;
     if (blastIsPin(gb)) return false;
-    const score = Number(gb.score || 0);
-    if (!(score >= 60)) return false;
+    if (!(blastPrimaryScore(gb) >= 60)) return false;
     const rawState = String(gb.state || "").toUpperCase();
     const badge = String(gb.badge || "").toUpperCase();
     if (rawState !== "TRIGGERED" && !badge.includes(": ACTIVE")) return false;
@@ -1746,6 +1757,7 @@
 
   function blastImminentCoil(blast) {
     // Heartbeat only for upper-coil + covering + non-pin (Sensex 19 Nov noise cut).
+    // Coil is a nearness map — always location score, never crossover grade.
     const gb = blast || {};
     if (!gb.is_expiry || gb.spot_stalled) return false;
     if (blastIsPin(gb)) return false;
@@ -1983,6 +1995,23 @@
       quietLine.textContent = `This tab stays quiet${nxt}. Preview layout draws the afternoon screen with a PREVIEW stamp on every row and does not arm audio.`;
     }
 
+    // On real expiry, Suggested Play yields to blast + study on this tab.
+    const structCard = document.getElementById("book-structure-card");
+    if (structCard && realExpiry) structCard.style.display = "none";
+
+    // News ≥5 override still must show on expiry (structure card is hidden).
+    const expiryNews = document.getElementById("expiry-news-banner");
+    if (expiryNews) {
+      const ov = (data && data.structures && data.structures.news_override) || null;
+      if (realExpiry && ov && ov.banner) {
+        expiryNews.style.display = "block";
+        expiryNews.textContent = ov.banner;
+      } else {
+        expiryNews.style.display = "none";
+        expiryNews.textContent = "";
+      }
+    }
+
     // Ladder card (Morning vs Afternoon)
     const ladderTitle = document.getElementById("expiry-ladder-title");
     const ladderSub = document.getElementById("expiry-ladder-sub");
@@ -2060,7 +2089,8 @@
       } else if (gb.watching) {
         clocks.textContent = "Watching. Anchors freeze at 13:45, or when you press Freeze now.";
       } else if (gb.cross_state === "no_cross") {
-        clocks.textContent = "No cross yet. The location score is a separate clock.";
+        const loc = gb.location_score != null ? gb.location_score : gb.score;
+        clocks.textContent = `No cross yet. Location score ${loc != null ? loc : "—"} is a separate map.`;
       } else if (gb.cross_state === "unconfirmed") {
         clocks.textContent = "Crossed, not yet confirmed (10 pts for 45 s). No crossover grade until it is.";
       } else {
@@ -2070,6 +2100,8 @@
           const word = g.includes("TRUE") ? "TRUE" : g.includes("WEAK") ? "WEAK" : g.includes("FAKE") ? "FAKE" : "graded";
           bits.push(`Crossover grade ${gb.cross_score}/100 · ${word}`);
         }
+        const loc = gb.location_score != null ? gb.location_score : gb.score;
+        if (loc != null) bits.push(`Location ${loc}`);
         if (gb.ignition_clock) bits.push(`Ignition ${gb.ignition_clock}`);
         if (gb.pin_flag) bits.push(gb.pin_flag);
         if (gb.ignition_notice) bits.push("Early ignition notice");
@@ -2225,19 +2257,21 @@
         study.innerHTML = `<div class="session-desk-sub">${esc(gb.study_action || "Study gate off. Siren uses the location score and cover grade only.")}</div>`;
       } else {
         const st = String(gb.study_state || "WATCH").toUpperCase();
+        const trade = String(gb.study_trade || "").toUpperCase();
         // Neutral stepper labels. Internal LEAN/RUN/FADE stay for the siren gate; the UI does not say lean/fade/run.
         const steps = [
           { id: "WATCH", label: "WATCH", on: st === "WATCH" },
           { id: "WATCH+", label: "WATCH+", on: st === "WATCH+" },
           { id: "15:00", label: "15:00", on: false },
-          { id: "HELD", label: "HELD", on: st === "LEAN" || st === "RUN" },
-          { id: "FAILED", label: "FAILED", on: st === "FADE" },
+          { id: "HELD", label: "HELD", on: st === "LEAN" || st === "RUN" || trade.startsWith("HOLD") || trade.startsWith("ENTER") },
+          { id: "FAILED", label: "FAILED", on: st === "FADE" || trade.startsWith("EXIT") },
         ];
-        const paperCell = st === "LEAN" || st === "RUN"
-          ? "Paper ENTER"
-          : st === "FADE"
-            ? "Paper flat"
-            : "No entry";
+        let paperCell = "No entry";
+        if (trade.startsWith("ENTER")) paperCell = `Paper ${trade}`;
+        else if (trade.startsWith("HOLD")) paperCell = "Paper HOLD";
+        else if (trade.startsWith("EXIT")) paperCell = `Paper ${trade}`;
+        else if (st === "LEAN" || st === "RUN") paperCell = "Paper ENTER";
+        else if (st === "FADE") paperCell = "Paper flat";
         const stepper = `<div class="exp-stepper">${steps.map((s) =>
           `<div class="exp-step${s.on ? " is-active" : ""}">${s.label}${stamp}</div>`
         ).join("")}</div>`;
@@ -2246,7 +2280,7 @@
           <div class="expiry-study-grid">
             <div class="expiry-study-cell"><small>Realized delta, 10-min OLS</small><b>${gb.study_rdelta == null ? "—" : esc(gb.study_rdelta)}</b></div>
             <div class="expiry-study-cell"><small>Points since 15:00</small><b>${gb.study_move3 == null ? "—" : esc(gb.study_move3)}</b></div>
-            <div class="expiry-study-cell"><small>Paper · trail 30 · flat 15:25</small><b>${esc(paperCell)}</b></div>
+            <div class="expiry-study-cell"><small>Paper · trail · flat 15:25</small><b>${esc(paperCell)}</b></div>
           </div>
           <div class="session-desk-sub">${esc(gb.study_action || "Waiting for three minute prints at the parity strike.")}</div>`;
       }
@@ -2347,18 +2381,22 @@
           </div>`;
       }).join("");
 
-      // Today's vertical candle on the same hi..lo price range
-      const hi = Number(va.high || 0), lo = Number(va.low || 0);
-      const op = Number(va.open || lo), cl = Number(va.close || spotPx || op);
+      // Today's vertical candle on the floored axis (0.4% half-range) so off-scale pins match.
+      const sessHi = Number(va.high || 0), sessLo = Number(va.low || 0);
+      const hi = Number(va.axis_high != null ? va.axis_high : sessHi);
+      const lo = Number(va.axis_low != null ? va.axis_low : sessLo);
+      const op = Number(va.open || sessLo), cl = Number(va.close || spotPx || op);
       const span = hi - lo || 1;
       const cH = 164;
       const cy = (px) => Math.max(0, Math.min(cH, ((hi - Number(px)) / span) * cH));
       const bTop = Math.min(cy(op), cy(cl));
       const bH = Math.max(6, Math.abs(cy(op) - cy(cl)));
       const up = cl >= op;
-      const offItems = (va.off_scale || []).map((o) =>
-        `<div class="sd-off-scale"><b>${fmt(o.price)}</b> ${esc(o.label)} off scale</div>`
-      ).join("");
+      const midPx = (sessHi + sessLo) / 2.0;
+      const offItems = (va.off_scale || []).map((o) => {
+        const above = Number(o.price) >= midPx;
+        return `<div class="sd-off-scale is-${above ? "top" : "bot"}"><b>${fmt(o.price)}</b> ${esc(o.label)} · ${above ? "↑" : "↓"} off scale</div>`;
+      }).join("");
 
       const bl = va.book_levels || {};
       const railList = [
@@ -3913,16 +3951,33 @@
   }
 
   function renderBookStructure(pack) {
+    const card = document.getElementById("book-structure-card");
     const bucketEl = document.getElementById("book-structure-bucket");
     const playEl = document.getElementById("book-structure-playbook");
+    const newsEl = document.getElementById("book-structure-news");
     const variantsEl = document.getElementById("book-structure-variants");
     const legsEl = document.getElementById("book-structure-legs");
     const whyEl = document.getElementById("book-structure-why");
+    const pricingEl = document.getElementById("book-structure-pricing");
     const riskEl = document.getElementById("book-structure-risk");
     if (!legsEl || !whyEl || !riskEl) return;
+    // On expiry, Suggested Play yields to Gamma Blast + Study on the Expiry tab.
+    const expiryOn = !!(pack && pack.is_expiry);
+    if (card) card.style.display = expiryOn ? "none" : "block";
+    if (expiryOn) return;
     const candidates = (pack && pack.candidates) || [];
     if (bucketEl) bucketEl.textContent = (pack && pack.bucket_label) || "Middle concentration — wait";
     if (playEl) playEl.textContent = (pack && pack.playbook) || "";
+    if (newsEl) {
+      const ov = pack && pack.news_override;
+      if (ov && ov.banner) {
+        newsEl.style.display = "block";
+        newsEl.textContent = ov.banner;
+      } else {
+        newsEl.style.display = "none";
+        newsEl.textContent = "";
+      }
+    }
     if (variantsEl) variantsEl.innerHTML = "";
     state.structureVariant = 0;
     const paint = (idx) => {
@@ -3931,6 +3986,7 @@
       if (!c) {
         legsEl.textContent = "";
         whyEl.textContent = "Concentration gauge unavailable. Wait.";
+        if (pricingEl) pricingEl.textContent = "";
         riskEl.textContent = "";
         return;
       }
@@ -3940,6 +3996,16 @@
       });
       legsEl.textContent = c.name + (legs.length ? " · " + legs.join("  ·  ") : "");
       whyEl.textContent = c.rationale || "";
+      if (pricingEl) {
+        const p = c.pricing;
+        if (p && p.credit_pts != null) {
+          pricingEl.textContent =
+            `Credit ${p.credit_pts} pts · ₹${Number(p.credit_inr || 0).toLocaleString("en-IN")}/lot · ` +
+            `BE ${Number(p.breakeven_low).toLocaleString("en-IN")} / ${Number(p.breakeven_high).toLocaleString("en-IN")}`;
+        } else {
+          pricingEl.textContent = "";
+        }
+      }
       const bits = [c.risk_note, c.exit_by, c.expiry_note].filter((s) => s && s !== "—");
       riskEl.textContent = bits.join(" · ");
     };
@@ -5571,18 +5637,39 @@
         gbDesc.textContent = data.gamma_blast.description;
         gbDesc.title = data.gamma_blast.description || "";
       }
+      const gb = data.gamma_blast || {};
+      const scoreLabel = document.getElementById("gamma-blast-score-label");
+      // PRD Feature 3: confirmed crossover grade is the primary 0–100; location score is secondary.
+      const crossScore = gb.cross_score != null && gb.cross_score !== "" ? Number(gb.cross_score) : null;
+      const locScore = gb.location_score != null && gb.location_score !== ""
+        ? Number(gb.location_score)
+        : (gb.score != null && gb.score !== "" ? Number(gb.score) : null);
+      const primaryScore = (gb.is_expiry && Number.isFinite(crossScore)) ? crossScore : locScore;
       if (gbScore) {
-        const rawScore = data.gamma_blast && data.gamma_blast.score;
-        gbScore.textContent = rawScore == null ? "—" : `${rawScore} / 100`;
+        gbScore.textContent = primaryScore == null || !Number.isFinite(primaryScore) ? "—" : `${primaryScore} / 100`;
+        if (gb.is_expiry && Number.isFinite(crossScore) && Number.isFinite(locScore)) {
+          gbScore.title = `Crossover grade (PRD). Location score ${locScore}.`;
+        } else {
+          gbScore.title = "";
+        }
+      }
+      if (scoreLabel) {
+        const guide = scoreLabel.querySelector("a.gamma-blast-guide-link");
+        const guideHtml = guide ? guide.outerHTML : "";
+        if (gb.is_expiry && Number.isFinite(crossScore)) {
+          scoreLabel.innerHTML = `Crossover grade · 0–100 ${guideHtml}`;
+        } else if (gb.is_expiry) {
+          scoreLabel.innerHTML = `Location score · waiting on cross ${guideHtml}`;
+        } else {
+          scoreLabel.innerHTML = `Location score · 13:00 clock ${guideHtml}`;
+        }
       }
 
-      const scoreVal = data.gamma_blast && data.gamma_blast.score == null
-        ? null
-        : Number(data.gamma_blast.score);
+      const scoreVal = primaryScore;
       let themeColor = "var(--go)";
-      if (scoreVal >= 60 || (data.gamma_blast && data.gamma_blast.state === "TRIGGERED")) {
+      if (scoreVal >= 60 || (gb.state === "TRIGGERED") || (Number.isFinite(crossScore) && crossScore >= 60)) {
         themeColor = "var(--stop)";
-      } else if (scoreVal >= 35 || (data.gamma_blast && data.gamma_blast.state === "COILING")) {
+      } else if (scoreVal >= 35 || (gb.state === "COILING")) {
         themeColor = "var(--spark)";
       }
 
@@ -6713,7 +6800,7 @@
     const step = Number(dash.strike_step || 50) || 50;
     const regime = String(kpis.regime ? kpis.regime.val : "NEUTRAL").toUpperCase();
     const blast = dash.gamma_blast || {};
-    const blastScore = Number(blast.score || 0);
+    const blastScore = blastPrimaryScore(blast);
     const isExpiryBlast = blastSignalTrusted(blast);
     const isExpiryPin = !isExpiryBlast && (() => {
       const gb = blast || {};

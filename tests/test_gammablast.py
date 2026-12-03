@@ -521,6 +521,42 @@ def test_blast_pin_and_imminent_helpers():
     assert blast_imminent_coil({**imminent, "score": 42}) is False
 
 
+def test_blast_primary_score_and_expansion_gate_follow_cross():
+    from app.gammablast import blast_expansion_trusted, blast_primary_score
+
+    base = {
+        "is_expiry": True,
+        "state": "TRIGGERED",
+        "badge": "GAMMA BLAST: ACTIVE",
+        "cover_known": True,
+        "primary_strike": 24550,
+        "ignition_pts": 20,
+        "proximity_pts": 25,
+        "regime_pts": 15,
+        "study_gate": "on",
+        "study_state": "LEAN",
+    }
+    # Pre-cross: location score drives the gate.
+    loc = {**base, "score": 66, "verdict_primary": "location"}
+    assert blast_primary_score(loc) == 66
+    assert blast_expansion_trusted(loc) is True
+    # Confirmed weak cross demotes the siren even if location is high.
+    weak = {
+        **base,
+        "score": 66,
+        "cross_score": 40,
+        "verdict_primary": "cross",
+        "sustain_grade": "WATCH",
+        "cross_grade": "WATCH",
+    }
+    assert blast_primary_score(weak) == 40
+    assert blast_expansion_trusted(weak) is False
+    # Strong cross keeps the siren.
+    strong = {**weak, "cross_score": 85}
+    assert blast_primary_score(strong) == 85
+    assert blast_expansion_trusted(strong) is True
+
+
 def test_journal_refuses_incomplete_triggered(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     import app.gammablast as gb
