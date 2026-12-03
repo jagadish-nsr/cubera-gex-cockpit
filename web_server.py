@@ -3957,6 +3957,19 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         "value_area": value_area,
     }
     try:
+        from data.journal.strike_sr_store import cockpit_payload as _strike_sr_payload
+        payload["strike_sr"] = _strike_sr_payload(sym, spot=float(spot) if spot else None)
+    except Exception as exc:
+        log.debug("strike_sr: %s", exc)
+        payload["strike_sr"] = {
+            "symbol": sym,
+            "spot": spot,
+            "resistances": [],
+            "supports": [],
+            "broken": [],
+            "alerts": [],
+        }
+    try:
         from analytics.position_context import holdings_for
         payload["participant_holdings"] = holdings_for(None)
     except Exception as exc:
@@ -4618,6 +4631,29 @@ async def get_wall_chase_watch(window: Optional[str] = None):
         out = await asyncio.to_thread(_wall_chase_watch_all_sync, win)
         _WCW_CACHE[win] = (time.monotonic(), out)
         return out
+
+
+@app.get("/api/strike-sr")
+async def get_strike_sr(symbol: Optional[str] = None, evaluate: int = 0):
+    """Cash-index wick-reject S/R levels (multi-day store + optional live eval)."""
+    from data.journal.strike_sr_store import cockpit_payload as _sr_payload
+
+    sym = (symbol or _ACTIVE_STATE.get("symbol") or "NIFTY").upper().replace("-FUT", "")
+    spot = None
+    try:
+        dash = await _aload_active_dashboard(sym, "current_week")
+        if dash and getattr(dash, "spot", None):
+            spot = float(dash.spot)
+    except Exception:
+        pass
+    if evaluate:
+        try:
+            from analytics.strike_sr_live import evaluate_symbol_cash_sr
+            await asyncio.to_thread(evaluate_symbol_cash_sr, sym, spot=spot, force=True)
+        except Exception as exc:
+            log.debug("strike-sr evaluate: %s", exc)
+    return _sr_payload(sym, spot=spot)
+
 
 
 # Each call is ~2 ms of work per index (26-Nov profile). It was slow in session (p50
@@ -9558,23 +9594,24 @@ async def log_market_alert(payload: dict = Body(...)):
 
     entry_id = f"alert-{sym.lower()}-{int(now_ist.timestamp())}"
     trigger_txt = str(payload.get("trigger") or "").strip()
-    # One kill per card: when a watch episode is open, the ledger kill is the only kill printed.
-    # The Risk line repeats trigger and kill, so it is shown only when no episode carries them.
+    regime_type = str(payload.get("regime_type") or "").strip()
+    playbook = str(payload.get("playbook") or drivers or risk or "").strip()
+    message = str(payload.get("message") or outcome or "").strip()
+    # Concise regime + playbook card. No Outcome/Drivers/Risk template labels.
     if episode:
         body_parts = (
-            f"Outcome: {outcome}" if outcome else "",
+            message or (f"{regime_type} · {stance}" if regime_type or stance else ""),
+            playbook if playbook and playbook not in message else "",
             (
                 f"Triggered at {_clock_only(episode.triggered_at)} IST. "
-                + (f"Trigger: {trigger_txt}. " if trigger_txt else "")
+                + (f"{trigger_txt}. " if trigger_txt else "")
                 + f"Kill {_fmt_lvl(episode.kill_level)} (ledger). Target {_fmt_lvl(episode.target_level)}."
             ),
-            f"Drivers: {_cut_sentences(drivers, 280)}" if drivers else "",
         )
     else:
         body_parts = (
-            f"Outcome: {outcome}" if outcome else "",
-            f"Drivers: {_cut_sentences(drivers, 280)}" if drivers else "",
-            f"Risk: {risk}" if risk else "",
+            message or (f"{regime_type} · {stance}" if regime_type or stance else ""),
+            playbook if playbook and playbook not in (message or "") else "",
         )
     full_body = "\n\n".join(part for part in body_parts if part)
 

@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.55">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.56">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -611,24 +611,16 @@
             <div id="session-desk-body" class="session-desk-sub">Waiting for the session strip.</div>
           </div>
 
-          <div class="ladder-card" id="book-structure-card">
-            <div
-              style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-              <h3 style="font-size:1.05rem;font-weight:800;margin:0">Illustrative structure</h3>
-              <span id="book-structure-bucket"
-                style="font-size:0.72rem;font-weight:750;background:var(--surface-2);border:1px solid var(--line);padding:3px 10px;border-radius:5px">—</span>
+          <section class="ladder-card strike-sr-card" id="strike-sr-card" aria-label="Strike support and resistance">
+            <div class="structural-map-head">
+              <h3>Strike S/R (cash)</h3>
+              <span id="strike-sr-spot" class="structural-map-spot-pill">Spot —</span>
             </div>
-            <div id="book-structure-news" class="session-desk-sub" style="display:none;color:var(--warn);margin:0 0 8px;font-weight:700"></div>
-            <p id="book-structure-playbook" style="font-size:0.82rem;color:var(--ink);margin:0 0 8px"></p>
-            <div id="book-structure-variants" style="display:flex;gap:8px;margin-bottom:8px"></div>
-            <div id="book-structure-legs"
-              style="font-family:var(--mono);font-size:0.84rem;font-weight:700;margin-bottom:6px"></div>
-            <p id="book-structure-why" style="font-size:0.8rem;color:var(--ink-mute);margin:0 0 4px"></p>
-            <p id="book-structure-pricing" style="font-size:0.78rem;color:var(--ink);margin:0 0 4px;font-family:var(--mono)"></p>
-            <p id="book-structure-risk" style="font-size:0.78rem;color:var(--ink);margin:0"></p>
-            <p style="font-size:0.72rem;color:var(--ink-mute);margin:8px 0 0">Paper only. You confirm. Nothing is
-              sent.</p>
-          </div>
+            <p class="structural-map-summary">Wick-only 15m rejects ×2 (spaced), 5m confirm. GOLD / GOLD+ on 3rd or deep pullback.</p>
+            <div id="strike-sr-resistances" class="strike-sr-block" aria-label="Resistances above spot"></div>
+            <div id="strike-sr-supports" class="strike-sr-block" aria-label="Supports below spot"></div>
+            <div id="strike-sr-broken" class="strike-sr-broken" aria-label="Broken or invalidated"></div>
+          </section>
 
           <!-- Decisive GO firing lane (Phase 0) — additive; does not replace existing tabs -->
           <section id="go-firing-lane" class="go-firing-lane" aria-label="Decisive GO">
@@ -671,7 +663,6 @@
                 <span class="alert-live-pulse-dot"></span>
                 <span id="alert-tape-timestamp" class="alert-tape-timestamp">--:--:-- IST</span>
                 <span id="alert-tape-badge" class="alert-tape-badge">STARTING</span>
-                <span id="alert-tape-llm-source" class="alert-tape-llm-source" title="Prose source">Heuristic</span>
                 <a id="alert-tape-help-link" class="alert-tape-help-link"
                    href="/guide/wall_chase_guide" target="_blank" rel="noopener"
                    title="Wall-chase momentum field guide">Help ↗</a>
@@ -679,9 +670,8 @@
               <div class="alert-tape-message">
                 <div id="alert-tape-track" class="alert-tape-track">
                   <div class="alert-tape-line">
-                    <p class="tape-odr-line"><span class="tape-odr-label">Outcome</span> STAY OUT · Confidence LOW. Waiting for a live price.</p>
-                    <p class="tape-odr-line"><span class="tape-odr-label">Drivers</span> The walls and the orderflow tape are still loading.</p>
-                    <p class="tape-odr-line"><span class="tape-odr-label">Risk</span> Trigger: wait for a live price. Kill: a premium paid without a live price is a guess.</p>
+                    <p class="tape-regime-line">Book unclear · STAY OUT · LOW</p>
+                    <p class="tape-playbook-line">Waiting for a live price against the walls.</p>
                   </div>
                 </div>
               </div>
@@ -830,6 +820,25 @@
             <p id="structural-map-summary" class="structural-map-summary">Price neighborhoods with source tags. Confluence first.</p>
             <div id="structural-map-focus" class="structural-map-focus" aria-label="Priority reaction levels"></div>
           </section>
+
+          <div class="ladder-card" id="book-structure-card">
+            <div
+              style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+              <h3 style="font-size:1.05rem;font-weight:800;margin:0">Illustrative structure</h3>
+              <span id="book-structure-bucket"
+                style="font-size:0.72rem;font-weight:750;background:var(--surface-2);border:1px solid var(--line);padding:3px 10px;border-radius:5px">—</span>
+            </div>
+            <div id="book-structure-news" class="session-desk-sub" style="display:none;color:var(--warn);margin:0 0 8px;font-weight:700"></div>
+            <p id="book-structure-playbook" style="font-size:0.82rem;color:var(--ink);margin:0 0 8px"></p>
+            <div id="book-structure-variants" style="display:flex;gap:8px;margin-bottom:8px"></div>
+            <div id="book-structure-legs"
+              style="font-family:var(--mono);font-size:0.84rem;font-weight:700;margin-bottom:6px"></div>
+            <p id="book-structure-why" style="font-size:0.8rem;color:var(--ink-mute);margin:0 0 4px"></p>
+            <p id="book-structure-pricing" style="font-size:0.78rem;color:var(--ink);margin:0 0 4px;font-family:var(--mono)"></p>
+            <p id="book-structure-risk" style="font-size:0.78rem;color:var(--ink);margin:0"></p>
+            <p style="font-size:0.72rem;color:var(--ink-mute);margin:8px 0 0">Paper only. You confirm. Nothing is
+              sent.</p>
+          </div>
 
           <!-- Gamma Price Ladder -->
           <div class="ladder-card">
@@ -3418,7 +3427,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=6.90"></script>
+  <script src="/static/js/cockpit.js?v=6.91"></script>
 </body>
 
 </html>

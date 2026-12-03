@@ -353,6 +353,8 @@ def test_tape_alert_card_has_one_ledger_kill_and_no_wall_chase_chip(monkeypatch,
     assert "Price gets back through" not in entry.body
     assert entry.body.count("(ledger)") == 1
     assert f"Kill {out['kill_level']:,.0f} (ledger)" in entry.body
-    assert entry.body.count("Outcome:") == 1
+    assert "Outcome:" not in entry.body
+    assert "Drivers:" not in entry.body
+    assert "Risk:" not in entry.body
     assert "Triggered at 11:06:20 IST" in entry.body, entry.body
-    assert "Breadth is 11 up and 3 down." in entry.body  # short drivers are kept whole
+    assert "Breadth is 11 up and 3 down." in entry.body  # short playbook note kept whole

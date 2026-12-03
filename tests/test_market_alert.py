@@ -74,9 +74,10 @@ def test_crossed_walls_say_the_map_is_not_a_range():
     )
     assert alert["zone"] == "UNSITUATED"
     assert alert["stance"] == "STAY OUT"
-    assert "do not form a range" in alert["outcome"]
-    assert "23,000" in alert["outcome"]
-    assert "22,500" in alert["outcome"]
+    assert "do not form a range" in alert["message"]
+    assert "23,000" in alert["message"]
+    assert "22,500" in alert["message"]
+    assert alert["regime_type"] in ("Put-heavy", "Caution")
 
 
 def test_put_wall_without_tape_stays_out():
@@ -100,10 +101,13 @@ def test_put_wall_without_tape_stays_out():
     assert alert["zone"] == "TEST_PUT"
     assert alert["stance"] == "STAY OUT"
     assert alert["confidence"] in ("MED", "LOW")
-    assert "put wall" in alert["outcome"].lower()
+    assert alert["regime_type"] == "Call-heavy"
+    assert "Call-heavy · STAY OUT" in alert["message"]
+    assert "put wall" in alert["playbook"].lower()
     assert "22,600" in alert["trigger"] or "22,600" in alert["kill"]
-    assert "Trigger:" in alert["risk"]
-    assert "Kill:" in alert["risk"]
+    assert "Outcome:" not in alert["message"]
+    assert "Drivers:" not in alert["message"]
+    assert "Risk:" not in alert["message"]
 
 
 def test_put_wall_with_bearish_tape_is_put_watch():
@@ -178,13 +182,14 @@ def test_heavy_sector_red_does_not_print_downtrend_when_below_magnet():
     assert alert["scenario"] == "BELOW_SUPPORT"
     assert alert["stance"] == "STAY OUT"
     assert alert["confidence"] == "MED"
-    assert "72" in alert["outcome"]
+    assert alert["regime_type"] == "Call-heavy"
+    assert "72" in alert["message"]
     assert "22,500" in alert["trigger"]
     assert "DOWNTREND" not in alert["badge"]
-    assert "institutional selling" not in alert["drivers"].lower()
-    assert "1 up and 13 down" in alert["drivers"]
-    assert "Call-heavy: calls hold more gamma." in alert["drivers"]
-    assert "Put-heavy" not in alert["drivers"]
+    assert "institutional selling" not in alert["playbook"].lower()
+    assert "1 up and 13 down" not in alert["playbook"]  # breadth stays off the tape
+    assert "Call-heavy" in alert["message"]
+    assert "Put-heavy" not in alert["message"]
 
 
 def test_fresh_sentinel_overlays_geometry():
@@ -224,11 +229,12 @@ def test_fresh_sentinel_overlays_geometry():
     assert alert["stance"] == "PUT WATCH"
     assert "CONTINUATION BEAR" in alert["badge"]
     assert alert["headline"] == "Price is between the walls"
-    assert "Seller sweep" in alert["drivers"]
-    assert "22,520" in alert["risk"]
-    assert "gets back through" in alert["risk"]
+    assert "Seller sweep" in alert["playbook"]
+    assert "22,520" in alert["playbook"]
+    assert "gets back through" in alert["playbook"]
     assert "STRONG DOWNTREND" not in alert["headline"]
-    assert "Call-heavy: calls hold more gamma." in alert["drivers"]
+    assert alert["regime_type"] == "Call-heavy"
+    assert "Call-heavy · PUT WATCH" in alert["message"]
     assert alert["confidence"] in ("HIGH", "MED", "LOW")
 
 
@@ -262,11 +268,11 @@ def test_morning_briefing_names_prior_session_book():
     assert alert["scenario"] == "MORNING_BRIEFING"
     assert alert["stance"] == "STAY OUT"
     assert alert["confidence"] == "LOW"
-    assert "yesterday's book" in alert["outcome"].lower()
-    assert "09:15" in alert["outcome"] or "09:15" in alert["trigger"]
-    assert "22,600" in alert["drivers"]
-    assert "12-10-2026 15:35:00 IST" in alert["drivers"]
-    assert "Put-heavy: puts hold more gamma." in alert["drivers"]
+    assert alert["regime_type"] == "Yesterday's book"
+    assert "yesterday's book" in alert["message"].lower()
+    assert "09:15" in alert["message"] or "09:15" in alert["trigger"]
+    assert "22,600" in alert["playbook"]
+    assert "12-10-2026 15:35:00 IST" in alert["playbook"]
     assert alert["scenario"] != "PRE_OPEN_SETUP"
 
 
@@ -351,11 +357,13 @@ def test_expiry_blast_is_overlay_not_flip_accelerator():
     assert alert["zone"] == "PINNED"
     assert alert["stance"] == "STAY OUT"
     assert "EXPIRY BLAST" in alert["badge"]
-    assert "parity watch" in alert["drivers"]
-    assert "Put-heavy: puts hold more gamma." in alert["drivers"]
-    assert "Call-heavy" not in alert["drivers"]
+    assert "parity watch" in alert["playbook"]
+    assert alert["regime_type"] == "Put-heavy"
+    assert "Put-heavy · STAY OUT" in alert["message"]
+    assert "Call-heavy" not in alert["message"]
     assert "BIG MOVE COMING" not in alert["badge"]
     assert "short-gamma hedging" not in alert["body"]
+    assert alert["text_source"] == "heuristic"
 
 
 def test_expiry_blast_prefix_refuses_component_blind_score():
