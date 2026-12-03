@@ -38,6 +38,7 @@ JOURNAL_DIR = ROOT / "data" / "journal"
 FNO_CLOSE_MIN = 15 * 60 + 40
 CLOSE_PRINT_FROM = "15:30"
 SENTINEL = "SENTINEL_ENGINE"
+STRIKE_SR = "STRIKE_SR_ENGINE"
 _WARNED: set[str] = set()
 
 
@@ -174,6 +175,46 @@ def _settle_one(trade, today: str, after_close: bool, journal_dir: Path | None,
             journal_store.void_trade(
                 trade.trade_id, "VOID_NO_MARK",
                 notes="No entry-day mark and no same-day expiry close; no honest exit price.",
+            )
+            return {"trade_id": trade.trade_id, "rule": "VOID_NO_MARK"}
+        return None
+
+    if trade.exit_by == STRIKE_SR:
+        from data.journal import strike_sr_store as sr_store
+
+        idea = next(
+            (
+                i for i in sr_store.list_ideas(trade.symbol, session_date=entry_day, status="ALL", limit=100)
+                if i.get("paper_trade_id") == trade.trade_id
+            ),
+            None,
+        )
+        if expired and last_expiry == entry_day:
+            done = _settle_at_expiry(trade, last_expiry, journal_dir)
+            if done:
+                return done
+        if idea is not None and float(idea.get("current_ltp") or 0) > 0 \
+                and str(idea.get("updated_ts") or idea.get("created_ts") or "")[:10] == entry_day:
+            mark = float(idea["current_ltp"])
+            ts = str(idea.get("updated_ts") or idea.get("created_ts") or "")
+            journal_store.close_trade(
+                trade.trade_id, -mark, exit_reason="SESSION_END",
+                exit_ts=(ts.replace(" ", "T") if "T" not in ts else ts),
+                notes=f"Session-end mark {mark:.2f} from {idea.get('idea_id')}.",
+            )
+            if str(idea.get("status") or "").upper() == "ACTIVE":
+                sr_store.update_idea_outcome(
+                    idea["idea_id"],
+                    status="SESSION_END",
+                    exit_price=mark,
+                    exit_reason="SESSION_END",
+                    current_ltp=mark,
+                )
+            return {"trade_id": trade.trade_id, "rule": "SESSION_END", "exit": -mark}
+        if entry_day < today:
+            journal_store.void_trade(
+                trade.trade_id, "VOID_NO_MARK",
+                notes="Strike S/R paper: no entry-day mark; no honest exit price.",
             )
             return {"trade_id": trade.trade_id, "rule": "VOID_NO_MARK"}
         return None

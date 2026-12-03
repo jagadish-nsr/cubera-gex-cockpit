@@ -76,11 +76,104 @@ def ensure_schema() -> None:
                 """
             )
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strike_sr_ideas (
+                    idea_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    sr_strike REAL NOT NULL,
+                    kind TEXT NOT NULL,
+                    sr_side TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    opt_type TEXT NOT NULL,
+                    opt_strike REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    spot_entry REAL NOT NULL,
+                    spot_target REAL NOT NULL,
+                    spot_invalidation REAL NOT NULL,
+                    option_entry REAL NOT NULL,
+                    option_target REAL NOT NULL,
+                    option_sl REAL NOT NULL,
+                    max_loss_inr REAL NOT NULL DEFAULT 0,
+                    lot_size INTEGER NOT NULL DEFAULT 0,
+                    expiry TEXT NOT NULL DEFAULT '',
+                    paper_trade_id TEXT,
+                    current_ltp REAL DEFAULT 0,
+                    current_spot REAL DEFAULT 0,
+                    pnl_pts REAL DEFAULT 0,
+                    exit_price REAL,
+                    exit_reason TEXT,
+                    outcome_ts TEXT,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_ts TEXT NOT NULL,
+                    updated_ts TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_strike_sr_sym_status "
                 "ON strike_sr_levels(symbol, status, session_date DESC)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_strike_sr_ideas_sym "
+                "ON strike_sr_ideas(symbol, session_date, status)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strike_sr_prefs (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_ts TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
         _SCHEMA_READY = True
+
+
+def _ensure_prefs_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS strike_sr_prefs (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_ts TEXT NOT NULL
+        )
+        """
+    )
+
+
+def get_pref(key: str, default: Any = None) -> Any:
+    ensure_schema()
+    with _conn() as conn:
+        _ensure_prefs_table(conn)
+        row = conn.execute(
+            "SELECT value_json FROM strike_sr_prefs WHERE key=?", (key,)
+        ).fetchone()
+    if row is None:
+        return default
+    try:
+        return json.loads(row[0])
+    except json.JSONDecodeError:
+        return default
+
+
+def set_pref(key: str, value: Any) -> None:
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            _ensure_prefs_table(conn)
+            conn.execute(
+                """
+                INSERT INTO strike_sr_prefs (key, value_json, updated_ts)
+                VALUES (?,?,?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json=excluded.value_json,
+                    updated_ts=excluded.updated_ts
+                """,
+                (key, json.dumps(value), _now_ist().isoformat()),
+            )
+            conn.commit()
 
 
 def _now_ist() -> datetime:
@@ -371,8 +464,211 @@ def _ui_level(lv: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def upsert_idea(idea: dict[str, Any]) -> None:
+    ensure_schema()
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            # Additive: older processes may have created levels/alerts only.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strike_sr_ideas (
+                    idea_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    sr_strike REAL NOT NULL,
+                    kind TEXT NOT NULL,
+                    sr_side TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    opt_type TEXT NOT NULL,
+                    opt_strike REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    spot_entry REAL NOT NULL,
+                    spot_target REAL NOT NULL,
+                    spot_invalidation REAL NOT NULL,
+                    option_entry REAL NOT NULL,
+                    option_target REAL NOT NULL,
+                    option_sl REAL NOT NULL,
+                    max_loss_inr REAL NOT NULL DEFAULT 0,
+                    lot_size INTEGER NOT NULL DEFAULT 0,
+                    expiry TEXT NOT NULL DEFAULT '',
+                    paper_trade_id TEXT,
+                    current_ltp REAL DEFAULT 0,
+                    current_spot REAL DEFAULT 0,
+                    pnl_pts REAL DEFAULT 0,
+                    exit_price REAL,
+                    exit_reason TEXT,
+                    outcome_ts TEXT,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_ts TEXT NOT NULL,
+                    updated_ts TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO strike_sr_ideas (
+                    idea_id, symbol, sr_strike, kind, sr_side, tier, opt_type, opt_strike,
+                    status, session_date, spot_entry, spot_target, spot_invalidation,
+                    option_entry, option_target, option_sl, max_loss_inr, lot_size, expiry,
+                    paper_trade_id, current_ltp, current_spot, pnl_pts, exit_price,
+                    exit_reason, outcome_ts, meta_json, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(idea_id) DO UPDATE SET
+                    -- Freeze study fill on first insert: never rewrite entry/target/inval.
+                    tier=excluded.tier,
+                    paper_trade_id=COALESCE(excluded.paper_trade_id, strike_sr_ideas.paper_trade_id),
+                    current_ltp=excluded.current_ltp,
+                    current_spot=excluded.current_spot,
+                    pnl_pts=excluded.pnl_pts,
+                    meta_json=excluded.meta_json,
+                    updated_ts=excluded.updated_ts
+                WHERE strike_sr_ideas.status = 'ACTIVE'
+                """,
+                (
+                    idea["idea_id"],
+                    idea["symbol"],
+                    float(idea["sr_strike"]),
+                    idea["kind"],
+                    idea["sr_side"],
+                    idea["tier"],
+                    idea["opt_type"],
+                    float(idea["opt_strike"]),
+                    idea.get("status") or "ACTIVE",
+                    idea["session_date"],
+                    float(idea["spot_entry"]),
+                    float(idea["spot_target"]),
+                    float(idea["spot_invalidation"]),
+                    float(idea["option_entry"]),
+                    float(idea["option_target"]),
+                    float(idea["option_sl"]),
+                    float(idea.get("max_loss_inr") or 0),
+                    int(idea.get("lot_size") or 0),
+                    idea.get("expiry") or "",
+                    idea.get("paper_trade_id"),
+                    float(idea.get("current_ltp") or 0),
+                    float(idea.get("current_spot") or 0),
+                    float(idea.get("pnl_pts") or 0),
+                    idea.get("exit_price"),
+                    idea.get("exit_reason"),
+                    idea.get("outcome_ts"),
+                    json.dumps(idea.get("meta") or {}),
+                    idea.get("created_ts") or now,
+                    now,
+                ),
+            )
+            conn.commit()
+
+
+def get_idea(idea_id: str) -> dict[str, Any] | None:
+    ensure_schema()
+    with _conn() as conn:
+        try:
+            row = conn.execute(
+                "SELECT * FROM strike_sr_ideas WHERE idea_id=?", (idea_id,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    return _row_to_idea(row) if row else None
+
+
+def list_ideas(
+    symbol: str | None = None,
+    *,
+    session_date: str | None = "today",
+    status: str | None = "ACTIVE",
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    ensure_schema()
+    today = _now_ist().strftime("%Y-%m-%d")
+    day = today if session_date == "today" else session_date
+    clauses: list[str] = []
+    params: list[Any] = []
+    if symbol:
+        clauses.append("symbol=?")
+        params.append(symbol.upper().replace("-FUT", ""))
+    if day:
+        clauses.append("session_date=?")
+        params.append(day)
+    if status and status.upper() != "ALL":
+        clauses.append("status=?")
+        params.append(status.upper())
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    with _conn() as conn:
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM strike_sr_ideas{where} ORDER BY created_ts DESC LIMIT ?",
+                params,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    return [_row_to_idea(r) for r in rows]
+
+
+def update_idea_outcome(
+    idea_id: str,
+    *,
+    status: str,
+    exit_price: float | None = None,
+    exit_reason: str | None = None,
+    current_ltp: float | None = None,
+    current_spot: float | None = None,
+    pnl_pts: float | None = None,
+    paper_trade_id: str | None = None,
+    tier: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    ensure_schema()
+    sets = ["status=?", "updated_ts=?"]
+    params: list[Any] = [status, _now_ist().isoformat()]
+    if exit_price is not None:
+        sets.append("exit_price=?")
+        params.append(float(exit_price))
+    if exit_reason is not None:
+        sets.append("exit_reason=?")
+        sets.append("outcome_ts=?")
+        params.append(exit_reason)
+        params.append(_now_ist().isoformat())
+    if current_ltp is not None:
+        sets.append("current_ltp=?")
+        params.append(float(current_ltp))
+    if current_spot is not None:
+        sets.append("current_spot=?")
+        params.append(float(current_spot))
+    if pnl_pts is not None:
+        sets.append("pnl_pts=?")
+        params.append(float(pnl_pts))
+    if paper_trade_id is not None:
+        sets.append("paper_trade_id=?")
+        params.append(paper_trade_id)
+    if tier is not None:
+        sets.append("tier=?")
+        params.append(str(tier))
+    if meta is not None:
+        sets.append("meta_json=?")
+        params.append(json.dumps(meta))
+    params.append(idea_id)
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                f"UPDATE strike_sr_ideas SET {', '.join(sets)} WHERE idea_id=?",
+                params,
+            )
+            conn.commit()
+
+
+def _row_to_idea(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["meta"] = json.loads(d.pop("meta_json") or "{}")
+    except json.JSONDecodeError:
+        d["meta"] = {}
+    return d
+
+
 def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
-    """Shape for /api/cockpit-data: resistances / supports / broken + alerts."""
+    """Shape for /api/cockpit-data: resistances / supports / broken + alerts + ideas."""
     import config as _cfg
 
     sym = _cfg.index_key(symbol)
@@ -396,6 +692,18 @@ def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
             supports.append(ui)
     resistances.sort(key=lambda x: -float(x["strike"]))
     supports.sort(key=lambda x: -float(x["strike"]))
+    ideas = list_ideas(sym, session_date="today", status="ALL", limit=20)
+    active_ideas = [i for i in ideas if str(i.get("status") or "").upper() == "ACTIVE"]
+    done_ideas = [i for i in ideas if str(i.get("status") or "").upper() != "ACTIVE"]
+    efficiency: dict[str, Any] = {}
+    auto_paper = True
+    try:
+        from analytics.strike_sr_ideas import efficiency_metrics, is_auto_paper_enabled
+
+        efficiency = efficiency_metrics(sym, session_date="today")
+        auto_paper = is_auto_paper_enabled()
+    except Exception:
+        log.debug("strike_sr efficiency payload failed", exc_info=True)
     return {
         "symbol": sym,
         "spot": spot,
@@ -403,4 +711,8 @@ def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
         "supports": supports,
         "broken": broken,
         "alerts": list_recent_alerts(sym, limit=10),
+        "ideas": active_ideas,
+        "ideas_done": done_ideas[:8],
+        "efficiency": efficiency,
+        "auto_paper": auto_paper,
     }

@@ -3961,6 +3961,12 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         payload["strike_sr"] = _strike_sr_payload(sym, spot=float(spot) if spot else None)
     except Exception as exc:
         log.debug("strike_sr: %s", exc)
+        auto_paper = True
+        try:
+            from analytics.strike_sr_ideas import is_auto_paper_enabled as _sr_auto
+            auto_paper = bool(_sr_auto())
+        except Exception:
+            pass
         payload["strike_sr"] = {
             "symbol": sym,
             "spot": spot,
@@ -3968,6 +3974,10 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             "supports": [],
             "broken": [],
             "alerts": [],
+            "ideas": [],
+            "ideas_done": [],
+            "efficiency": {},
+            "auto_paper": auto_paper,
         }
     try:
         from analytics.position_context import holdings_for
@@ -4653,6 +4663,36 @@ async def get_strike_sr(symbol: Optional[str] = None, evaluate: int = 0):
         except Exception as exc:
             log.debug("strike-sr evaluate: %s", exc)
     return _sr_payload(sym, spot=spot)
+
+
+@app.post("/api/strike-sr/auto-paper")
+async def strike_sr_auto_paper(payload: dict = Body(...)):
+    """Toggle auto paper for Strike S/R fade ideas (measurement only — no broker)."""
+    from analytics.strike_sr_ideas import is_auto_paper_enabled, set_auto_paper_enabled
+
+    if "enabled" in (payload or {}):
+        set_auto_paper_enabled(bool(payload.get("enabled")))
+    return {"auto_paper": is_auto_paper_enabled()}
+
+
+@app.post("/api/strike-sr/ideas/{idea_id}/confirm-paper")
+async def strike_sr_confirm_paper(idea_id: str):
+    """Explicit confirm: open paper for an ACTIVE Strike S/R idea without one."""
+    from analytics.strike_sr_ideas import confirm_paper_for_idea
+
+    idea = await asyncio.to_thread(confirm_paper_for_idea, idea_id)
+    if idea is None:
+        raise HTTPException(status_code=404, detail="idea not found or not ACTIVE")
+    return idea
+
+
+@app.get("/api/strike-sr/efficiency")
+async def strike_sr_efficiency(symbol: Optional[str] = None, session_date: Optional[str] = None):
+    """Paper efficiency for STRIKE_SR_ENGINE (wins / net / by exit reason)."""
+    from analytics.strike_sr_ideas import efficiency_metrics
+
+    sym = (symbol or _ACTIVE_STATE.get("symbol") or "NIFTY").upper().replace("-FUT", "")
+    return await asyncio.to_thread(efficiency_metrics, sym, session_date=session_date or "today")
 
 
 

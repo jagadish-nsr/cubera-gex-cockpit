@@ -220,6 +220,169 @@ def test_aggregate_bars_marks_incomplete_partial_bucket():
     assert out2[0].incomplete is False
 
 
+def test_fade_levels_one_strike_against_and_two_step_target():
+    from analytics.strike_sr_ideas import levels_for_fade, opt_side_for_level
+
+    r = {"strike": 25800.0, "kind": "upper", "side": "R"}
+    s = {"strike": 25600.0, "kind": "lower", "side": "S"}
+    assert opt_side_for_level(r) == "PE"
+    assert opt_side_for_level(s) == "CE"
+    rl = levels_for_fade(r, spot=25780.0, step=50)
+    assert rl["spot_invalidation"] == 25850.0  # +1 strike against
+    assert rl["spot_target"] == 25700.0  # −2 steps
+    sl = levels_for_fade(s, spot=25620.0, step=50)
+    assert sl["spot_invalidation"] == 25550.0
+    assert sl["spot_target"] == 25700.0
+
+
+def test_mint_idea_opens_paper_when_near(tmp_path, monkeypatch):
+    import data.journal.strike_sr_store as sr_store
+    import data.journal.store as journal_store
+    import analytics.strike_sr_ideas as ideas
+
+    monkeypatch.setattr(sr_store, "_DB_PATH", tmp_path / "strike_sr.db")
+    monkeypatch.setattr(sr_store, "_SCHEMA_READY", False)
+    monkeypatch.setattr(journal_store, "_DB_PATH", tmp_path / "paper.db")
+    journal_store.ensure_schema()
+    monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
+    monkeypatch.setattr(ideas, "_resolve_option_ltp", lambda *a, **k: 42.0)
+    monkeypatch.setattr(ideas, "_expiry_tag", lambda *a, **k: "04DEC2026")
+    monkeypatch.setattr(
+        "data.journal.store.paper_entry_block",
+        lambda *a, **k: "",
+    )
+    ideas._AUTO_PAPER_CACHE = None
+    ideas._AUTO_PAPER_CACHE_AT = 0.0
+    ideas.set_auto_paper_enabled(True)
+
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    level = {
+        "symbol": "NIFTY",
+        "strike": 25800.0,
+        "kind": "upper",
+        "side": "R",
+        "tier": "GOLD",
+        "status": "active",
+        "session_date": today,
+        "reject_count": 3,
+    }
+    idea = ideas.mint_idea_for_level(level, spot=25790.0)
+    assert idea is not None
+    assert idea["opt_type"] == "PE"
+    assert idea["spot_invalidation"] == 25850.0
+    assert idea["max_loss_inr"] == round(42.0 * 65, 2)
+    assert idea.get("paper_trade_id")
+    open_rows = journal_store.list_open_trades("NIFTY")
+    assert any(t.exit_by == ideas.EXIT_BY for t in open_rows)
+    metrics = ideas.efficiency_metrics("NIFTY", session_date=today)
+    assert metrics["open"] >= 1
+
+
+def test_active_idea_freezes_entry_on_remint(tmp_path, monkeypatch):
+    """Efficiency study: first fill stays frozen; later remints only refresh marks."""
+    import data.journal.strike_sr_store as sr_store
+    import data.journal.store as journal_store
+    import analytics.strike_sr_ideas as ideas
+
+    monkeypatch.setattr(sr_store, "_DB_PATH", tmp_path / "strike_sr.db")
+    monkeypatch.setattr(sr_store, "_SCHEMA_READY", False)
+    monkeypatch.setattr(journal_store, "_DB_PATH", tmp_path / "paper.db")
+    journal_store.ensure_schema()
+    monkeypatch.setattr(
+        "data.journal.store.paper_entry_block",
+        lambda *a, **k: "",
+    )
+    prices = {"ltp": 40.0}
+    monkeypatch.setattr(ideas, "_resolve_option_ltp", lambda *a, **k: prices["ltp"])
+    monkeypatch.setattr(ideas, "_expiry_tag", lambda *a, **k: "04DEC2026")
+    ideas._AUTO_PAPER_CACHE = None
+    ideas._AUTO_PAPER_CACHE_AT = 0.0
+    ideas.set_auto_paper_enabled(True)
+
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    level = {
+        "symbol": "NIFTY",
+        "strike": 25800.0,
+        "kind": "upper",
+        "side": "R",
+        "tier": "GOLD",
+        "status": "active",
+        "session_date": today,
+        "reject_count": 3,
+    }
+    first = ideas.mint_idea_for_level(level, spot=25790.0)
+    assert first is not None
+    assert first["option_entry"] == 40.0
+    frozen_tgt = first["spot_target"]
+    frozen_inval = first["spot_invalidation"]
+    paper_id = first.get("paper_trade_id")
+
+    prices["ltp"] = 55.0
+    level["tier"] = "GOLD+"
+    level["reject_count"] = 4
+    second = ideas.mint_idea_for_level(level, spot=25770.0)
+    assert second is not None
+    assert second["option_entry"] == 40.0
+    assert second["option_target"] == first["option_target"]
+    assert second["spot_target"] == frozen_tgt
+    assert second["spot_invalidation"] == frozen_inval
+    assert second.get("paper_trade_id") == paper_id
+    assert second["current_ltp"] == 55.0
+    assert second["pnl_pts"] == 15.0
+    assert second["tier"] == "GOLD+"
+    assert (second.get("meta") or {}).get("reject_count") == 4
+
+
+def test_upsert_idea_conflict_keeps_frozen_fill(tmp_path, monkeypatch):
+    """Concurrent first-mint race: second upsert must not overwrite the fill."""
+    import data.journal.strike_sr_store as sr_store
+
+    monkeypatch.setattr(sr_store, "_DB_PATH", tmp_path / "strike_sr.db")
+    monkeypatch.setattr(sr_store, "_SCHEMA_READY", False)
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    base = {
+        "idea_id": f"sri_{today.replace('-', '')}_NIFTY_25800_upper",
+        "symbol": "NIFTY",
+        "sr_strike": 25800.0,
+        "kind": "upper",
+        "sr_side": "R",
+        "tier": "PROMOTE",
+        "opt_type": "PE",
+        "opt_strike": 25800.0,
+        "status": "ACTIVE",
+        "session_date": today,
+        "spot_entry": 25790.0,
+        "spot_target": 25700.0,
+        "spot_invalidation": 25850.0,
+        "option_entry": 40.0,
+        "option_target": 60.0,
+        "option_sl": 20.0,
+        "max_loss_inr": 2600.0,
+        "lot_size": 65,
+        "meta": {"reject_count": 2},
+    }
+    sr_store.upsert_idea(base)
+    raced = dict(base)
+    raced.update({
+        "tier": "GOLD",
+        "option_entry": 99.0,
+        "option_target": 150.0,
+        "spot_target": 25600.0,
+        "spot_invalidation": 25900.0,
+        "current_ltp": 45.0,
+        "meta": {"reject_count": 3},
+    })
+    sr_store.upsert_idea(raced)
+    got = sr_store.get_idea(base["idea_id"])
+    assert got is not None
+    assert got["option_entry"] == 40.0
+    assert got["spot_target"] == 25700.0
+    assert got["spot_invalidation"] == 25850.0
+    assert got["tier"] == "GOLD"
+    assert got["current_ltp"] == 45.0
+    assert (got.get("meta") or {}).get("reject_count") == 3
+
+
 def test_store_clears_invalidate_on_repromote_and_hhmm(tmp_path, monkeypatch):
     import data.journal.strike_sr_store as store
 
