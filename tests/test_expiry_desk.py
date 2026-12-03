@@ -102,6 +102,11 @@ def test_cross_grade_matches_the_shared_formula(desk):
     assert out["study_gate"] == "on"
     assert out["study_state"] == "WATCH+"
     assert out["study_action"] == "No entry yet. Trail 30. Flat 15:25."
+    assert out["verdict_primary"] == "cross"
+    assert out["location_score"] == 58
+    assert out.get("study_trade") in ("—",) or str(out.get("study_trade") or "").startswith(
+        ("ENTER", "HOLD", "EXIT")
+    )
     assert "fade" not in str(out.get("pin_flag") or "").lower()
     assert "run" not in str(out.get("pin_flag") or "").lower()
 
@@ -288,3 +293,49 @@ def test_ladder_keeps_magnet_even_when_walls_are_blank(desk):
     assert roles.count("atm") == 1
     blank_walls = [r for r in out["ladder_rows"] if r["role"] == "wall" and r["price"] is None]
     assert len(blank_walls) == 2
+
+
+def test_tpo_half_range_floor_and_off_scale():
+    """PRD: half-range ≥ 0.4% of open; walls beyond 2× half are off-scale; axis expands."""
+    from app.expiry_desk import session_off_scale, session_value_scale
+
+    scale = session_value_scale(25000.0, 25010.0, 24990.0)  # raw half = 10
+    assert scale["half_range"] == pytest.approx(100.0)
+    assert scale["axis_high"] == pytest.approx(25100.0)
+    assert scale["axis_low"] == pytest.approx(24900.0)
+
+    class L:
+        call_wall = 26000.0  # 1000 pts above mid 25000 > 2*100
+        put_wall = 24950.0   # inside
+        magnet = 24000.0     # 1000 pts below mid
+
+    off = session_off_scale(L(), scale["mid"], scale["half_range"])
+    labels = {r["label"] for r in off}
+    assert "call wall" in labels
+    assert "magnet" in labels
+    assert "put wall" not in labels
+
+
+def test_study_live_emits_trade_action(desk):
+    """_study surfaces the replay action (ENTER/HOLD/EXIT/—) as study_trade."""
+    from app.expiry_desk import _study
+
+    points = {
+        "13:45": {"spot": 100.0, "call_ltp": 5.0, "put_ltp": 5.0, "call_oi": 1000, "put_oi": 1000},
+        "13:47": {"spot": 101.0, "call_ltp": 5.5, "put_ltp": 4.5, "call_oi": 1000, "put_oi": 1000},
+        "13:49": {"spot": 102.0, "call_ltp": 6.0, "put_ltp": 4.0, "call_oi": 1000, "put_oi": 1000},
+    }
+    out = _study(points, 100.0, step=50)
+    assert out is not None
+    assert "trade" in out
+    assert out["trade"] in ("—",) or out["trade"].startswith(("ENTER", "HOLD", "EXIT"))
+
+
+def test_verdict_primary_is_location_before_cross(desk):
+    dash = _Dash(24520, 1000, 100, at(13, 46))
+    out = desk.attach_expiry(
+        "NIFTY", dash, {"is_expiry": True, "score": 40, "state": "COILING"}, dash.fetched_at,
+    )
+    assert out.get("cross_score") is None
+    assert out["verdict_primary"] == "location"
+    assert out["location_score"] == 40

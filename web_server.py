@@ -565,27 +565,37 @@ def _concentration_structures(dash, idx, bias_score=None, sentinel_signals=None,
     }
     tag = "mid"
     cands = []
+    is_expiry = False
     try:
         tag = structure_vol_regime(dash)
         step = int(idx.strike_step)
         expiries = list(getattr(dash, "expiries", None) or [])
         nearest = expiries[0] if expiries else None
+        today = _get_ist_now().date()
+        is_expiry = bool(nearest == today) or bool((blast or {}).get("is_expiry"))
         blast_payload = blast
         if blast_payload is None:
             try:
                 from app.gammablast import evaluate_dashboard_gamma_blast
                 sym = str(getattr(dash, "symbol", None) or getattr(idx, "symbol", "NIFTY"))
                 blast_payload = evaluate_dashboard_gamma_blast(dash, sym)
+                is_expiry = is_expiry or bool((blast_payload or {}).get("is_expiry"))
             except Exception:
                 blast_payload = None
+        # Attach live premiums so Calm short-strangle can price credit / BEs.
+        levels = dash.levels
+        try:
+            setattr(levels, "_oi_strikes", getattr(dash, "oi_strikes", None) or [])
+        except Exception:
+            pass
         cands = suggest_structures(
-            dash.levels,
+            levels,
             tag,
             lot_size=int(idx.lot_size),
             spread_width=step * 2,
             strike_step=step,
             nearest_expiry=nearest,
-            is_expiry_day=bool(nearest == _get_ist_now().date()),
+            is_expiry_day=is_expiry,
             bias_score=bias_score,
             sentinel_signals=sentinel_signals,
             blast=blast_payload,
@@ -599,17 +609,26 @@ def _concentration_structures(dash, idx, bias_score=None, sentinel_signals=None,
         playbook = str(getattr(view, "headline", "") or getattr(view, "mode_plain", "") or "")
     out = []
     for c in cands:
-        out.append({
+        legs_out = []
+        for leg in (c.legs or []):
+            if len(leg) < 3:
+                continue
+            a, t, k = leg[0], leg[1], leg[2]
+            entry = {"action": a, "right": "CE" if t == "C" else "PE", "strike": int(k)}
+            if len(leg) >= 4 and leg[3]:
+                entry["expiry"] = leg[3]
+            legs_out.append(entry)
+        item = {
             "name": c.name,
-            "legs": [
-                {"action": a, "right": "CE" if t == "C" else "PE", "strike": int(k)}
-                for a, t, k in (c.legs or [])
-            ],
+            "legs": legs_out,
             "rationale": c.rationale,
             "risk_note": c.risk_note,
             "exit_by": c.exit_by,
             "expiry_note": c.expiry_note or "",
-        })
+        }
+        if getattr(c, "pricing", None):
+            item["pricing"] = dict(c.pricing)
+        out.append(item)
     if not out:
         out = [{
             "name": "No trade — wait",
@@ -619,11 +638,28 @@ def _concentration_structures(dash, idx, bias_score=None, sentinel_signals=None,
             "exit_by": "",
             "expiry_note": "",
         }]
+    news_override = None
+    try:
+        news = getattr(dash, "news", None) or {}
+        impact = news.get("impact")
+        if impact is not None and float(impact) >= 5:
+            news_override = {
+                "impact": float(impact),
+                "top": str(news.get("top") or ""),
+                "banner": (
+                    f"News impact {float(impact):.0f}: prioritize headlines over GEX / structure. "
+                    f"{str(news.get('top') or '')}".strip()
+                ),
+            }
+    except (TypeError, ValueError):
+        news_override = None
     return {
         "bucket": tag if tag in labels else "mid",
         "bucket_label": labels.get(tag, labels["mid"]),
         "playbook": playbook,
         "candidates": out,
+        "is_expiry": bool(is_expiry),
+        "news_override": news_override,
     }
 
 

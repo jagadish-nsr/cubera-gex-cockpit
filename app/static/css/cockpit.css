@@ -1733,6 +1733,8 @@ body {
   font-size: 0.68rem;
   color: var(--warn);
 }
+.sd-off-scale.is-top { border-top: 2px solid var(--warn); }
+.sd-off-scale.is-bot { border-bottom: 2px solid var(--warn); }
 
 .sd-rail-list {
   display: flex;

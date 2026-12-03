@@ -645,6 +645,28 @@ def blast_is_pin(blast: dict | None) -> bool:
     return "GAMMA PIN" in badge or "COMPRESS" in badge
 
 
+def blast_primary_score(blast: dict | None) -> int:
+    """Desk-primary 0–100: confirmed crossover grade when present, else location score.
+
+    Coil nearness still reads location ``score`` separately. Siren/alert display and the
+    expansion ACTIVE gate use this once ``verdict_primary`` is ``cross`` (or cross_score
+    is attached on expiry).
+    """
+    gb = blast or {}
+    use_cross = str(gb.get("verdict_primary") or "").lower() == "cross"
+    if not use_cross and gb.get("is_expiry") and gb.get("cross_score") not in (None, ""):
+        use_cross = True
+    if use_cross:
+        try:
+            return int(float(gb.get("cross_score")))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return int(float(gb.get("score") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _blast_cover_frac(blast: dict | None) -> float | None:
     gb = blast or {}
     try:
@@ -679,17 +701,14 @@ def blast_expansion_trusted(blast: dict | None) -> bool:
 
     Sensex 19 Nov: 14/15 TRIGGERED first-prints were PIN:COMPRESS + FAKE sustain.
     Those are location concentration, not an expansion cue — do not siren them.
+    After a confirmed cross, the primary 0–100 is the crossover grade (not location).
     """
     gb = blast or {}
     if not gb.get("is_expiry") or gb.get("spot_stalled"):
         return False
     if blast_is_pin(gb):
         return False
-    try:
-        score = int(gb.get("score") or 0)
-    except (TypeError, ValueError):
-        return False
-    if score < 60:
+    if blast_primary_score(gb) < 60:
         return False
     state = str(gb.get("state") or "").upper()
     badge = str(gb.get("badge") or "").upper()
@@ -706,8 +725,9 @@ def blast_expansion_trusted(blast: dict | None) -> bool:
 def blast_imminent_coil(blast: dict | None) -> bool:
     """True when COILING deserves an imminent heartbeat (not every nearness print).
 
-    Requires cover known, writers covering (ΔOI < 0), score in the upper coil
-    band, and not pin geometry. Low-score COILING stays a quiet map.
+    Requires cover known, writers covering (ΔOI < 0), location score in the upper coil
+    band, and not pin geometry. Low-score COILING stays a quiet map. Coil is a nearness
+    map — it always uses location ``score``, never the crossover grade.
     """
     gb = blast or {}
     if not gb.get("is_expiry") or gb.get("spot_stalled"):
@@ -1148,7 +1168,8 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
         and abs(call_wall - put_wall) < 1e-6
     )
 
-    # Secondary research grade (sustain vs pin). Location score stays primary.
+    # Secondary research grade (sustain vs pin). Location score is the nearness map;
+    # after a confirmed cross the expiry desk primary is cross_score.
     wall_ratio, wall_frac = None, None
     if primary_strike and cover_side:
         wall_ratio, wall_frac = _wall_ahead_from_book(

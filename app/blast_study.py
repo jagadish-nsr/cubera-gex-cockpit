@@ -433,14 +433,25 @@ def hero_verdict_at(s, K: float, now_min: float, cut: str = "13:45",
             "move3": None if move3 is None else round(move3, 1)}
 
 
-def replay_series(a, K: float, cut: str = "13:45") -> list[dict]:
+def replay_series(a, K: float, cut: str = "13:45", *,
+                  margin: float | None = None, step: float | None = None) -> list[dict]:
     """Walk an anchor series ``a`` (cols: time_ist, mins, spot, disp, call_ltp, put_ltp) minute by minute,
     point-in-time, emitting one row per minute: {time_ist, spot, disp, state, dir, rdelta, move3, action,
     call_ltp, put_ltp, itm_ltp}. ``action`` narrates the discipline's trade: ENTER on first LEAN/RUN, then
     HOLD, then EXIT on the spot-trailing stop or the hard 15:25 settlement stop. The SAME engine backs
-    both the stored-day replay and the live accumulation, so they can never drift. [] if too short."""
+    both the stored-day replay and the live accumulation, so they can never drift. [] if too short.
+
+    ``margin`` / ``step`` scale the persistence gate and the trail distance for non-Nifty listed steps.
+    """
     if a is None or len(a) < 3:
         return []
+    scale = 1.0
+    try:
+        if step is not None and float(step) > 0:
+            scale = float(step) / float(STEP)
+    except (TypeError, ValueError):
+        scale = 1.0
+    trail = float(TRAIL_PTS) * scale
     out = []
     in_trade = False
     entry_dir = None
@@ -449,7 +460,7 @@ def replay_series(a, K: float, cut: str = "13:45") -> list[dict]:
     for i in range(len(a)):
         s = a.iloc[: i + 1]
         r = a.iloc[i]
-        v = hero_verdict_at(s, K, float(r["mins"]), cut)
+        v = hero_verdict_at(s, K, float(r["mins"]), cut, margin=margin, step=step)
         itm = "call" if (entry_dir or v["dir"]) == "up" else "put"
         action = "—"
         if not in_trade and not exited and v["state"] in ("LEAN", "RUN"):
@@ -459,7 +470,7 @@ def replay_series(a, K: float, cut: str = "13:45") -> list[dict]:
             give = (best - r["disp"]) if entry_dir == "up" else (r["disp"] - best)
             if r["time_ist"][:5] >= FLAT_BY:
                 action, in_trade, exited = "EXIT settlement", False, True
-            elif give >= TRAIL_PTS:
+            elif give >= trail:
                 action, in_trade, exited = "EXIT trail", False, True
             else:
                 action = "HOLD"

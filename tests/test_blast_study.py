@@ -138,3 +138,41 @@ def test_persistence_cross_resets_on_sparse_gap():
 def test_study_margin_scales_with_step():
     assert bs.study_margin_pts(50) == 10.0
     assert bs.study_margin_pts(100) == 20.0
+
+
+def test_replay_series_enters_and_exits_on_trail():
+    """ENTER on first RUN after 15:00, then EXIT trail on ≥30 pts giveback from best excursion."""
+    rows = [(0, 100, 5, 5), (2, 112, 8, 3)]
+    for m in range(4, 76, 2):
+        rows.append((m, 145, 40, 1))
+    for m in range(76, 90, 2):
+        s = 145 + (m - 76) * 3
+        c = 40 + (m - 76) * 3
+        rows.append((m, s, c, 1))
+    peak = rows[-1][1]
+    for m in range(90, 100, 2):
+        rows.append((m, peak - 35, max(1.0, peak - 100 - 35), 1))
+    out = bs.replay_series(_series(rows), 100.0)
+    actions = [r["action"] for r in out]
+    assert any(a.startswith("ENTER") for a in actions)
+    assert "EXIT trail" in actions
+    assert actions.index(next(a for a in actions if a.startswith("ENTER"))) < actions.index("EXIT trail")
+
+
+def test_replay_series_exits_settlement_at_1525():
+    """Hard flat by 15:25 even when the trail has not fired."""
+    rows = [(0, 100, 5, 5), (2, 112, 8, 3)]
+    for m in range(4, 76, 2):
+        rows.append((m, 145, 40, 1))
+    for m in range(76, 96, 2):
+        s = 145 + (m - 76) * 2
+        rows.append((m, s, 40 + (m - 76) * 2, 1))
+    # mild pullback (under trail) through 15:25
+    peak = rows[-1][1]
+    for m in range(96, 106, 2):
+        rows.append((m, peak - 10, max(1.0, peak - 110), 1))
+    out = bs.replay_series(_series(rows), 100.0)
+    assert any(r["action"].startswith("ENTER") for r in out)
+    assert any(r["action"] == "EXIT settlement" for r in out)
+    settle = next(r for r in out if r["action"] == "EXIT settlement")
+    assert settle["time_ist"][:5] >= "15:25"

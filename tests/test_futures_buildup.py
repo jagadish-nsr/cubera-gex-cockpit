@@ -309,7 +309,7 @@ def test_capture_futures_from_ws_uses_in_memory_store(tmp_path, monkeypatch):
 
 def test_capture_futures_from_ws_falls_back_when_stale(tmp_path, monkeypatch):
     """When WS store is stale or empty, capture_futures_from_ws falls back to REST path."""
-    import time
+    from datetime import datetime, timezone
     import app.spot_ticker as st
 
     # Empty store
@@ -325,8 +325,11 @@ def test_capture_futures_from_ws_falls_back_when_stale(tmp_path, monkeypatch):
     def dummy_parse(p, sym):
         return p
 
+    # Mid-session IST wall so the F&O session guard does not refuse the write.
+    now = datetime(2026, 10, 8, 5, 0, tzinfo=timezone.utc)  # 10:30 IST
     res = fb.capture_futures_from_ws(
         "NIFTY",
+        now_utc=now,
         min_gap_minutes=0.0,
         directory=tmp_path,
         fetch_fn=dummy_fetch,
@@ -336,3 +339,43 @@ def test_capture_futures_from_ws_falls_back_when_stale(tmp_path, monkeypatch):
     assert res is not None
     assert res[1] is True
 
+
+
+def test_append_futures_snapshot_refuses_post_close(tmp_path, monkeypatch):
+    """PRD §5.7: frozen post-close quotes must not enter the intraday tape."""
+    monkeypatch.setattr(fb, "FUTURES_INTRADAY_DIR", tmp_path)
+    rec = {
+        "symbol": "NIFTY", "near_px": 24000.0, "agg_oi": 1e5,
+        "near_oi": 9e4, "agg_vol": 1e3, "expiry": "2026-12-30",
+    }
+    # Pad fields the writer expects
+    for k in fb.FUTURES_INTRADAY_FIELDS[4:]:
+        rec.setdefault(k, None)
+    path, written = fb.append_futures_snapshot(
+        rec, "2026-12-02T11:00:00Z", "16:30", "2026-12-02", "NIFTY",
+    )
+    assert written is False
+    # Mid-session write (Tue) should succeed when market_open returns True
+    monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
+    path2, written2 = fb.append_futures_snapshot(
+        rec, "2026-12-02T05:00:00Z", "10:30", "2026-12-02", "NIFTY",
+    )
+    assert written2 is True
+    assert path2 is not None and path2.exists()
+
+
+def test_append_futures_snapshot_fno_window_edges(tmp_path, monkeypatch):
+    """Refuse pre-open and at/after 15:40; allow mid-session (real calendar)."""
+    monkeypatch.setattr(fb, "FUTURES_INTRADAY_DIR", tmp_path)
+    rec = {"symbol": "NIFTY", "expiry": "2026-12-30", "price": 24000.0,
+           "change": 0, "oi": 1, "volume": 1, "agg_oi": 1, "agg_vol": 1, "spot": 24000}
+    # Tue 2026-12-01 is a Nifty expiry weekday — use Wed 2026-12-02.
+    day = "2026-12-02"
+    _, pre = fb.append_futures_snapshot(rec, "2026-12-02T03:44:00Z", "09:14", day, "NIFTY")
+    assert pre is False
+    _, open_ok = fb.append_futures_snapshot(rec, "2026-12-02T03:45:00Z", "09:15", day, "NIFTY")
+    assert open_ok is True
+    _, late = fb.append_futures_snapshot(rec, "2026-12-02T10:09:00Z", "15:39", day, "NIFTY")
+    assert late is True
+    _, closed = fb.append_futures_snapshot(rec, "2026-12-02T10:10:00Z", "15:40", day, "NIFTY")
+    assert closed is False
