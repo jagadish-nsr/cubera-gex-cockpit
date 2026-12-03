@@ -4209,6 +4209,84 @@
     }
   }
 
+  function paintStrikeSr(payload) {
+    const spotEl = document.getElementById("strike-sr-spot");
+    const resEl = document.getElementById("strike-sr-resistances");
+    const supEl = document.getElementById("strike-sr-supports");
+    const brEl = document.getElementById("strike-sr-broken");
+    if (!resEl || !supEl) return;
+    const sr = payload || {};
+    const spot = Number(sr.spot);
+    if (spotEl) {
+      spotEl.textContent = spot > 0 ? `Spot ${Math.round(spot).toLocaleString("en-IN")}` : "Spot —";
+    }
+    const tierClass = (t) => {
+      const u = String(t || "PROMOTE").toUpperCase();
+      if (u === "GOLD+") return "tier-goldplus";
+      if (u === "GOLD") return "tier-gold";
+      return "tier-promote";
+    };
+    const fmtRejectTime = (t) => {
+      const s = String(t || "");
+      if (s.includes("T")) {
+        const m = s.match(/T(\d{2}:\d{2})/);
+        return m ? m[1] : s.slice(11, 16);
+      }
+      return s.length >= 5 ? s.slice(0, 5) : s;
+    };
+    const rowHtml = (lv) => {
+      const times = (lv.reject_times || []).slice(0, 4).map(fmtRejectTime).join(" · ");
+      const n = lv.reject_count || (lv.reject_times || []).length || 0;
+      const dist = lv.distance_to_spot;
+      const distTxt = (dist === 0 || dist) ? `${dist > 0 ? "+" : ""}${Math.round(dist)}pts` : "";
+      const pb = Number(lv.max_pullback_steps || 0);
+      const pbTxt = pb >= 2 ? ` · pb ${pb.toFixed(1)}` : "";
+      return `<div class="strike-sr-row">
+        <span class="sr-strike">${Math.round(Number(lv.strike) || 0)}</span>
+        <span class="sr-tier ${tierClass(lv.tier)}">${lv.tier || "PROMOTE"}</span>
+        <span class="sr-meta">${lv.side || ""}×${n} ${times}${pbTxt}</span>
+        <span class="sr-dist">${distTxt}</span>
+      </div>`;
+    };
+    const resistances = Array.isArray(sr.resistances) ? sr.resistances : [];
+    const supports = Array.isArray(sr.supports) ? sr.supports : [];
+    const broken = Array.isArray(sr.broken) ? sr.broken : [];
+    resEl.innerHTML = resistances.length
+      ? `<div class="strike-sr-label">Resistances (above)</div>${resistances.map(rowHtml).join("")}`
+      : `<div class="structural-map-empty">No active resistance rejects.</div>`;
+    supEl.innerHTML = supports.length
+      ? `<div class="strike-sr-label">Supports (below)</div>${supports.map(rowHtml).join("")}`
+      : `<div class="structural-map-empty">No active support rejects.</div>`;
+    if (brEl) {
+      brEl.innerHTML = broken.length
+        ? `Broken / invalidated: ${broken.map((b) => `${Math.round(b.strike)} (${b.status})`).join(" · ")}`
+        : "";
+    }
+    processStrikeSrAlerts(sr.alerts || []);
+  }
+
+  function processStrikeSrAlerts(alerts) {
+    if (!Array.isArray(alerts) || !alerts.length) return;
+    state.strikeSrAlertSeen = state.strikeSrAlertSeen || {};
+    const now = Date.now();
+    let bell = false;
+    for (const a of alerts) {
+      const eid = String(a.event_id || a.message || "");
+      if (!eid || state.strikeSrAlertSeen[eid]) continue;
+      state.strikeSrAlertSeen[eid] = true;
+      const tier = String(a.tier || "").toUpperCase();
+      const icon = tier === "GOLD+" ? "🥇" : (tier === "GOLD" ? "🟡" : "📍");
+      showToast(a.message || `Strike S/R ${tier}`, icon);
+      if (!bell && (now - (state.lastAlertSoundTime || 0)) >= ALERT_BELL_COOLDOWN_MS) {
+        if (tier === "GOLD" || tier === "GOLD+") {
+          playTwinTempleBell();
+          state.lastAlertSoundTime = now;
+          bell = true;
+        }
+      }
+    }
+  }
+
   function paintStructuralMap(smap) {
     const spotEl = document.getElementById("structural-map-spot");
     const summaryEl = document.getElementById("structural-map-summary");
@@ -5322,6 +5400,7 @@
       const valueLine = document.getElementById("value-area-line");
       if (valueLine) valueLine.textContent = (data.value_area && data.value_area.text) || "No prior value area.";
       paintStructuralMap(data.structural_map);
+      paintStrikeSr(data.strike_sr);
       paintParticipantHoldings(data.participant_holdings);
       paintSessionReads(data);
       syncCockpitPreBellCard(data.is_pre_bell_ephemeral);
@@ -6961,33 +7040,60 @@
       else grade = "LOW";
       return { grade, reasons };
     };
-    const riskLine = (trigger, kill, watch) => {
-      const stop = watch ? " Stop beyond the wall, never at the magnet." : "";
-      return `Trigger: ${trigger} Kill: ${kill}.${stop}`.replace(/\.\./g, ".");
+    const regimeType = (reg, spotVal, flipVal, sessionLabel) => {
+      if (sessionLabel) return sessionLabel;
+      const word = String(reg || "").toUpperCase();
+      if (flipVal > 0 && spotVal > 0) {
+        const inPos = spotVal >= flipVal;
+        if (word === "POSITIVE" && !inPos) return "Caution";
+        if (word === "NEGATIVE" && inPos) return "Caution";
+      }
+      if (word === "POSITIVE") return "Call-heavy";
+      if (word === "NEGATIVE") return "Put-heavy";
+      if (word === "FLAT") return "Balanced";
+      return "Book unclear";
+    };
+    const playbookLine = (where, trigger, kill, stance, note) => {
+      const watch = stance === "CALL WATCH" || stance === "PUT WATCH";
+      const trig = String(trigger || "").trim().replace(/\.+$/, "");
+      const killTxt = String(kill || "").trim().replace(/\.+$/, "");
+      let action = "";
+      if (watch) {
+        action = killTxt ? `${trig}; out if ${killTxt}.` : `${trig}.`;
+        action = `${action} Stop beyond the wall, never at the magnet.`;
+      } else if (trig) {
+        action = `${trig}.`;
+      }
+      return say(where, note, action);
     };
     const voice = ({
-      scenario, badge, theme, headline, stance, confidence, where, drivers, trigger, kill, confReasons,
+      scenario, badge, theme, headline, stance, confidence, where, drivers, trigger, kill,
+      regimeLabel,
     }) => {
-      const watch = stance === "CALL WATCH" || stance === "PUT WATCH";
-      const outcome = `${stance} · Confidence ${confidence}. ${where}`.trim();
-      const driversFull = say(drivers, (confReasons || []).join(" "));
-      const risk = riskLine(trigger, kill, watch);
+      const label = String(regimeLabel || regimeType(regime, spot, flip)).trim();
+      const playbook = playbookLine(where, trigger, kill, stance, String(drivers || "").trim());
+      const message = `${label} · ${stance} · ${confidence}\n${playbook}`.trim();
       return pack({
         scenario,
-        badge: `${badge} · ${confidence}`,
+        badge: String(badge || ""),
         theme,
         headline,
         meaning: "",
         stance,
         confidence,
+        regime_type: label,
+        playbook,
+        message,
         trigger,
         kill,
-        outcome,
-        drivers: driversFull,
-        risk,
-        body: outcome,
-        action: risk,
-        diagnostics: driversFull,
+        outcome: message,
+        drivers: playbook,
+        risk: playbook,
+        body: message,
+        action: playbook,
+        diagnostics: playbook,
+        text_source: "heuristic",
+        llm_model: null,
       });
     };
 
@@ -7005,7 +7111,12 @@
       if (cvdTxt !== "—") extras.push(`Yesterday's futures delta was ${cvdTxt}.`);
       const where = staleBook
         ? "Yesterday's book is withheld — the saved snapshot is not the last close."
-        : "This is yesterday's book. Options do not open until 09:15.";
+        : say(
+          "Yesterday's book until options open at 09:15.",
+          brief,
+          `Call wall ${tapeInr(cw)}, put wall ${tapeInr(pw)}.`,
+          extras.join(" "),
+        );
       const graded = gradeConfidence("STAY OUT", zone, null, true);
       return voice({
         scenario: "MORNING_BRIEFING",
@@ -7015,10 +7126,10 @@
         stance: "STAY OUT",
         confidence: graded.grade,
         where,
-        drivers: say(brief, `Call wall ${tapeInr(cw)}. Put wall ${tapeInr(pw)}.`, flipLine, bookLine, extras.join(" ")),
+        drivers: "",
         trigger: "Cash auction at 09:00; opening print near 09:08, then options at 09:15.",
         kill: "Any fill before 09:15 is a guess",
-        confReasons: graded.reasons,
+        regimeLabel: "Yesterday's book",
       });
     }
 
@@ -7032,19 +7143,17 @@
         headline: "Pre-open auction",
         stance: "STAY OUT",
         confidence: graded.grade,
-        where: "Auction still runs on yesterday's walls; options open at 09:15.",
-        drivers: say(
-          `The auction runs from 09:00 to 09:15. Call wall ${tapeInr(cw)}. Put wall ${tapeInr(pw)}.`,
-          flipLine,
-          `The opening price prints near 09:08. Price on the screen is ${tapeInr(spot)}.`,
-          bookLine,
-          snapClause,
+        where: say(
+          "Auction on yesterday's walls; options open at 09:15.",
+          `Call wall ${tapeInr(cw)}, put wall ${tapeInr(pw)}.`,
+          `Price on screen ${tapeInr(spot)}.`,
         ),
+        drivers: "",
         trigger: discovered
           ? "Compare the 09:08 print with these walls, then wait for 09:15."
           : "Wait for the 09:08 print, then options at 09:15.",
         kill: "Any fill before 09:15 is a guess",
-        confReasons: graded.reasons,
+        regimeLabel: "Pre-open",
       });
     }
 
@@ -7057,11 +7166,14 @@
         headline: "Session closed",
         stance: "STAY OUT",
         confidence: graded.grade,
-        where: "Cash closed at 15:30. This is the last snapshot.",
-        drivers: say(`Price is ${tapeInr(spot)}. Call wall ${tapeInr(cw)}. Put wall ${tapeInr(pw)}.`, flipLine, bookLine, snapClause),
+        where: say(
+          "Cash closed at 15:30. This is the last snapshot.",
+          `Price ${tapeInr(spot)}; call wall ${tapeInr(cw)}; put wall ${tapeInr(pw)}.`,
+        ),
+        drivers: "",
         trigger: "Next session open. Plan against these walls overnight.",
         kill: "A new overnight buy can gap against you while premium decays",
-        confReasons: graded.reasons,
+        regimeLabel: "Session closed",
       });
     }
 
@@ -7076,7 +7188,7 @@
         headline: "Price is under the only big gamma strike",
         stance: "STAY OUT",
         where: `The only big gamma strike is up at ${magnet}, ${pts} points above price.`,
-        drivers: say("Calls and puts are piled on that one strike.", bookLine, flipLine, breadthLine),
+        drivers: "",
         trigger: `Reclaim above ${magnet}.`,
         kill: `Still below ${magnet}`,
       },
@@ -7087,7 +7199,7 @@
         headline: "Price is over the only big gamma strike",
         stance: "STAY OUT",
         where: `Price is ${pts} points above the only big gamma strike at ${magnet}.`,
-        drivers: say("Calls and puts share that one strike.", bookLine, flipLine, breadthLine),
+        drivers: "",
         trigger: `Pull back within one strike of ${magnet}.`,
         kill: `Further extension away from ${magnet} without tape`,
       },
@@ -7098,7 +7210,7 @@
         headline: "Call and put gamma share one strike",
         stance: "STAY OUT",
         where: `Call gamma and put gamma sit on one strike, ${magnet}, so there is no range.`,
-        drivers: say(bookLine, flipLine, breadthLine),
+        drivers: "",
         trigger: "Wait until the call strike and the put strike separate.",
         kill: "Sitting on the one-strike map",
       },
@@ -7109,7 +7221,7 @@
         headline: "Put wall is behind price",
         stance: "STAY OUT",
         where: `The put wall at ${tapeInr(pw)} is already ${pts} points above price.`,
-        drivers: say(`The call wall is ${tapeInr(cw)}.`, flipLine, bookLine, breadthLine),
+        drivers: "",
         trigger: `Reclaim above ${tapeInr(pw)}.`,
         kill: `Still below ${tapeInr(pw)}`,
       },
@@ -7120,7 +7232,7 @@
         headline: "Call wall is behind price",
         stance: "STAY OUT",
         where: `Price is ${pts} points above the call wall at ${tapeInr(cw)}.`,
-        drivers: say(`The put wall is ${tapeInr(pw)}.`, flipLine, bookLine, breadthLine),
+        drivers: "",
         trigger: `Pull back within one strike of ${tapeInr(cw)}.`,
         kill: `Further extension above ${tapeInr(cw)} without tape`,
       },
@@ -7131,7 +7243,7 @@
         headline: "Price is at the put wall",
         stance: sigSide === "PUT" ? "PUT WATCH" : "STAY OUT",
         where: `Price is at the put wall ${tapeInr(pw)}.`,
-        drivers: say(`Price is within one strike of ${tapeInr(pw)}. The call wall is ${tapeInr(cw)}.`, flipLine, bookLine, breadthLine),
+        drivers: "",
         trigger: sigSide === "PUT"
           ? `Hold below ${tapeInr(pw)} with tape agreement.`
           : `A put only stays in play after a hold below ${tapeInr(pw)} with tape agreement.`,
@@ -7144,7 +7256,7 @@
         headline: "Price is at the call wall",
         stance: sigSide === "CALL" ? "CALL WATCH" : "STAY OUT",
         where: `Price is at the call wall ${tapeInr(cw)}.`,
-        drivers: say(`Price is within one strike of ${tapeInr(cw)}. The put wall is ${tapeInr(pw)}.`, flipLine, bookLine, breadthLine),
+        drivers: "",
         trigger: sigSide === "CALL"
           ? `5-minute hold above ${tapeInr(cw)} with tape agreement.`
           : `A call only stays in play after a 5-minute hold above ${tapeInr(cw)} with tape agreement.`,
@@ -7157,7 +7269,7 @@
         headline: "Price is between the walls",
         stance: "STAY OUT",
         where: `Price sits between the put wall ${tapeInr(pw)} and the call wall ${tapeInr(cw)}.`,
-        drivers: say(flipLine, bookLine, breadthLine),
+        drivers: "",
         trigger: `Clear ${tapeInr(cw)} for a call watch, or clear ${tapeInr(pw)} for a put watch.`,
         kill: "Sitting between the walls",
       },
@@ -7168,7 +7280,7 @@
         headline: "No clean range around price",
         stance: "STAY OUT",
         where: "The call strike and the put strike do not form a range around price.",
-        drivers: say(`Price is ${tapeInr(spot)}. Call wall ${tapeInr(cw)}. Put wall ${tapeInr(pw)}.`, flipLine, bookLine, breadthLine),
+        drivers: "",
         trigger: "Wait until the strikes line up. Until then the orderflow tape is the only read.",
         kill: "Premium paid on an unclear map",
       },
@@ -7234,8 +7346,11 @@
       if (!String(base.badge || "").includes("WALL CHASE")) {
         base.badge = `🏃 WALL CHASE ×${wallChase.n || 0} · ${base.badge}`;
       }
-      if (!String(base.drivers || "").includes("successive-concentration chase")) {
-        base.drivers = `Same-side wall break/migrate printed ${wallChase.n || 0}× in the last 45m (${wallChase.side}). That is a successive-concentration chase on the map, not a pin. ${base.drivers}`;
+      if (!String(base.drivers || "").toLowerCase().includes("wall chase")) {
+        base.drivers = say(
+          `Wall chase: ${wallChase.n || 0}× same-side break in 45m (${wallChase.side}).`,
+          base.drivers,
+        );
       }
     }
 
@@ -7244,10 +7359,16 @@
 
     if (isExpiryBlast) {
       base.badge = `⚡ EXPIRY BLAST ${blastScore} · ${base.badge}`;
-      base.drivers = `It is expiry day, and the blast score is ${blastScore} out of 100. That is a parity watch: it checks whether call and put prices still line up. It does not pay for a call or a put. ${base.drivers}`;
+      base.drivers = say(
+        `Expiry blast ${blastScore}/100 — parity watch only, not a buy.`,
+        base.drivers,
+      );
     } else if (isExpiryPin) {
       base.badge = `📍 EXPIRY PIN ${blastScore} · ${base.badge}`;
-      base.drivers = `Call and put gamma share a strike (pin/compress, score ${blastScore}). That is concentration on the book, not an expansion blast. ${base.drivers}`;
+      base.drivers = say(
+        `Expiry pin/compress ${blastScore} — concentration, not an expansion blast.`,
+        base.drivers,
+      );
     }
 
     return voice({
@@ -7261,12 +7382,11 @@
       drivers: base.drivers,
       trigger: base.trigger,
       kill: base.kill,
-      confReasons: graded.reasons,
     });
   }
 
   function updateMarketAlertTape(dash) {
-    // Prefer server-composed alert (may include GenAI-polished headline/drivers).
+    // Prefer server-composed alert (deterministic regime + playbook).
     const serverAlert = dash && dash.market_alert && typeof dash.market_alert === "object"
       ? dash.market_alert
       : null;
@@ -7301,33 +7421,24 @@
     const badgeEl = document.getElementById("alert-tape-badge");
     if (badgeEl) badgeEl.textContent = alert.badge;
     const llmSrcEl = document.getElementById("alert-tape-llm-source");
-    if (llmSrcEl) {
-      const src = String(alert.text_source || "heuristic").toLowerCase();
-      const model = alert.llm_model ? ` · ${alert.llm_model}` : "";
-      const isGenai = src === "genai";
-      llmSrcEl.textContent = isGenai ? `GenAI${model}` : "Heuristic";
-      llmSrcEl.classList.toggle("is-genai", isGenai);
-      llmSrcEl.title = isGenai
-        ? `Headline/drivers polished by ${alert.llm_model || "LLM"} (stance/trigger/kill stay engine-owned)`
-        : "Deterministic alert prose (LLM off, failed, or rejected)";
-    }
+    if (llmSrcEl) llmSrcEl.hidden = true;
 
     const track = document.getElementById("alert-tape-track");
-    const paintSig = `${alert.scenario}|${alert.theme}|${alert.outcome}|${alert.drivers}|${alert.risk}|${alert.text_source || ""}`;
+    const message = String(alert.message || alert.outcome || alert.body || "").trim();
+    const paintSig = `${alert.scenario}|${alert.theme}|${message}|${alert.badge || ""}`;
     if (track && state.lastTapePaintSig !== paintSig) {
       state.lastTapePaintSig = paintSig;
       const tapeEsc = (value) => String(value || "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;");
-      const line = (label, text) => (
-        `<p class="tape-odr-line"><span class="tape-odr-label">${label}</span> ${tapeEsc(text)}</p>`
-      );
+      const parts = message.split("\n").map((p) => p.trim()).filter(Boolean);
+      const regimeLine = parts[0] || `${alert.regime_type || "Book unclear"} · ${alert.stance || "STAY OUT"}`;
+      const playbookLine = parts.slice(1).join(" ") || alert.playbook || alert.drivers || "";
       track.innerHTML = `
         <div class="alert-tape-line">
-          ${line("Outcome", alert.outcome || alert.body)}
-          ${line("Drivers", alert.drivers || alert.diagnostics)}
-          ${line("Risk", alert.risk || alert.action)}
+          <p class="tape-regime-line">${tapeEsc(regimeLine)}</p>
+          ${playbookLine ? `<p class="tape-playbook-line">${tapeEsc(playbookLine)}</p>` : ""}
         </div>
       `;
     }
@@ -7371,9 +7482,12 @@
           headline: alert.badge,
           stance: alert.stance,
           confidence: alert.confidence,
-          outcome: alert.outcome,
-          drivers: alert.drivers,
-          risk: alert.risk,
+          regime_type: alert.regime_type,
+          playbook: alert.playbook,
+          message: alert.message || alert.outcome,
+          outcome: alert.message || alert.outcome,
+          drivers: alert.playbook || alert.drivers,
+          risk: alert.playbook || alert.risk,
           kill: alert.kill,
           trigger: alert.trigger,
           zone: alert.zone,
@@ -7382,9 +7496,9 @@
             && state.lastCockpitDash.kpis.call_wall && state.lastCockpitDash.kpis.call_wall.val,
           put_wall: state.lastCockpitDash && state.lastCockpitDash.kpis
             && state.lastCockpitDash.kpis.put_wall && state.lastCockpitDash.kpis.put_wall.val,
-          body: alert.outcome,
-          action_advice: alert.risk,
-          diagnostics: alert.drivers,
+          body: alert.message || alert.outcome,
+          action_advice: alert.playbook || alert.risk,
+          diagnostics: alert.playbook || alert.drivers,
         }),
       }).catch((err) => console.warn("Failed to log alert to commentary:", err));
     }

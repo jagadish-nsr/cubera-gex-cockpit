@@ -1,9 +1,10 @@
-"""Alert tape: geometry-first stance + confidence for a naked option buyer.
+"""Alert tape: regime type + concise playbook for a naked option buyer.
 
 Walls are OI/gamma concentration under an unvalidated India dealer-sign model.
-This module never claims a proven dealer hedge book. Sector breadth is diagnostics
-only — not a trend trigger. Each print opens with STAY OUT / CALL WATCH / PUT WATCH,
-a HIGH/MED/LOW grade, a concrete trigger, and a kill level. No named buy strike.
+This module never claims a proven dealer hedge book. Each print shows the book
+label (Call-heavy / Put-heavy / Caution), STAY OUT / CALL WATCH / PUT WATCH, a
+HIGH/MED/LOW grade, and one short playbook line. No Outcome/Drivers/Risk template,
+no GenAI label, no named buy strike.
 """
 
 from __future__ import annotations
@@ -242,22 +243,50 @@ def pick_fresh_signal(
     return best
 
 
-def _book_line(regime: str) -> str:
+def _regime_type(
+    regime: str,
+    *,
+    spot: float = 0.0,
+    flip: float = 0.0,
+    session: str | None = None,
+) -> str:
+    """Short book label for the tape (not a direction call)."""
+    if session:
+        return session
     word = str(regime or "").upper()
+    if flip > 0 and spot > 0:
+        in_pos = spot >= flip
+        if word == "POSITIVE" and not in_pos:
+            return "Caution"
+        if word == "NEGATIVE" and in_pos:
+            return "Caution"
     if word == "POSITIVE":
-        return "Call-heavy: calls hold more gamma."
+        return "Call-heavy"
     if word == "NEGATIVE":
-        return "Put-heavy: puts hold more gamma."
-    return ""
+        return "Put-heavy"
+    if word == "FLAT":
+        return "Balanced"
+    return "Book unclear"
 
 
-def _breadth_sentence(breadth: dict | None) -> str:
-    b = breadth or {}
-    adv = int(b.get("advances") or 0)
-    dec = int(b.get("declines") or 0)
-    if adv == 0 and dec == 0:
-        return ""
-    return f"Breadth is {adv} up and {dec} down."
+def _playbook_line(
+    where: str,
+    trigger: str,
+    kill: str,
+    *,
+    stance: str,
+    note: str = "",
+) -> str:
+    """One concise playbook sentence. No Outcome/Drivers/Risk labels."""
+    watch = stance in ("CALL WATCH", "PUT WATCH")
+    trig = str(trigger or "").strip().rstrip(".")
+    kill_txt = str(kill or "").strip().rstrip(".")
+    if watch:
+        action = f"{trig}; out if {kill_txt}." if kill_txt else f"{trig}."
+        action = f"{action} Stop beyond the wall, never at the magnet."
+    else:
+        action = f"{trig}." if trig else ""
+    return _say(where, note, action)
 
 
 def _say(*parts: str) -> str:
@@ -347,11 +376,6 @@ def _grade_confidence(
     else:
         grade = "LOW"
     return grade, reasons
-
-
-def _risk_line(trigger: str, kill: str, *, watch: bool) -> str:
-    stop = " Stop beyond the wall, never at the magnet." if watch else ""
-    return f"Trigger: {trigger} Kill: {kill}.{stop}".replace("..", ".")
 
 
 _FORBIDDEN_ALERT_PHRASES = (
@@ -494,7 +518,6 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             and blast.get("pin_geometry") is not True
             and "PIN" not in str(blast.get("badge") or "").upper()
         )
-    breadth = dash.get("market_breadth") or {}
     now_ts = float(now_ts if now_ts is not None else datetime.now(tz=IST).timestamp())
 
     time_str = _display_clock(str(dash.get("as_of_time") or ""), now_ts)
@@ -512,7 +535,6 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
     disc_hm = "14:12" if is_muhurat else "09:08"
     geo = classify_zone(spot, cw, pw, step)
     zone = geo["zone"]
-    near_flip = flip > 0 and abs(spot - flip) <= step
     wall_chase = evaluate_wall_chase(dash.get("wall_events"), now_ts=now_ts)
     map_lag = evaluate_map_lag_run(
         symbol=str(dash.get("symbol") or "NIFTY"),
@@ -528,17 +550,6 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
     sig = None if (is_pre_bell or is_closed) else pick_fresh_signal(
         dash.get("orderflow_alerts"), now_ts, zone=zone,
     )
-    book = _book_line(regime)
-    breadth_line = _breadth_sentence(breadth)
-    if flip > 0 and near_flip:
-        flip_line = f"The flip is {_inr(flip)}, one strike from price."
-    elif flip > 0:
-        flip_line = f"The flip is {_inr(flip)}."
-    else:
-        flip_line = ""
-    snap_clause = ""
-    if snap_as_of and _hms(snap_as_of) != _hms(time_str):
-        snap_clause = f"The gamma snapshot is from {snap_as_of}."
 
     def pack(**kwargs) -> dict:
         out = {
@@ -571,30 +582,39 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
         trigger: str,
         kill: str,
         conf_reasons: list[str] | None = None,
+        regime_label: str | None = None,
     ):
         watch = stance in ("CALL WATCH", "PUT WATCH")
-        outcome = f"{stance} · Confidence {confidence}. {where}".strip()
-        reason_bits = " ".join(conf_reasons or [])
-        drivers_full = _say(drivers, reason_bits)
-        risk = _risk_line(trigger, kill, watch=watch)
-        badge_out = f"{badge} · {confidence}"
+        label = str(regime_label or _regime_type(regime, spot=spot, flip=flip)).strip()
+        # drivers hold optional map notes (tape, chase, blast); not the ODR template.
+        playbook = _playbook_line(
+            where, trigger, kill, stance=stance, note=str(drivers or "").strip(),
+        )
+        message = f"{label} · {stance} · {confidence}\n{playbook}".strip()
         out = pack(
             scenario=scenario,
-            badge=badge_out,
+            badge=str(badge),
             theme=theme,
             headline=headline,
             meaning="",
             stance=stance,
             confidence=confidence,
+            regime_type=label,
+            playbook=playbook,
+            message=message,
             trigger=trigger,
             kill=kill,
-            outcome=outcome,
-            drivers=drivers_full,
-            risk=risk,
-            body=outcome,
-            action=risk,
-            diagnostics=drivers_full,
+            # Compat mirrors for commentary / older clients — same prose, no ODR labels.
+            outcome=message,
+            drivers=playbook,
+            risk=playbook,
+            body=message,
+            action=playbook,
+            diagnostics=playbook,
+            text_source="heuristic",
+            llm_model=None,
         )
+        del conf_reasons  # graded offline; not printed on the tape
         # Map-side chase must agree with WATCH stance for notify consumers.
         # Opposite wall migrations + opposing tape stay visible as STAY OUT /
         # plain WATCH — not as a wall-chase rising edge (23-Nov side≠stance).
@@ -607,7 +627,8 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
                 if "WALL CHASE" in badge_clean:
                     parts = [p for p in badge_clean.split(" · ") if "WALL CHASE" not in p]
                     out["badge"] = " · ".join(parts) if parts else badge_clean
-        return _maybe_llm_polish_alert(out)
+        # Deterministic prose only — GenAI polish and GenAI label are off the tape.
+        return out
 
     if is_morning:
         pm = dash.get("pre_market") or {}
@@ -634,8 +655,11 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
                 "Yesterday's book is withheld — the saved snapshot is not the last close."
             )
         else:
-            where = (
-                f"This is yesterday's book. Options do not open until {open_hm}."
+            where = _say(
+                f"Yesterday's book until options open at {open_hm}.",
+                brief,
+                f"Call wall {_inr(cw)}, put wall {_inr(pw)}.",
+                *extras,
             )
         conf, reasons = _grade_confidence(
             stance="STAY OUT", zone=zone, sig=None, session_closed=True,
@@ -648,12 +672,13 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             stance="STAY OUT",
             confidence=conf,
             where=where,
-            drivers=_say(brief, f"Call wall {_inr(cw)}. Put wall {_inr(pw)}.", flip_line, book, *extras),
+            drivers="",
             trigger=(
                 f"Cash auction at {pre_hm}; opening print near {disc_hm}, then options at {open_hm}."
             ),
             kill=f"Any fill before {open_hm} is a guess",
             conf_reasons=reasons,
+            regime_label="Yesterday's book",
         )
 
     if is_pre_bell:
@@ -668,16 +693,12 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "Pre-open auction",
             stance="STAY OUT",
             confidence=conf,
-            where=(
-                f"Auction still runs on yesterday's walls; options open at {open_hm}."
+            where=_say(
+                f"Auction on yesterday's walls; options open at {open_hm}.",
+                f"Call wall {_inr(cw)}, put wall {_inr(pw)}.",
+                f"Price on screen {_inr(spot)}.",
             ),
-            drivers=_say(
-                f"The auction runs from {pre_hm} to {open_hm}. Call wall {_inr(cw)}. Put wall {_inr(pw)}.",
-                flip_line,
-                f"The opening price prints near {disc_hm}. Price on the screen is {_inr(spot)}.",
-                book,
-                snap_clause,
-            ),
+            drivers="",
             trigger=(
                 f"Compare the {disc_hm} print with these walls, then wait for {open_hm}."
                 if discovered
@@ -685,6 +706,7 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             ),
             kill=f"Any fill before {open_hm} is a guess",
             conf_reasons=reasons,
+            regime_label="Pre-open",
         )
 
     if is_closed:
@@ -698,16 +720,15 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "Session closed",
             stance="STAY OUT",
             confidence=conf,
-            where="Cash closed at 15:30. This is the last snapshot.",
-            drivers=_say(
-                f"Price is {_inr(spot)}. Call wall {_inr(cw)}. Put wall {_inr(pw)}.",
-                flip_line,
-                book,
-                snap_clause,
+            where=_say(
+                "Cash closed at 15:30. This is the last snapshot.",
+                f"Price {_inr(spot)}; call wall {_inr(cw)}; put wall {_inr(pw)}.",
             ),
+            drivers="",
             trigger="Next session open. Plan against these walls overnight.",
             kill="A new overnight buy can gap against you while premium decays",
             conf_reasons=reasons,
+            regime_label="Session closed",
         )
 
     pts = f"{geo['through_pts']:.0f}"
@@ -725,11 +746,8 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "where": (
                 f"The only big gamma strike is up at {magnet}, {pts} points above price."
             ),
-            "drivers": _say(
-                "Calls and puts are piled on that one strike.",
-                book, flip_line, breadth_line,
-            ),
-            "trigger": f"Reclaim above {magnet}.",
+            "drivers": "",
+            "trigger": f"Reclaim above {magnet} before new risk",
             "kill": f"Still below {magnet}",
         },
         "ABOVE_MAGNET": {
@@ -741,8 +759,8 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "where": (
                 f"Price is {pts} points above the only big gamma strike at {magnet}."
             ),
-            "drivers": _say("Calls and puts share that one strike.", book, flip_line, breadth_line),
-            "trigger": f"Pull back within one strike of {magnet}.",
+            "drivers": "",
+            "trigger": f"Pull back within one strike of {magnet} before chasing",
             "kill": f"Further extension away from {magnet} without tape",
         },
         "TEST_MAGNET": {
@@ -752,10 +770,10 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "headline": "Call and put gamma share one strike",
             "stance": "STAY OUT",
             "where": (
-                f"Call gamma and put gamma sit on one strike, {magnet}, so there is no range."
+                f"Call and put gamma share one strike at {magnet} — no range."
             ),
-            "drivers": _say(book, flip_line, breadth_line),
-            "trigger": "Wait until the call strike and the put strike separate.",
+            "drivers": "",
+            "trigger": "Wait until the call and put strikes separate",
             "kill": "Sitting on the one-strike map",
         },
         "BELOW_PUT_WALL": {
@@ -765,10 +783,10 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "headline": "Put wall is behind price",
             "stance": "STAY OUT",
             "where": (
-                f"The put wall at {_inr(pw)} is already {pts} points above price."
+                f"Under the put wall {_inr(pw)} by {pts} pts (call wall {_inr(cw)})."
             ),
-            "drivers": _say(f"The call wall is {_inr(cw)}.", flip_line, book, breadth_line),
-            "trigger": f"Reclaim above {_inr(pw)}.",
+            "drivers": "",
+            "trigger": f"Reclaim above {_inr(pw)} before new risk",
             "kill": f"Still below {_inr(pw)}",
         },
         "ABOVE_CALL_WALL": {
@@ -778,10 +796,10 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "headline": "Call wall is behind price",
             "stance": "STAY OUT",
             "where": (
-                f"Price is {pts} points above the call wall at {_inr(cw)}."
+                f"Over the call wall {_inr(cw)} by {pts} pts (put wall {_inr(pw)})."
             ),
-            "drivers": _say(f"The put wall is {_inr(pw)}.", flip_line, book, breadth_line),
-            "trigger": f"Pull back within one strike of {_inr(cw)}.",
+            "drivers": "",
+            "trigger": f"Pull back within one strike of {_inr(cw)} before chasing",
             "kill": f"Further extension above {_inr(cw)} without tape",
         },
         "TEST_PUT": {
@@ -790,15 +808,12 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "theme": "alert-tape-stop",
             "headline": "Price is at the put wall",
             "stance": "PUT WATCH" if sig_side == "PUT" else "STAY OUT",
-            "where": f"Price is at the put wall {_inr(pw)}.",
-            "drivers": _say(
-                f"Price is within one strike of {_inr(pw)}. The call wall is {_inr(cw)}.",
-                flip_line, book, breadth_line,
-            ),
+            "where": f"At the put wall {_inr(pw)} (call wall {_inr(cw)}).",
+            "drivers": "",
             "trigger": (
-                f"Hold below {_inr(pw)} with tape agreement."
+                f"Hold below {_inr(pw)} with tape agreement"
                 if sig_side == "PUT"
-                else f"A put only stays in play after a hold below {_inr(pw)} with tape agreement."
+                else f"Put only after a hold below {_inr(pw)} with tape agreement"
             ),
             "kill": f"Reclaim above {_inr(pw)}",
         },
@@ -808,15 +823,12 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "theme": "alert-tape-spark",
             "headline": "Price is at the call wall",
             "stance": "CALL WATCH" if sig_side == "CALL" else "STAY OUT",
-            "where": f"Price is at the call wall {_inr(cw)}.",
-            "drivers": _say(
-                f"Price is within one strike of {_inr(cw)}. The put wall is {_inr(pw)}.",
-                flip_line, book, breadth_line,
-            ),
+            "where": f"At the call wall {_inr(cw)} (put wall {_inr(pw)}).",
+            "drivers": "",
             "trigger": (
-                f"5-minute hold above {_inr(cw)} with tape agreement."
+                f"5-minute hold above {_inr(cw)} with tape agreement"
                 if sig_side == "CALL"
-                else f"A call only stays in play after a 5-minute hold above {_inr(cw)} with tape agreement."
+                else f"Call only after a 5-minute hold above {_inr(cw)} with tape agreement"
             ),
             "kill": f"Fail back below {_inr(cw)}",
         },
@@ -827,11 +839,11 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "headline": "Price is between the walls",
             "stance": "STAY OUT",
             "where": (
-                f"Price sits between the put wall {_inr(pw)} and the call wall {_inr(cw)}."
+                f"Between put wall {_inr(pw)} and call wall {_inr(cw)}."
             ),
-            "drivers": _say(flip_line, book, breadth_line),
-            "trigger": f"Clear {_inr(cw)} for a call watch, or clear {_inr(pw)} for a put watch.",
-            "kill": "Sitting between the walls",
+            "drivers": "",
+            "trigger": f"Clear {_inr(cw)} for a call watch, or {_inr(pw)} for a put watch",
+            "kill": "Still between the walls",
         },
         "UNSITUATED": {
             "scenario": "UNSITUATED",
@@ -839,12 +851,11 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "theme": "alert-tape-warn",
             "headline": "No clean range around price",
             "stance": "STAY OUT",
-            "where": "The call strike and the put strike do not form a range around price.",
-            "drivers": _say(
-                f"Price is {_inr(spot)}. Call wall {_inr(cw)}. Put wall {_inr(pw)}.",
-                flip_line, book, breadth_line,
+            "where": (
+                f"No clean range — price {_inr(spot)}, call {_inr(cw)}, put {_inr(pw)}."
             ),
-            "trigger": "Wait until the strikes line up. Until then the orderflow tape is the only read.",
+            "drivers": "",
+            "trigger": "Wait for the strikes to line up; tape is the only read until then",
             "kill": "Premium paid on an unclear map",
         },
         "UNKNOWN": {
@@ -854,8 +865,8 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             "headline": "Waiting for a live quote",
             "stance": "STAY OUT",
             "where": "No live price against the walls.",
-            "drivers": "The walls may be on the screen, but price is missing.",
-            "trigger": "Wait for a live price.",
+            "drivers": "",
+            "trigger": "Wait for a live price",
             "kill": "A premium paid without a live price is a guess",
         },
     }
@@ -916,9 +927,7 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             theme = "alert-tape-stop"
         elif cat == "CAUTION":
             theme = "alert-tape-warn"
-        drivers = base["drivers"]
-        if insight:
-            drivers = f"The orderflow tape just printed: {insight}. {drivers}"
+        note = f"Tape: {insight}." if insight else ""
         # Mismatch: keep STAY OUT even on a test wall.
         if (
             (base["stance"] == "CALL WATCH" and sig_side == "PUT")
@@ -934,7 +943,7 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             scenario="TAPE_" + str(sig.get("type") or "SIGNAL"),
             badge=f"📡 {_signal_label(sig)} · {zone_badge}",
             theme=theme,
-            drivers=drivers,
+            drivers=_say(note, str(base.get("drivers") or "")),
             kill=kill,
         )
 
@@ -951,12 +960,11 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
                 base["stance"] = "CALL WATCH" if side_w == "CALL" else "PUT WATCH"
             if "WALL CHASE" not in str(base.get("badge") or ""):
                 base["badge"] = f"🏃 WALL CHASE ×{n_ev} · " + str(base.get("badge") or "")
-            if "successive-concentration chase" not in str(base.get("drivers") or ""):
-                base["drivers"] = (
-                    f"Same-side wall break/migrate printed {n_ev}× in the last "
-                    f"{int(wall_chase.get('window_s') or 0) // 60}m ({side_w}). "
-                    "That is a successive-concentration chase on the map, not a pin. "
-                    + str(base.get("drivers") or "")
+            if "wall chase" not in str(base.get("drivers") or "").lower():
+                base["drivers"] = _say(
+                    f"Wall chase: {n_ev}× same-side break in "
+                    f"{int(wall_chase.get('window_s') or 0) // 60}m ({side_w}).",
+                    str(base.get("drivers") or ""),
                 )
 
     # Map-lag / open thrust: quiet note only. Never promote WATCH, never own scenario
@@ -978,12 +986,11 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             why = ", ".join(str(x) for x in (map_lag.get("reasons") or [])[:3])
             if "MAP LAG" not in str(base.get("badge") or ""):
                 base["badge"] = f"🗺 MAP LAG · " + str(base.get("badge") or "")
-            if "map-lag / open thrust" not in str(base.get("drivers") or "").lower():
-                base["drivers"] = (
-                    f"Map-lag / open thrust: spot ran {move:+.0f} pts ({side_m}) in ~30m "
-                    f"while the wall-chase composite failed ({why or 'walls/tape lag'}). "
-                    "Informational only — not a CALL/PUT WATCH. "
-                    + str(base.get("drivers") or "")
+            if "map-lag" not in str(base.get("drivers") or "").lower():
+                base["drivers"] = _say(
+                    f"Map-lag: spot ran {move:+.0f} pts ({side_m}) while walls lagged"
+                    f"{f' ({why})' if why else ''}. Info only — not a watch.",
+                    str(base.get("drivers") or ""),
                 )
 
     stance = base["stance"]
@@ -993,20 +1000,17 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
 
     if is_expiry_blast:
         base["badge"] = f"⚡ EXPIRY BLAST {blast_score} · " + str(base.get("badge") or "")
-        base["drivers"] = (
-            f"It is expiry day, and the blast score is {blast_score} out of 100. "
-            "That is a parity watch: it checks whether call and put prices still line up. "
-            "It does not pay for a call or a put. "
-            + base["drivers"]
+        base["drivers"] = _say(
+            f"Expiry blast {blast_score}/100 — parity watch only, not a buy.",
+            str(base.get("drivers") or ""),
         )
     elif is_expiry_pin:
         # Soft map note only — not the blast siren prefix. Risk conditioner still
         # de-sizes from the live card; this line must not sound like expansion.
         base["badge"] = f"📍 EXPIRY PIN {blast_score} · " + str(base.get("badge") or "")
-        base["drivers"] = (
-            f"Call and put gamma share a strike (pin/compress, score {blast_score}). "
-            "That is concentration on the book, not an expansion blast. "
-            + base["drivers"]
+        base["drivers"] = _say(
+            f"Expiry pin/compress {blast_score} — concentration, not an expansion blast.",
+            str(base.get("drivers") or ""),
         )
 
     return _voice(
