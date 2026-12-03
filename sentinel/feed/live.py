@@ -196,6 +196,8 @@ class LiveSentinelManager:
         self._pending_gex: dict[str, dict[str, float | None]] = {}
         self._gap_resync_at: dict[str, float] = {}
         self._instrument_symbol: dict[str, str] = {}
+        # Last completed cash 5m tip that triggered strike S/R (ISO).
+        self._last_cash_sr_5m: dict[str, str] = {}
         with _SILENCE_WATCHDOG_LOCK:
             if self not in _SILENCE_WATCH_MANAGERS:
                 _SILENCE_WATCH_MANAGERS.append(self)
@@ -704,8 +706,9 @@ class LiveSentinelManager:
                 )
                 for tf in (3, 5, 15):
                     agg_list = aggregate_bars(bars_1m, target_minutes=tf)
-                    if agg_list:
-                        save_bar(agg_list[-1])
+                    completed = [b for b in agg_list if not getattr(b, "incomplete", False)]
+                    if completed:
+                        save_bar(completed[-1])
 
                 try:
                     from sentinel.storage.db import record_daily_closing_cvd
@@ -715,6 +718,72 @@ class LiveSentinelManager:
 
         if resync_needed:
             self._schedule_gap_resync(instrument_id, symbol)
+
+    def on_cash_tick(self, pkt: dict, symbol: str) -> None:
+        """Build cash-index 1m/5m/15m bars from IDX_I LTP (no futures OI path)."""
+        from sentinel.storage.db import sentinel_writes_allowed
+        if not sentinel_writes_allowed():
+            return
+        ltp = pkt.get("ltp")
+        if not ltp or ltp <= 0:
+            return
+        try:
+            import config as _cfg
+            instrument_id = _cfg.index_key(symbol)
+        except Exception:
+            instrument_id = (symbol or "NIFTY").upper().replace("-FUT", "")
+
+        self._instrument_symbol[instrument_id] = instrument_id
+        self._last_tick_time[instrument_id] = time.time()
+
+        agg = self._aggregators.get(instrument_id)
+        if agg is None:
+            from sentinel.engine.aggregator import BarAggregator
+            from sentinel.engine.classifier import SignalClassifierEngine
+            from sentinel.engine.context import MarketContext
+            agg = BarAggregator(instrument_id=instrument_id, timeframe="1m")
+            self._aggregators[instrument_id] = agg
+            self._classifiers.setdefault(instrument_id, SignalClassifierEngine())
+            self._contexts.setdefault(instrument_id, MarketContext(symbol=instrument_id))
+
+        now_ist = datetime.now(IST)
+        ltt = pkt.get("ltt")
+        tick_dt = self._normalize_tick_time(ltt, now_ist)
+        run_sr = False
+        with _LOCK:
+            completed_bar = agg.add_tick(
+                price=float(ltp),
+                timestamp=tick_dt,
+                volume_delta=1,
+                oi=0,
+                depth_imbalance=0.0,
+            )
+            if completed_bar is None:
+                return
+            save_bar(completed_bar)
+            bars_1m = list_recent_bars(
+                instrument_id, timeframe="1m", limit=40, _auto_populate=False,
+            )
+            tip5_iso: str | None = None
+            for tf in (3, 5, 15):
+                agg_list = aggregate_bars(bars_1m, target_minutes=tf)
+                # Persist only completed HTF buckets — never rewrite a forming tip.
+                completed = [b for b in agg_list if not getattr(b, "incomplete", False)]
+                if completed:
+                    save_bar(completed[-1])
+                    if tf == 5:
+                        tip5_iso = completed[-1].start_ts.isoformat()
+            # Fire S/R once per newly completed 5m tip (not tick-clock % 5).
+            if tip5_iso and self._last_cash_sr_5m.get(instrument_id) != tip5_iso:
+                self._last_cash_sr_5m[instrument_id] = tip5_iso
+                run_sr = True
+
+        if run_sr:
+            try:
+                from analytics.strike_sr_live import evaluate_symbol_cash_sr
+                evaluate_symbol_cash_sr(instrument_id, spot=float(ltp))
+            except Exception:
+                log.warning("cash strike_sr eval failed for %s", instrument_id, exc_info=True)
 
     def _ensure_silence_watchdog(self) -> None:
         """Start one process-wide poller that resyncs instruments with a silent feed.
@@ -993,3 +1062,11 @@ def sync_live_sentinel_if_needed(
 def push_live_tick_to_sentinel(pkt: dict, symbol: str) -> None:
     """Public helper called by ws_spot_feed to deliver real futures ticks to Sentinel."""
     _live_manager.on_tick(pkt, symbol)
+
+
+def push_cash_tick_to_sentinel(pkt: dict, symbol: str) -> None:
+    """Aggregate IDX_I cash LTP into cash instrument bars (NIFTY / BANKNIFTY / SENSEX).
+
+    Strike S/R detection must not use *-FUT tape. On 5m boundaries, evaluate S/R.
+    """
+    _live_manager.on_cash_tick(pkt, symbol)

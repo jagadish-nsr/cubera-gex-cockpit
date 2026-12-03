@@ -321,6 +321,8 @@ def aggregate_bars(bars_1m: list[Bar], target_minutes: int = 5) -> list[Bar]:
         tot_delta = sum(b.delta for b in b_list)
         delta_ratio = round(tot_delta / tot_vol, 3) if tot_vol > 0 else 0.0
         avg_depth = sum(getattr(b, "depth_imbalance", 0.0) for b in b_list) / max(1, len(b_list))
+        # Partial bucket (forming HTF candle) must not look closed to detectors.
+        incomplete = len(b_list) < target_minutes
 
         bars_out.append(Bar(
             instrument_id=first_b.instrument_id,
@@ -346,7 +348,7 @@ def aggregate_bars(bars_1m: list[Bar], target_minutes: int = 5) -> list[Bar]:
             oi=last_b.oi,
             delta_oi=sum(b.delta_oi for b in b_list),
             oi_fresh=last_b.oi_fresh,
-            incomplete=False,
+            incomplete=incomplete,
             depth_imbalance=round(avg_depth, 4),
         ))
 

@@ -55,10 +55,13 @@ Constraints
 from __future__ import annotations
 
 import json
+import logging
 import struct
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+
+log = logging.getLogger(__name__)
 
 # ── Dhan WebSocket constants ────────────────────────────────────────────────────────────────────
 _FEED_URL = "wss://api-feed.dhan.co"
@@ -326,6 +329,21 @@ def _handle_spot_tick(pkt: dict, spot_ids: dict[str, int]) -> None:
     _st.push_ws_tick(sym, ohlc=ohlc)
     _STATUS["ws_symbol_ticks"][sym] = _STATUS["ws_symbol_ticks"].get(sym, 0) + 1
     _STATUS["last_tick_epoch"] = int(time.time())
+
+    # Cash-index bars for strike S/R (never futures tape).
+    try:
+        from sentinel.feed.live import push_cash_tick_to_sentinel
+        push_cash_tick_to_sentinel(
+            {
+                "ltp": float(ltp),
+                "ltt": pkt.get("ltt"),
+                "volume": pkt.get("volume"),
+                "ltq": pkt.get("ltq") or 1,
+            },
+            sym,
+        )
+    except Exception:
+        log.warning("cash tick → sentinel failed for %s", sym, exc_info=True)
 
 
 def _handle_fut_tick(pkt: dict, fut_map: dict[int, dict]) -> None:
