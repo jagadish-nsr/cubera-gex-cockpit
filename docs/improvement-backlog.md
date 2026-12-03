@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 5, PLANNED 7, PROPOSED 1, DEFERRED 2, PROMOTED 4, VERIFIED 17
+Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 
 ## REGRESSION
 
@@ -139,6 +139,18 @@ Status counts: REGRESSION 5, PLANNED 7, PROPOSED 1, DEFERRED 2, PROMOTED 4, VERI
 - Success metric: LIVE|readiness.feed-silence monitor ticks per session (E1 ticks while the incident is open) (baseline 176, expect down, min sample 3)
 - Plan hash: `c81e20b47961`
 
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-03, last 2026-12-03
+- Fingerprint: `8f34d7708fa57a6b`
+- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
+- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
+- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
+- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
+- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
+- Plan hash: `d7b0dacf2313`
+
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -163,14 +175,6 @@ Status counts: REGRESSION 5, PLANNED 7, PROPOSED 1, DEFERRED 2, PROMOTED 4, VERI
 - Success metric: stale_rows per SENSEX session, as in the E1 tape evaluation; the fix adds attribution, so a drop depends on the next fix targeting the attributed reason (baseline 1, expect down, min sample 5)
 - Plan hash: `1d54986df7fc`
 
-## PROPOSED
-
-### CI-0036 [P1] SENSEX is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-03, last 2026-12-03
-- Fingerprint: `8f34d7708fa57a6b`
-
 ## DEFERRED
 
 ### CI-0001 [P2] Spot was held on 7.04% of chain publishes
@@ -186,6 +190,36 @@ Status counts: REGRESSION 5, PLANNED 7, PROPOSED 1, DEFERRED 2, PROMOTED 4, VERI
 - Fingerprint: `ed5b41d44d1b751f`
 
 ## PROMOTED
+
+### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `15bc424756d8756f`
+- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
+- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
+- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
+- Target files: `sentinel/feed/live.py`
+- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
+- Plan hash: `2a935cf9132a`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+
+## VERIFIED
+
+### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
+
+- Workflow: topology; category: data-truth
+- Seen 1 time(s), first 2026-11-26, last 2026-11-26
+- Fingerprint: `b3ccc639303abfdc`
+- Root cause: A chain in CHAIN_DEGRADED could still leave readiness ready, so the cockpit showed a degraded book as live.
+- Fix plan: build_readiness adds chain_degraded:<symbols> whenever any chain is degraded during the open, so ready is false and the mode is CHAIN_DEGRADED. Already on dev; this promote ships it.
+- Test plan: tests/test_session_start_contract.py::test_readiness_is_not_ready_while_any_chain_is_degraded
+- Target files: `app/readiness.py`
+- Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
+- Plan hash: `adbd1d636c10`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
 
@@ -228,36 +262,6 @@ Status counts: REGRESSION 5, PLANNED 7, PROPOSED 1, DEFERRED 2, PROMOTED 4, VERI
 - Plan hash: `e814972ef639`
 - Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
-
-### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `15bc424756d8756f`
-- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
-- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
-- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
-- Target files: `sentinel/feed/live.py`
-- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
-- Plan hash: `2a935cf9132a`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
-
-## VERIFIED
-
-### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
-
-- Workflow: topology; category: data-truth
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `b3ccc639303abfdc`
-- Root cause: A chain in CHAIN_DEGRADED could still leave readiness ready, so the cockpit showed a degraded book as live.
-- Fix plan: build_readiness adds chain_degraded:<symbols> whenever any chain is degraded during the open, so ready is false and the mode is CHAIN_DEGRADED. Already on dev; this promote ships it.
-- Test plan: tests/test_session_start_contract.py::test_readiness_is_not_ready_while_any_chain_is_degraded
-- Target files: `app/readiness.py`
-- Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
-- Plan hash: `adbd1d636c10`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0009 [P1] Pre-open digest sealed at 2026-11-26 13:13:25 IST, after the open
 
