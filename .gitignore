@@ -44,6 +44,7 @@ data/replay/
 data/journal/sentinel/
 data/journal/reports/
 data/journal/dhan_futures/
+data/journal/dhan_index/
 data/journal/dhan_intraday/
 data/market_snapshot.db
 data/sentinel.db*

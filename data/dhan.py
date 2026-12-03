@@ -411,6 +411,7 @@ def backfill_intraday_options(start: str, end: str, symbol: str = "NIFTY",
 
 
 DHAN_FUT_DIR = ROOT / "data" / "journal" / "dhan_futures"
+DHAN_INDEX_DIR = ROOT / "data" / "journal" / "dhan_index"
 _FUT_MAX_DAYS = 90               # charts/intraday hard cap (both window size and lookback)
 
 
@@ -554,6 +555,87 @@ def backfill_futures_intraday(symbol: str = "NIFTY", start: str | None = None,
 def load_futures_intraday_day(symbol: str, day: str):
     import pandas as pd
     p = DHAN_FUT_DIR / symbol / f"{day}.parquet"
+    return pd.read_parquet(p) if p.exists() else None
+
+
+_INDEX_STORE_COLS = ("time_ist", "open", "high", "low", "close", "volume")
+
+
+def fetch_index_intraday(security_id: int, from_date: str, to_date: str,
+                         interval: str = "1", segment: str = "IDX_I",
+                         timeout: int = 40):
+    """POST charts/intraday for a cash INDEX underlying. Returns OHLC DataFrame or None."""
+    import requests
+    import pandas as pd
+
+    body = {
+        "securityId": str(security_id),
+        "exchangeSegment": segment,
+        "instrument": "INDEX",
+        "interval": str(interval),
+        "oi": False,
+        "fromDate": from_date,
+        "toDate": to_date,
+    }
+    try:
+        r = requests.post(f"{DHAN_BASE}/charts/intraday", json=body, headers=_headers(),
+                          timeout=timeout)
+    except RuntimeError:
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    if r.status_code != 200:
+        return None
+    d = r.json() or {}
+    ts = d.get("timestamp") or []
+    if not ts:
+        return None
+    cols = {k: v for k, v in d.items()
+            if isinstance(v, list) and len(v) == len(ts) and k != "timestamp"}
+    df = pd.DataFrame({**cols, "timestamp": ts})
+    dt = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+    df["date_ist"] = dt.dt.strftime("%Y-%m-%d")
+    df["time_ist"] = dt.dt.strftime("%H:%M")
+    return df
+
+
+def backfill_index_intraday(symbol: str = "NIFTY", start: str | None = None,
+                            end: str | None = None, log=print) -> dict:
+    """Backfill 1-min cash-index OHLC → data/journal/dhan_index/<SYMBOL>/.
+
+    Uses Dhan charts/intraday on INDEX / IDX_I. Depth is API-capped (~90d) — logged.
+    """
+    from datetime import date, timedelta
+
+    sym = (symbol or "NIFTY").upper()
+    security_id = DHAN_UNDERLYING.get(sym)
+    if not security_id:
+        log(f"  unknown index symbol {sym}")
+        return {"days_written": 0, "rows_written": 0}
+    d1 = date.fromisoformat(end) if end else date.today()
+    floor = d1 - timedelta(days=_FUT_MAX_DAYS - 1)
+    d0 = max(date.fromisoformat(start), floor) if start else floor
+    df = fetch_index_intraday(security_id, d0.isoformat(), (d1 + timedelta(days=1)).isoformat())
+    if df is None or df.empty:
+        log(f"  {sym}: no INDEX candles in {d0}..{d1} (VERIFY charts/intraday INDEX)")
+        return {"days_written": 0, "rows_written": 0}
+    days_written = rows_written = 0
+    out_dir = DHAN_INDEX_DIR / sym
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for day, g in df.groupby("date_ist"):
+        keep = [c for c in _INDEX_STORE_COLS if c in g.columns]
+        g[keep].sort_values("time_ist").reset_index(drop=True).to_parquet(
+            out_dir / f"{day}.parquet", index=False)
+        days_written += 1
+        rows_written += len(g)
+    log(f"  {sym}: {days_written} days, {rows_written:,} rows "
+        f"({df['date_ist'].min()}..{df['date_ist'].max()})")
+    return {"days_written": days_written, "rows_written": rows_written, "security_id": security_id}
+
+
+def load_index_intraday_day(symbol: str, day: str):
+    import pandas as pd
+    p = DHAN_INDEX_DIR / symbol.upper() / f"{day}.parquet"
     return pd.read_parquet(p) if p.exists() else None
 
 
