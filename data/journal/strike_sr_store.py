@@ -405,6 +405,38 @@ def seal_poc(
             return cur.rowcount > 0
 
 
+def delete_developing_poc(symbol: str, level_type: str, session_date: str) -> int:
+    """Drop a DEVELOPING (never sealed) POC row. Sealed/mitigated rows are never touched."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM strike_sr_pocs WHERE symbol=? AND level_type=? "
+                "AND session_date=? AND status='developing'",
+                (symbol, level_type, session_date),
+            )
+            conn.commit()
+            return cur.rowcount
+
+
+def delete_stale_developing_pocs(symbol: str, today: str) -> int:
+    """Drop DEVELOPING POCs from a past session that never got sealed.
+
+    A developing row only means something on its own day. Left in place it would read
+    as a forming POC with stale data.
+    """
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM strike_sr_pocs WHERE symbol=? AND status='developing' "
+                "AND session_date<?",
+                (symbol, today),
+            )
+            conn.commit()
+            return cur.rowcount
+
+
 def mark_poc(poc_id: int, status: str, mitigated_ts: str | None = None) -> None:
     ensure_schema()
     with _WRITE_LOCK:
@@ -603,6 +635,42 @@ def list_active_levels(
                 (sym, day),
             ).fetchall()
     return [_row_to_level(r) for r in rows]
+
+
+def list_display_levels(symbol: str) -> list[dict[str, Any]]:
+    """Levels the cockpit shows: every ACTIVE level (any session) + levels mitigated TODAY.
+
+    "Mitigated today" is decided by the mitigation date (``invalidate_ts``), not by the
+    level's ``session_date``: a level formed on an earlier day that is swept or run today
+    must still show, otherwise the most important event of the day disappears.
+    One row per (strike, kind, active?): the newest session wins.
+    """
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    today = _now_ist().strftime("%Y-%m-%d")
+    with _conn() as conn:
+        active = conn.execute(
+            "SELECT * FROM strike_sr_levels WHERE symbol=? AND status='active'", (sym,)
+        ).fetchall()
+        mitigated = conn.execute(
+            """
+            SELECT * FROM strike_sr_levels
+            WHERE symbol=? AND status IN ('broken', 'invalidated', 'swept', 'run')
+              AND (substr(invalidate_ts, 1, 10)=?
+                   OR (invalidate_ts IS NULL AND session_date=?))
+            """,
+            (sym, today, today),
+        ).fetchall()
+    rows = [_row_to_level(r) for r in list(active) + list(mitigated)]
+    seen: dict[tuple[float, str, bool], dict[str, Any]] = {}
+    for lv in sorted(rows, key=lambda x: str(x.get("session_date") or ""), reverse=True):
+        key = (
+            float(lv["strike"]),
+            str(lv.get("kind") or ""),
+            (lv.get("status") or "active") == "active",
+        )
+        seen.setdefault(key, lv)
+    return list(seen.values())
 
 
 def list_recent_alerts(symbol: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -968,19 +1036,9 @@ def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
 
     sym = _cfg.index_key(symbol)
     today = _now_ist().strftime("%Y-%m-%d")
-    # ACTIVE levels carry across sessions until swept/run; mitigated rows are today's only.
-    levels = [
-        lv for lv in list_active_levels(sym, session_date=None)
-    ] + [
-        lv for lv in list_active_levels(sym, session_date="today")
-        if (lv.get("status") or "active") != "active"
-    ]
-    # One row per (strike, kind): newest session wins.
-    seen: dict[tuple[float, str, bool], dict] = {}
-    for lv in sorted(levels, key=lambda x: str(x.get("session_date") or ""), reverse=True):
-        key = (float(lv["strike"]), str(lv.get("kind") or ""), (lv.get("status") or "active") == "active")
-        seen.setdefault(key, lv)
-    levels = list(seen.values())
+    # ACTIVE levels carry across sessions until swept/run; mitigated rows are those
+    # mitigated today (by mitigation date, whatever session formed them).
+    levels = list_display_levels(sym)
     resistances: list[dict] = []
     supports: list[dict] = []
     broken: list[dict] = []

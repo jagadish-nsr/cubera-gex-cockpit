@@ -33,6 +33,8 @@ log = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 
 BASIS_MAX_FRAC = 0.02  # |futures - cash| / spot above this is implausible -> reject VPOC
+MAX_FUT_LAG_MIN = 30  # today's futures bars older than this vs the cash tape -> no developing VPOC
+MIN_FULL_DAY_15M = 20  # a regular session has 25 completed 15m bars; fewer = partial coverage
 _LAST_CAPTURE: dict[str, str] = {}
 
 
@@ -154,32 +156,52 @@ def _cash_frame(sym: str, day: str):
         return None
 
 
-def _day_basis(sym: str, day: str, spot_now: float | None = None) -> float | None:
-    """Futures close minus cash close at the last minute both have (live spot for today).
+def _hhmm_minutes(raw: Any) -> int | None:
+    s = str(raw)
+    s = s[11:16] if "T" in s or " " in s.strip() else s[:5]
+    try:
+        h, m = s.split(":")[:2]
+        return int(h) * 60 + int(m)
+    except (ValueError, TypeError):
+        return None
 
-    None when either side is missing or the gap is implausible (> BASIS_MAX_FRAC).
+
+def _day_basis(sym: str, day: str) -> float | None:
+    """Futures close minus cash close at the last MINUTE BOTH tapes have, for any day.
+
+    Today uses the same rule as past days (never live spot against an older futures bar,
+    which would fold all spot movement since the futures sync into the basis). If today's
+    futures tape lags the cash tape by more than ``MAX_FUT_LAG_MIN`` the profile itself is
+    stale, so no basis (and no developing VPOC) is produced.
+
+    None when either side is missing, they share no minute, or the gap is implausible
+    (> BASIS_MAX_FRAC).
     """
     from analytics.structural_tape import load_futures_bars
 
     fut = load_futures_bars(sym, day)
-    if fut is None or "close" not in getattr(fut, "columns", ()):
+    if fut is None or "close" not in getattr(fut, "columns", ()) or "time_ist" not in fut.columns:
         return None
-    if "time_ist" in fut.columns:
-        fut = fut.sort_values("time_ist")
+    fut = fut.sort_values("time_ist")
+    cf = _cash_frame(sym, day)
+    if cf is None or "time_ist" not in cf.columns:
+        return None
+    both = fut[["time_ist", "close"]].merge(
+        cf[["time_ist", "close"]], on="time_ist", suffixes=("_f", "_c")
+    )
+    if not len(both):
+        return None
     today = datetime.now(IST).strftime("%Y-%m-%d")
-    fut_px: float | None = None
-    cash: float | None = None
     if day == today:
-        if spot_now and spot_now > 0:
-            fut_px, cash = float(fut["close"].iloc[-1]), float(spot_now)
-    else:
-        cf = _cash_frame(sym, day)
-        if cf is not None and "time_ist" in fut.columns and "time_ist" in cf.columns:
-            both = fut[["time_ist", "close"]].merge(
-                cf[["time_ist", "close"]], on="time_ist", suffixes=("_f", "_c")
+        fut_last = _hhmm_minutes(fut["time_ist"].iloc[-1])
+        cash_last = _hhmm_minutes(cf["time_ist"].iloc[-1])
+        if fut_last is None or cash_last is None or cash_last - fut_last > MAX_FUT_LAG_MIN:
+            log.warning(
+                "level_ledger: today's futures tape lags cash for %s (fut=%s cash=%s) — no VPOC",
+                sym, fut_last, cash_last,
             )
-            if len(both):
-                fut_px, cash = float(both["close_f"].iloc[-1]), float(both["close_c"].iloc[-1])
+            return None
+    fut_px, cash = float(both["close_f"].iloc[-1]), float(both["close_c"].iloc[-1])
     if not fut_px or not cash or cash <= 0 or fut_px <= 0:
         return None
     basis = fut_px - cash
@@ -209,12 +231,39 @@ def _tpo_poc(closes: Any, sym: str) -> float | None:
     return float(h["poc"]) if h and h.get("poc") else None
 
 
-def _today_cash_closes(sym: str):
-    """Today's cash 1m closes from the Sentinel store (cash only, never auto-populated)."""
+def _bar_day(b: Any) -> str:
+    ts = b.start_ts
+    ts = ts.astimezone(IST) if ts.tzinfo else ts.replace(tzinfo=IST)
+    return ts.strftime("%Y-%m-%d")
+
+
+def _today_cash_closes(sym: str, today: str | None = None):
+    """Cash 1m closes dated TODAY from the Sentinel store (cash only, never auto-populated).
+
+    ``list_recent_bars(session_only=True)`` falls back to the newest COMPLETED session when
+    today has no bars (weekend, pre-open). Those bars are filtered out: they must never be
+    stored as today's developing POC.
+    """
     from sentinel.storage.db import list_recent_bars
 
+    today = today or datetime.now(IST).strftime("%Y-%m-%d")
     bars = list_recent_bars(sym, timeframe="1m", limit=500, session_only=True, _auto_populate=False)
-    return [float(b.close) for b in bars or [] if not getattr(b, "incomplete", False)]
+    return [
+        float(b.close) for b in bars or []
+        if not getattr(b, "incomplete", False) and _bar_day(b) == today
+    ]
+
+
+def _last_close(frame: Any) -> float | None:
+    try:
+        return float(frame["close"].iloc[-1])
+    except Exception:
+        return None
+
+
+def _prior_session_end(day: str) -> str:
+    """Anchor for a sealed prior-session POC: that session's close, so every later bar counts."""
+    return f"{day}T15:30:00+05:30"
 
 
 def capture_pocs(sym: str, spot: float, *, today: str | None = None) -> dict[str, Any]:
@@ -222,6 +271,9 @@ def capture_pocs(sym: str, spot: float, *, today: str | None = None) -> dict[str
 
     The prior session is ``prior_futures_day`` (the freshest synced trading day). A POC
     from any older day is NOT sealed: its mitigation in the unseen days is unknown.
+    Developing rows exist only while TODAY's own cash bars (TPO) / a fresh futures tape
+    (VPOC) support them; otherwise they are removed. ``spot`` is accepted for API
+    compatibility; sealed origins use the prior session's close, not live spot.
     Best-effort per source; every skip is logged and returned (never raises).
     """
     from analytics.structural_tape import prior_futures_day
@@ -233,9 +285,13 @@ def capture_pocs(sym: str, spot: float, *, today: str | None = None) -> dict[str
     out: dict[str, Any] = {"developing": [], "sealed": [], "skipped": []}
     prior_day = prior_futures_day(sym, today)
 
+    # Prior-session POCs are anchored at THAT session's close, so a gap open through the
+    # POC (bars from today's first candle) still counts as a sweep/run. Their origin is the
+    # prior session's last cash close vs the POC, never today's live spot.
+
     # ── TPO POC (cash) ──
     try:
-        closes = _today_cash_closes(sym)
+        closes = _today_cash_closes(sym, today)
         px_t = _tpo_poc(closes, sym) if len(closes) >= 30 else None
         if px_t:
             store.upsert_developing_poc(
@@ -243,20 +299,26 @@ def capture_pocs(sym: str, spot: float, *, today: str | None = None) -> dict[str
                 meta={"source": "cash_1m_tpo", "n_bars": len(closes)},
             )
             out["developing"].append(("TPO_POC", px_t))
+        else:
+            # Not enough of TODAY's cash bars: nothing is developing. Drop any older write.
+            store.delete_developing_poc(sym, "TPO_POC", today)
+            out["skipped"].append("TPO_today:not_enough_today_bars")
     except Exception:
         log.debug("level_ledger today TPO failed", exc_info=True)
         out["skipped"].append("TPO_today")
+    prior_close: float | None = None
     if prior_day:
         try:
             cf = _cash_frame(sym, prior_day)
             px_p = _tpo_poc(cf["close"], sym) if cf is not None else None
-            if px_p is None:
+            prior_close = _last_close(cf) if cf is not None else None
+            if px_p is None or prior_close is None:
                 out["skipped"].append(f"TPO_prior:no_cash_day_{prior_day}")
                 log.warning("level_ledger: prior TPO %s %s skipped — no cash bars", sym, prior_day)
             elif store.seal_poc(
                 symbol=sym, level_type="TPO_POC", session_date=prior_day, price=px_p,
-                origin=origin_vs_spot(px_p, spot), anchor_ts=now_iso,
-                meta={"source": "cash_1m_tpo", "sealed_at": now_iso},
+                origin=origin_vs_spot(px_p, prior_close), anchor_ts=_prior_session_end(prior_day),
+                meta={"source": "cash_1m_tpo", "sealed_at": now_iso, "prior_close": prior_close},
             ):
                 out["sealed"].append(("TPO_POC", prior_day, px_p))
         except Exception:
@@ -268,34 +330,50 @@ def capture_pocs(sym: str, spot: float, *, today: str | None = None) -> dict[str
         if prior_day:
             raw = _vpoc_for_day(sym, prior_day, step)
             basis = _day_basis(sym, prior_day) if raw else None
-            if raw and basis is not None:
+            if raw and prior_close is None:
+                prior_close = _last_close(_cash_frame(sym, prior_day))
+            if raw and basis is not None and prior_close is not None:
                 px = raw - basis
                 if store.seal_poc(
                     symbol=sym, level_type="VPOC", session_date=prior_day, price=px,
-                    raw_price=raw, basis=basis, origin=origin_vs_spot(px, spot),
-                    anchor_ts=now_iso,
-                    meta={"source": "futures_volume", "basis_day": prior_day, "sealed_at": now_iso},
+                    raw_price=raw, basis=basis, origin=origin_vs_spot(px, prior_close),
+                    anchor_ts=_prior_session_end(prior_day),
+                    meta={"source": "futures_volume", "basis_day": prior_day,
+                          "sealed_at": now_iso, "prior_close": prior_close},
                 ):
                     out["sealed"].append(("VPOC", prior_day, px))
             elif raw:
-                out["skipped"].append("VPOC_prior:no_basis")
-                log.warning("level_ledger: prior VPOC %s %s skipped — no cash basis", sym, prior_day)
-        raw_t = _vpoc_for_day(sym, today, step)
-        if raw_t:
-            basis_t = _day_basis(sym, today, spot_now=spot)
-            if basis_t is not None:
-                px_v = raw_t - basis_t
-                store.upsert_developing_poc(
-                    symbol=sym, level_type="VPOC", session_date=today, price=px_v,
-                    raw_price=raw_t, basis=basis_t,
-                    meta={"source": "futures_volume", "basis_day": today},
+                out["skipped"].append("VPOC_prior:no_basis_or_prior_close")
+                log.warning(
+                    "level_ledger: prior VPOC %s %s skipped — no cash basis / prior close",
+                    sym, prior_day,
                 )
-                out["developing"].append(("VPOC", px_v))
-            else:
-                out["skipped"].append("VPOC_today:no_basis")
+        raw_t = _vpoc_for_day(sym, today, step)
+        basis_t = _day_basis(sym, today) if raw_t else None
+        if raw_t and basis_t is not None:
+            px_v = raw_t - basis_t
+            store.upsert_developing_poc(
+                symbol=sym, level_type="VPOC", session_date=today, price=px_v,
+                raw_price=raw_t, basis=basis_t,
+                meta={"source": "futures_volume", "basis_day": today},
+            )
+            out["developing"].append(("VPOC", px_v))
+        else:
+            store.delete_developing_poc(sym, "VPOC", today)
+            out["skipped"].append("VPOC_today:no_fresh_futures_or_basis")
     except Exception:
         log.debug("level_ledger VPOC capture failed", exc_info=True)
         out["skipped"].append("VPOC")
+
+    # A developing POC is only valid on its own day. Anything left from a past session was
+    # never sealed (unknown history) and must not read as a forming POC.
+    try:
+        n_stale = store.delete_stale_developing_pocs(sym, today)
+        if n_stale:
+            log.warning("level_ledger: dropped %d stale developing POC row(s) for %s", n_stale, sym)
+            out["skipped"].append(f"stale_developing_dropped:{n_stale}")
+    except Exception:
+        log.debug("level_ledger stale developing cleanup failed", exc_info=True)
     return out
 
 
@@ -330,6 +408,61 @@ def apply_poc_mitigation(sym: str, bars_15m: Sequence[Any]) -> list[dict[str, An
     return events
 
 
+# ── coverage: which past sessions did the app actually see? ────────────────
+
+def covered_session_days(sym: str) -> set[str]:
+    """Dates with (near) complete stored cash 15m coverage. Raises on a store read error.
+
+    A regular session has 25 completed 15m bars (``MIN_FULL_DAY_15M`` tolerates a few
+    missing); a Muhurat session needs only one.
+    """
+    from data.session_calendar import is_muhurat_session
+    from sentinel.storage.db import _get_read_conn
+
+    rows = _get_read_conn().execute(
+        "SELECT substr(start_ts, 1, 10) AS d, COUNT(*) AS n FROM sentinel_bars "
+        "WHERE instrument_id=? AND timeframe='15m' GROUP BY d",
+        (sym,),
+    ).fetchall()
+    out: set[str] = set()
+    for r in rows:
+        day, n = str(r[0]), int(r[1])
+        try:
+            need = 1 if is_muhurat_session(datetime.fromisoformat(day).date()) else MIN_FULL_DAY_15M
+        except ValueError:
+            continue
+        if n >= need:
+            out.add(day)
+    return out
+
+
+def unchecked_days(
+    anchor_day: str, today: str, covered: set[str], *, include_anchor: bool = True
+) -> list[str]:
+    """Trading days between a level's anchor and today with no stored 15m coverage.
+
+    A level carried over such a day may have been swept/run/filled there with nobody
+    watching, so it cannot be called verified-ACTIVE. ``today`` itself is never listed
+    (the live session is checked bar by bar).
+    """
+    from data.session_calendar import is_live_session_day
+
+    try:
+        d = datetime.fromisoformat(anchor_day[:10]).date()
+        end = datetime.fromisoformat(today[:10]).date()
+    except ValueError:
+        return []
+    if not include_anchor:
+        d += timedelta(days=1)
+    missing: list[str] = []
+    while d < end:
+        day = d.strftime("%Y-%m-%d")
+        if is_live_session_day(d) and day not in covered:
+            missing.append(day)
+        d += timedelta(days=1)
+    return missing
+
+
 # ── cockpit ladder ──────────────────────────────────────────────────────────
 
 _POC_LABEL = {"TPO_POC": "TPO POC", "VPOC": "VPOC"}
@@ -343,10 +476,14 @@ def build_ladder(
     *,
     today: str,
     fvg_rows: Sequence[dict[str, Any]] = (),
+    covered_days: set[str] | None = None,
 ) -> dict[str, Any]:
     """Normalise levels, POCs and 15m FVG zones into one price-sorted ladder (pure).
 
     FVG zones are map-only: they never become NEXT or CHASE targets.
+    ``covered_days`` (dates with stored cash 15m bars): when given, an ACTIVE item carried
+    across a trading day with no coverage gets ``unverified`` + ``unchecked_days`` — it may
+    have been mitigated unseen. ``None`` skips the check (pure tests).
     """
     items: list[dict[str, Any]] = []
     for lv in sr_rows:
@@ -355,9 +492,17 @@ def build_ladder(
             status = "run"  # legacy rows
         if status not in ("active", "swept", "run"):
             continue
+        strike = float(lv["strike"])
+        # R/S follows where spot is NOW, not where the level stood when it was detected.
+        side = (
+            ("R" if strike >= float(spot) else "S")
+            if spot and float(spot) > 0
+            else (lv.get("side") or "")
+        )
         items.append({
             "type": "SR",
-            "label": f"{lv.get('side') or ''}×{lv.get('reject_count') or ''} {lv.get('tier') or ''}".strip(),
+            "side": side,
+            "label": f"{side}×{lv.get('reject_count') or ''} {lv.get('tier') or ''}".strip(),
             "price": float(lv["strike"]),
             "status": status,
             "tier": lv.get("tier"),
@@ -373,6 +518,8 @@ def build_ladder(
         status = str(p.get("status") or "")
         if status not in ("developing", "active", "swept", "run"):
             continue
+        if status == "developing" and (p.get("session_date") or "") != today:
+            continue  # a developing POC is only meaningful on its own day
         sealed = status != "developing"
         when = "prior" if (p.get("session_date") or "") < today else "today"
         items.append({
@@ -416,6 +563,23 @@ def build_ladder(
         if it["status"] in ("active", "developing")
         or str(it.get("mitigated_ts") or "")[:10] == today
     ]
+    if covered_days is not None:
+        for it in items:
+            it["unchecked_days"] = []
+            it["unverified"] = False
+            if it["status"] != "active":
+                continue
+            sd = str(it.get("session_date") or "")
+            if not sd or sd >= today:
+                continue
+            # SR / FVG: the day itself must be covered too (formed mid-day). A sealed POC
+            # is anchored at that day's close, so only the days after it matter.
+            miss = unchecked_days(
+                sd, today, covered_days, include_anchor=it["type"] in ("SR", "FVG")
+            )
+            if miss:
+                it["unchecked_days"] = miss
+                it["unverified"] = True
     for it in items:
         if spot and spot > 0:
             it["distance_pts"] = round(it["price"] - float(spot), 1)
@@ -453,6 +617,9 @@ def build_ladder(
                 "RUN = close >=1 strike beyond; RUN? = wick through, close inside one strike "
                 "(stays ACTIVE until confirmed). FVG = 15m fair value gap >=1 strike, FILLED when "
                 "a 15m bar trades into it; never a NEXT or CHASE target. "
+                "A wick bar the detector counts as a reject of the level extends it (tier up); "
+                "it does not mitigate it. UNCHECKED = carried across a trading day with no "
+                "stored cash 15m bars, so it may have been mitigated unseen. "
                 "Map only, not a forecast.",
     }
 
@@ -462,20 +629,17 @@ def ladder_payload(sym: str, spot: float | None) -> dict[str, Any]:
 
     today = datetime.now(IST).strftime("%Y-%m-%d")
     step = float(config.strike_step_for(sym))
-    sr_rows = list(store.list_active_levels(sym, session_date=None))
-    sr_rows += [
-        lv for lv in store.list_active_levels(sym, session_date="today")
-        if (lv.get("status") or "active") != "active"
-    ]
-    # Newest session wins per (strike, kind, active?).
-    dedup: dict[tuple, dict] = {}
-    for lv in sorted(sr_rows, key=lambda x: str(x.get("session_date") or ""), reverse=True):
-        dedup.setdefault(
-            (float(lv["strike"]), lv.get("kind"), (lv.get("status") or "active") == "active"), lv
-        )
+    # Every ACTIVE level + levels mitigated TODAY (by mitigation date, any forming session).
+    sr_rows = store.list_display_levels(sym)
     poc_rows = store.list_pocs(sym)
     fvg_rows = store.list_fvgs(sym, statuses=("active", "filled"))
+    try:
+        covered: set[str] | None = covered_session_days(sym)
+    except Exception:
+        # Coverage unknown -> fail loud: every carried item reads as unchecked.
+        log.warning("level_ledger: coverage read failed for %s", sym, exc_info=True)
+        covered = set()
     return build_ladder(
-        float(spot) if spot else None, step, list(dedup.values()), poc_rows, today=today,
-        fvg_rows=fvg_rows,
+        float(spot) if spot else None, step, sr_rows, poc_rows, today=today,
+        fvg_rows=fvg_rows, covered_days=covered,
     )
