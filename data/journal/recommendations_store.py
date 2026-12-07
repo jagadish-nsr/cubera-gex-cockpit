@@ -459,8 +459,25 @@ def _prime_cache() -> None:
         log.warning(f"Failed to prime bookmark cache: {e}")
 
 
+def at_or_after_cash_close(trigger_ts: str) -> bool:
+    """True when an IST ``YYYY-MM-DD HH:MM[:SS]`` stamp is at or after that day's cash close.
+
+    The F&O minutes after the cash close still update marks on existing records, but a
+    setup first seen then cannot be acted on in session and is only ever scored EXPIRED.
+    """
+    from data.session_calendar import clock_for
+
+    try:
+        ts = datetime.fromisoformat(str(trigger_ts).strip().replace(" IST", ""))
+    except ValueError:
+        return False
+    return ts.hour * 60 + ts.minute >= clock_for(ts.date()).cash_close_min
+
+
 def save_or_update_recommendation(idea_dict: dict, payload_json: str = "") -> str:
-    """Save or update a recommendation record. Preserves existing bookmark status and triggered_at."""
+    """Save or update a recommendation record. Preserves existing bookmark status and triggered_at.
+
+    Returns the record's triggered_at, or "" when a new setup is refused after the cash close."""
     _ensure_schema_once()
     rec_id = idea_dict["rec_id"]
 
@@ -476,14 +493,18 @@ def save_or_update_recommendation(idea_dict: dict, payload_json: str = "") -> st
         new_trig = idea_dict.get("triggered_at") or _now_ist_str()
         curr_score = int(idea_dict.get("quality_score", 0))
         market_open = config.is_market_open()
+        post_close = market_open and at_or_after_cash_close(new_trig)
+        can_trigger = market_open and not post_close
+        if existing is None and post_close:
+            return ""
         if existing and existing["triggered_at"]:
             existing_trig = str(existing["triggered_at"])
             existing_date = existing_trig[:10]
             current_date = str(new_trig)[:10]
             # A fresh day trigger should only take effect during live market hours
-            is_fresh_day = (existing_date != current_date) and market_open
+            is_fresh_day = (existing_date != current_date) and can_trigger
             prev_score = int(existing["current_score"] or existing["initial_score"] or 0)
-            was_previously_sub_threshold = (prev_score < 75 and curr_score >= 75) and market_open
+            was_previously_sub_threshold = (prev_score < 75 and curr_score >= 75) and can_trigger
             if is_fresh_day or was_previously_sub_threshold:
                 trig_at = new_trig
                 init_score = curr_score
