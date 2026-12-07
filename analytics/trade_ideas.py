@@ -53,6 +53,25 @@ _PENDING_PERSIST_FUTURES: list[concurrent.futures.Future] = []
 _MEM_SCORE_HISTORY: dict[str, list[dict]] = {}
 
 
+def _persist_recommendation_items(store: Any, items: Sequence[tuple[dict, dict | None, dict | None]]) -> None:
+    """Write each recommendation, then its ML row and score history.
+
+    ``save_or_update_recommendation`` returns "" when it refuses a new setup (after
+    the cash close). A refused setup has no record to label, so it must not leave
+    an ML sample or a score-history row behind.
+    """
+    for payload, mlf, h_item in items:
+        try:
+            if not store.save_or_update_recommendation(payload):
+                continue
+            if mlf:
+                store.log_ml_features(mlf)
+            if h_item:
+                store.append_score_history(**h_item)
+        except Exception:
+            pass
+
+
 def flush_telemetry(rec_id: str | None = None, timeout: float | None = 1.0) -> None:
     """Flush pending asynchronous SQLite persistence writes for recommendations and telemetry.
 
@@ -3826,15 +3845,7 @@ def generate_trade_recommendations(
 
         def _persist_worker(items=persist_items, store=rec_store, db_path=queued_db):
             with store._BoundDbPath(db_path):
-                for payload, mlf, h_item in items:
-                    try:
-                        store.save_or_update_recommendation(payload)
-                        if mlf:
-                            store.log_ml_features(mlf)
-                        if h_item:
-                            store.append_score_history(**h_item)
-                    except Exception:
-                        pass
+                _persist_recommendation_items(store, items)
 
         try:
             fut = _BG_PERSIST_EXECUTOR.submit(_persist_worker)
