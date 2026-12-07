@@ -8,6 +8,7 @@ explicit kill/target levels. Human confirms; no auto-execution.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -27,6 +28,31 @@ _MAX_TARGET_DIST = {"NIFTY": 150.0, "BANKNIFTY": 350.0, "SENSEX": 400.0}
 _DEFAULT_TARGET_MULT = 1.5
 _MAX_AGE_S = 3 * 60 * 60  # expire open watches after 3h
 _KILL_COOLDOWN_S = 5 * 60  # no same-side re-arm for 5m after INVALIDATED
+
+
+_log = logging.getLogger(__name__)
+
+
+def _session_clock(day: Any):
+    """Session clock for an IST day (regular or Muhurat), from ``data.session_calendar``.
+
+    Cash and F&O close were hardcoded 15:30 / 15:40, which is only the regular session. A
+    pinned Muhurat session can close at other hours. If the calendar cannot be read this
+    falls back to the regular clock and says so.
+    """
+    from data.session_calendar import REGULAR_CLOCK, clock_for
+
+    try:
+        return clock_for(day)
+    except Exception as exc:
+        _log.warning("session calendar unreadable for %s (%s); using the regular clock", day, exc)
+        return REGULAR_CLOCK
+
+
+def _cash_close_dt(day: Any) -> datetime:
+    """Cash-session close as an aware IST datetime for ``day``."""
+    mins = int(_session_clock(day).cash_close_min)
+    return datetime.combine(day, dtime(mins // 60, mins % 60), tzinfo=IST)
 
 
 def _f(val: Any, default: float = 0.0) -> float:
@@ -197,10 +223,19 @@ def derive_watch_levels(
         if (kill - spot_f) < min_kill:
             kill = spot_f + min_kill
 
+    kill_r = round(kill, 1)
+    target_r = round(target, 1)
+    # Printed kill must match the ledger level. 4-Dec Sensex CALL: signal
+    # invalidation ₹84,457 was rewritten to spot−risk (83,937) while kill_text
+    # kept the old figure.
+    text = str(kill_text or "")
+    parsed = _parse_rupee_levels(text)
+    if kill_r > 0 and (not parsed or abs(float(parsed[-1]) - kill_r) > 0.51):
+        text = f"Price gets back through ₹{kill_r:,.0f}"
     return {
-        "kill_level": round(kill, 1),
-        "target_level": round(target, 1),
-        "kill_text": str(kill_text or ""),
+        "kill_level": kill_r,
+        "target_level": target_r,
+        "kill_text": text,
         "trigger_text": str(trigger_text or ""),
     }
 
@@ -223,18 +258,28 @@ def open_watch_episode(
     source: str = "WALL_CHASE",
     extra_facts: dict | None = None,
     map_side: str | None = None,
+    book_degraded: bool = False,
 ) -> WatchEpisode | None:
     """Create + persist an ACTIVE watch episode (caller dedupes rising edge).
 
     Side is taken from the WATCH stance. Kill/target geometry follows that
     side — never the opposite wall-chase map side. Returns None when map_side
-    (or an explicit side) disagrees with stance.
+    (or an explicit side) disagrees with stance, or when the book is degraded
+    (last-known-good / breaker open): its spot and walls are frozen, so the
+    trigger, kill and target would be timed off a stale map.
     """
+    if book_degraded:
+        return None
     now = now_ist or datetime.now(tz=IST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)
     else:
         now = now.astimezone(IST)
+    # Cash session close: chase geometry is cash-spot based. F&O runs later, but arming
+    # a new watch after the cash close produced the 4-Dec NF PUT at 15:34 after the
+    # session-end expire had already stamped resolved_at=15:30.
+    if (now.hour * 60 + now.minute) >= int(_session_clock(now.date()).cash_close_min):
+        return None
     sym = str(symbol or "NIFTY").upper()
     facts = dict(extra_facts or {})
     map_u = str(map_side if map_side is not None else facts.get("map_side") or "").upper()
@@ -308,7 +353,7 @@ def evaluate_watch_episode(
     # new day's spot, one of them TARGET_HIT with a +173 pt move that never happened.
     trig_day = datetime.fromtimestamp(_f(ep.triggered_ts), tz=IST).date()
     if datetime.fromtimestamp(now, tz=IST).date() != trig_day:
-        close = datetime.combine(trig_day, dtime(15, 30), tzinfo=IST)
+        close = _cash_close_dt(trig_day)
         ep.status = "EXPIRED"
         ep.resolved_ts = close.timestamp()
         ep.resolved_at = close.strftime("%Y-%m-%d %H:%M:%S IST")
@@ -336,7 +381,7 @@ def evaluate_watch_episode(
 
     # An open watch lives until 3 h after trigger or the cash close, whichever is first.
     # Stamping it when the next evaluation happens to run put 26-Nov expiries at 20:19.
-    session_close = datetime.combine(trig_day, dtime(15, 30), tzinfo=IST).timestamp()
+    session_close = _cash_close_dt(trig_day).timestamp()
     deadline = min(_f(ep.triggered_ts) + _MAX_AGE_S, session_close)
 
     status = ""
@@ -411,8 +456,6 @@ def list_active_episodes(symbol: str | None = None) -> list[WatchEpisode]:
 
 
 _WATCH_SESSION_END_DATE: str | None = None
-_FNO_CLOSE_MIN = 15 * 60 + 40
-
 
 def _spot_for_session_expire(symbol: str, *, day: str, fallback: float) -> float:
     """Last cash print for an EXPIRED stamp — never the entry spot alone.
@@ -493,7 +536,7 @@ def expire_active_at_session_end(*, now: datetime | None = None, force: bool = F
     if not force:
         if ts.weekday() >= 5:
             return 0
-        if (ts.hour * 60 + ts.minute) < _FNO_CLOSE_MIN:
+        if (ts.hour * 60 + ts.minute) < int(_session_clock(ts.date()).fno_close_min):
             return 0
     day = ts.strftime("%Y-%m-%d")
     if not force and _WATCH_SESSION_END_DATE == day:

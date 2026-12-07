@@ -247,6 +247,7 @@ def test_mint_idea_opens_paper_when_near(tmp_path, monkeypatch):
     monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
     monkeypatch.setattr(ideas, "_resolve_option_ltp", lambda *a, **k: 42.0)
     monkeypatch.setattr(ideas, "_expiry_tag", lambda *a, **k: "04DEC2026")
+    monkeypatch.setattr(ideas, "_now_ist", lambda: datetime.now(IST).replace(hour=11, minute=0))
     monkeypatch.setattr(
         "data.journal.store.paper_entry_block",
         lambda *a, **k: "",
@@ -295,6 +296,7 @@ def test_active_idea_freezes_entry_on_remint(tmp_path, monkeypatch):
     prices = {"ltp": 40.0}
     monkeypatch.setattr(ideas, "_resolve_option_ltp", lambda *a, **k: prices["ltp"])
     monkeypatch.setattr(ideas, "_expiry_tag", lambda *a, **k: "04DEC2026")
+    monkeypatch.setattr(ideas, "_now_ist", lambda: datetime.now(IST).replace(hour=11, minute=0))
     ideas._AUTO_PAPER_CACHE = None
     ideas._AUTO_PAPER_CACHE_AT = 0.0
     ideas.set_auto_paper_enabled(True)
@@ -329,8 +331,11 @@ def test_active_idea_freezes_entry_on_remint(tmp_path, monkeypatch):
     assert second.get("paper_trade_id") == paper_id
     assert second["current_ltp"] == 55.0
     assert second["pnl_pts"] == 15.0
-    assert second["tier"] == "GOLD+"
-    assert (second.get("meta") or {}).get("reject_count") == 4
+    assert second["tier"] == "GOLD"
+    meta = second.get("meta") or {}
+    assert meta.get("reject_count") == 3
+    assert meta.get("tier_now") == "GOLD+"
+    assert meta.get("reject_count_now") == 4
 
 
 def test_upsert_idea_conflict_keeps_frozen_fill(tmp_path, monkeypatch):
@@ -378,7 +383,7 @@ def test_upsert_idea_conflict_keeps_frozen_fill(tmp_path, monkeypatch):
     assert got["option_entry"] == 40.0
     assert got["spot_target"] == 25700.0
     assert got["spot_invalidation"] == 25850.0
-    assert got["tier"] == "GOLD"
+    assert got["tier"] == "PROMOTE"
     assert got["current_ltp"] == 45.0
     assert (got.get("meta") or {}).get("reject_count") == 3
 
@@ -434,3 +439,76 @@ def test_store_clears_invalidate_on_repromote_and_hhmm(tmp_path, monkeypatch):
     assert lv["reject_times"] == ["10:00", "12:00", "14:00"]
     ui = store.cockpit_payload("NIFTY", spot=25750)
     assert ui["supports"][0]["reject_times"] == ["10:00", "12:00", "14:00"]
+
+
+def _ideas_env(tmp_path, monkeypatch, *, hh=13, mm=0, ltp=1000.0):
+    import data.journal.strike_sr_store as sr_store
+    import data.journal.store as journal_store
+    import analytics.strike_sr_ideas as ideas
+
+    monkeypatch.setattr(sr_store, "_DB_PATH", tmp_path / "strike_sr.db")
+    monkeypatch.setattr(sr_store, "_SCHEMA_READY", False)
+    monkeypatch.setattr(journal_store, "_DB_PATH", tmp_path / "paper.db")
+    journal_store.ensure_schema()
+    monkeypatch.setattr("data.journal.store.paper_entry_block", lambda *a, **k: "")
+    prices = {"ltp": ltp}
+    monkeypatch.setattr(ideas, "_resolve_option_ltp", lambda *a, **k: prices["ltp"])
+    monkeypatch.setattr(ideas, "_expiry_tag", lambda *a, **k: "30DEC2026")
+    monkeypatch.setattr(ideas, "_now_ist", lambda: datetime.now(IST).replace(hour=hh, minute=mm))
+    ideas._AUTO_PAPER_CACHE = None
+    ideas._AUTO_PAPER_CACHE_AT = 0.0
+    ideas.set_auto_paper_enabled(False)
+    return ideas, sr_store, prices
+
+
+def _bn_level(strike, kind, tier="PROMOTE"):
+    return {
+        "symbol": "BANKNIFTY",
+        "strike": strike,
+        "kind": kind,
+        "side": "R" if kind == "upper" else "S",
+        "tier": tier,
+        "status": "active",
+        "session_date": datetime.now(IST).strftime("%Y-%m-%d"),
+        "reject_count": 2,
+    }
+
+
+def test_no_new_idea_inside_mint_cutoff(tmp_path, monkeypatch):
+    """7-Dec: BN 64100 R minted at 15:30:00 and was left ACTIVE overnight."""
+    ideas, _, _ = _ideas_env(tmp_path, monkeypatch, hh=15, mm=25)
+    assert ideas.mint_block_reason("BANKNIFTY", 64100.0, "PE") == "after_mint_cutoff"
+    assert ideas.mint_idea_for_level(_bn_level(64100.0, "upper"), spot=64090.0) is None
+    ideas2, _, _ = _ideas_env(tmp_path, monkeypatch, hh=15, mm=24)
+    assert ideas2.mint_block_reason("BANKNIFTY", 64100.0, "PE") is None
+
+
+def test_no_opposite_idea_inside_one_strike_box(tmp_path, monkeypatch):
+    """7-Dec 13:00 BN: 63800 S CE and 63900 R PE with spot 63825 = a long strangle."""
+    ideas, _, _ = _ideas_env(tmp_path, monkeypatch)
+    first = ideas.mint_idea_for_level(_bn_level(63800.0, "lower", "GOLD+"), spot=63825.0)
+    assert first is not None and first["opt_type"] == "CE"
+    assert ideas.mint_idea_for_level(_bn_level(63900.0, "upper"), spot=63825.0) is None
+    assert ideas.mint_block_reason("BANKNIFTY", 63900.0, "PE") == "opposite_idea_in_box"
+    # Two strikes away is a separate level, not the same box.
+    assert ideas.mint_block_reason("BANKNIFTY", 64000.0, "PE") is None
+
+
+def test_spot_leg_target_books_seen_premium_not_option_target(tmp_path, monkeypatch):
+    """Spot reaches its 2-strike target while the CE is below 1.5x entry: book the LTP."""
+    ideas, sr_store, prices = _ideas_env(tmp_path, monkeypatch, ltp=100.0)
+    monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
+    monkeypatch.setattr("sentinel.storage.db.list_recent_bars", lambda *a, **k: [])
+    idea = ideas.mint_idea_for_level(_bn_level(63800.0, "lower"), spot=63810.0)
+    assert idea["option_target"] == 150.0 and idea["spot_target"] == 64000.0
+    prices["ltp"] = 132.0
+    events = ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=64005.0)
+    assert events == [{
+        "idea_id": idea["idea_id"],
+        "status": "TARGET_HIT",
+        "exit_price": 132.0,
+        "target_leg": "spot",
+    }]
+    closed = sr_store.get_idea(idea["idea_id"])
+    assert closed["exit_price"] == 132.0
+    assert closed["meta"]["target_leg"] == "spot"

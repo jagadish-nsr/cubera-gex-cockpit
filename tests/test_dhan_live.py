@@ -118,6 +118,64 @@ def test_to_nse_rows_raises_on_bad_shape():
         dhan_live._to_nse_rows({"data": {"foo": 1}}, "2026-07-23")   # no oc / no spot
 
 
+def test_to_nse_rows_treats_zero_spot_as_missing():
+    raw = _sample_chain()
+    raw["data"]["last_price"] = 0.0
+    rows, spot = dhan_live._to_nse_rows(raw, "2026-07-23")
+    assert rows and spot is None
+
+
+def _zero_spot_chain(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    raw = _sample_chain()
+    raw["data"]["last_price"] = 0.0
+
+    class _Resp:
+        ok = True
+
+        def json(self):
+            return raw
+
+    monkeypatch.setattr(dhan_live, "_post", lambda *a, **k: _Resp())
+    monkeypatch.setattr(dhan_live, "_window_expiries", lambda *a, **k: ["2026-12-10"])
+
+
+def test_fetch_chain_substitutes_fresh_ws_spot_when_chain_spot_is_zero(monkeypatch, tmp_path):
+    from app import spot_ticker
+    _zero_spot_chain(monkeypatch, tmp_path)
+    monkeypatch.setattr(spot_ticker, "latest", lambda sym: {"ltp": 84164.28})
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc",
+                        lambda *a, **k: pytest.fail("quote must not be called when the tick is fresh"))
+    res = dhan_live.fetch_chain("SENSEX", force_live=True)
+    assert res["records"]["underlyingValue"] == pytest.approx(84164.28)
+    assert res["records"]["spotSource"] == "ws_tick"
+    rows, spot = parse_nse_option_chain(res)
+    assert rows and spot == pytest.approx(84164.28)
+
+
+def test_fetch_chain_falls_back_to_index_quote_without_ws(monkeypatch, tmp_path):
+    from app import spot_ticker
+    from datetime import timedelta
+    _zero_spot_chain(monkeypatch, tmp_path)
+    monkeypatch.setattr(spot_ticker, "latest", lambda sym: None)
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc",
+                        lambda *a, **k: {"ltp": 84200.0, "as_of": f"{today} 15:00:30"})
+    res = dhan_live.fetch_chain("SENSEX", force_live=True)
+    assert res["records"]["underlyingValue"] == 84200.0
+    assert res["records"]["spotSource"] == "index_quote"
+
+
+def test_fetch_chain_refuses_prior_day_quote_and_names_dhan(monkeypatch, tmp_path):
+    from app import spot_ticker
+    _zero_spot_chain(monkeypatch, tmp_path)
+    monkeypatch.setattr(spot_ticker, "latest", lambda sym: None)
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc",
+                        lambda *a, **k: {"ltp": 83796.94, "as_of": "2026-12-04 15:29:59"})
+    with pytest.raises(RuntimeError, match="Dhan SENSEX chain spot missing or <= 0"):
+        dhan_live.fetch_chain("SENSEX", force_live=True)
+
+
 def test_fetch_chain_falls_through_to_source_selection(monkeypatch):
     """Dhan-success path returns source 'dhan' without touching NSE."""
     import app.data_access as da

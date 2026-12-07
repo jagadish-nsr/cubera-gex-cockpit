@@ -26,6 +26,21 @@ log = logging.getLogger(__name__)
 COOLDOWN_BARS = 3
 _IST = timezone(timedelta(hours=5, minutes=30))
 
+# Demoted types are still journaled and outcome-scored, but the cap must stay
+# below every consumer floor: GO SCOUT_MIN 65, wall-chase tape 65, signal 70.
+DEMOTED_SIGNAL_TYPES = frozenset({"CONTINUATION_BEAR"})
+DEMOTED_SCORE_CAP = 64
+DEMOTED_TAG = "DEMOTED_TYPE"
+
+
+def _apply_type_demotion(sig_type: str, score: int, tags: list[str], insight: str) -> tuple[int, str]:
+    if sig_type not in DEMOTED_SIGNAL_TYPES:
+        return score, insight
+    if DEMOTED_TAG not in tags:
+        tags.append(DEMOTED_TAG)
+    note = f"Demoted type: score capped at {DEMOTED_SCORE_CAP}, logged only, not actionable."
+    return min(score, DEMOTED_SCORE_CAP), f"{insight} {note}".strip()
+
 
 def _suppress_continuation_near_magnet(
     bar: Bar,
@@ -385,6 +400,8 @@ class SignalClassifierEngine:
                 tags, gex_alignment, score, sig_type=sig_type, bar=bar,
             )
 
+        score, insight = _apply_type_demotion(sig_type, score, tags, insight)
+
         final_score = min(100, max(0, score))
         confidence = "HIGH" if final_score >= 70 else "MEDIUM" if final_score >= 50 else "LOW"
 
@@ -508,6 +525,9 @@ class SignalClassifierEngine:
         ts_str = now_dt.strftime("%Y%m%d_%H%M%S")
         event_id = f"sig_{ts_str}_{inst}_micro_{sig_type}"
 
+        micro_tags = ["MICRO_BURST", "INSTANT_TAPE"]
+        base_score, insight = _apply_type_demotion(sig_type, base_score, micro_tags, insight)
+
         return SentinelSignal(
             event_id=event_id,
             instrument_id=inst,
@@ -522,7 +542,7 @@ class SignalClassifierEngine:
             delta=burst["delta_15s"],
             delta_ratio=delta_ratio,
             oi_change=0,
-            context_tags=["MICRO_BURST", "INSTANT_TAPE"],
+            context_tags=micro_tags,
             insight_text=insight,
             invalidation_level=round(invalidation, 2),
             entry_price=round(cur_px, 2),

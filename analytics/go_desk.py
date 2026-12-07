@@ -305,6 +305,113 @@ def state_from_score(score: float, hard_blocks: list[str]) -> GoState:
     return "HOLD"
 
 
+def apply_book_conflict_cap(
+    *,
+    levels: Any,
+    state: GoState,
+    size: SizeTier,
+    soft: list[str],
+    thesis: str,
+) -> tuple[GoState, SizeTier, str]:
+    """Book/flip or GEX↔DEX conflict means no new risk at full size (CLAUDE.md).
+
+    Always records the soft flag so the trader sees the conflict. Only FIRE is
+    capped: a conflicted book may still be SCOUT (small, human-confirmed) but never
+    FIRE, and a non-HOLD size drops to SCOUT. This is a de-size, not a direction
+    call, and it never promotes a state.
+    """
+    from regime.classify import conflict_flags
+
+    book_conflict, dex_conflict = conflict_flags(levels)
+    if not (book_conflict or dex_conflict):
+        return state, size, thesis
+    reasons: list[str] = []
+    if book_conflict:
+        if "book_flip_conflict" not in soft:
+            soft.append("book_flip_conflict")
+        reasons.append("book/flip conflict")
+    if dex_conflict:
+        if "gex_dex_conflict" not in soft:
+            soft.append("gex_dex_conflict")
+        reasons.append("GEX/DEX conflict")
+    if state == "HOLD":
+        return state, size, thesis
+    new_size: SizeTier = "SCOUT"
+    if state == "FIRE":
+        thesis = f"SCOUT — {' + '.join(reasons)}, de-size and wait for confirmation. " + thesis
+        return "SCOUT", new_size, thesis
+    return state, new_size, thesis
+
+
+def apply_spot_gap_cap(
+    *,
+    spot_gap: dict | None,
+    state: GoState,
+    size: SizeTier,
+    soft: list[str],
+    thesis: str,
+) -> tuple[GoState, SizeTier, str]:
+    """Quote and chain disagree (or chain spot is missing): the wall/flip distances are
+    measured from the wrong spot, so no FIRE.
+
+    Same shape as ``apply_book_conflict_cap``: the soft flag is always recorded, only
+    FIRE is capped to SCOUT, a non-HOLD size drops to SCOUT, HOLD stays HOLD and nothing
+    is ever promoted. ``spot_gap`` None means the caller did not check, so no change.
+    """
+    import config
+
+    if not spot_gap or spot_gap.get("ok", True):
+        return state, size, thesis
+    flag = "chain_spot_missing" if spot_gap.get("status") == "chain_missing" else "quote_chain_gap"
+    if flag not in soft:
+        soft.append(flag)
+    if state == "HOLD":
+        return state, size, thesis
+    new_size: SizeTier = "SCOUT"
+    if state == "FIRE":
+        thesis = f"SCOUT — {config.spot_gap_note(spot_gap)}, wait for the chain to catch up. " + thesis
+        return "SCOUT", new_size, thesis
+    return state, new_size, thesis
+
+
+def apply_playbook_health_cap(
+    *,
+    health: dict | None,
+    mode: str,
+    strategy_key: str,
+    state: GoState,
+    size: SizeTier,
+    soft: list[str],
+    thesis: str,
+) -> tuple[GoState, SizeTier, str]:
+    """A playbook with enough closed trades and a losing record is de-sized, visibly.
+
+    ``health`` is ``go_efficiency.playbook_health()``: ``mode|strategy_key`` to a verdict.
+    Only ``suspend`` acts, and only as the other caps do: FIRE becomes SCOUT, a non-HOLD size
+    drops to SCOUT, HOLD stays HOLD, nothing is promoted. It never refuses (a human can still
+    confirm a SCOUT) and it is a de-size on the record, not a forecast. None or an unknown
+    playbook means no history, so no change.
+    """
+    if not health:
+        return state, size, thesis
+    row = health.get(f"{mode}|{strategy_key}")
+    if not row or row.get("verdict") != "suspend":
+        return state, size, thesis
+    if "playbook_underperforming" not in soft:
+        soft.append("playbook_underperforming")
+    if state == "HOLD":
+        return state, size, thesis
+    new_size: SizeTier = "SCOUT"
+    if state == "FIRE":
+        note = (
+            f"{strategy_key} is {row['wins']}/{row['n']} winners, net "
+            f"₹{row['net_pnl_inr']:,.0f} over the last {int(row.get('window_days') or 0)} days (live-priced exits), "
+            "de-size and wait for confirmation"
+        )
+        return "SCOUT", new_size, f"SCOUT — {note}. " + thesis
+    return state, new_size, thesis
+
+
 def _inside_corridor(spot: float, put_wall: float, call_wall: float, step: float) -> bool:
     if put_wall <= 0 or call_wall <= 0 or step <= 0:
         return False
@@ -554,6 +661,10 @@ def assess_structural_context(
     }
 
 
+# End of the opening window a NO BOOK TRADE plan covers (09:30 IST). VERIFY.
+OPENING_NO_BOOK_UNTIL_MIN = 9 * 60 + 30
+
+
 def assess_opening_context(
     opening_watch: dict | None,
     *,
@@ -561,12 +672,15 @@ def assess_opening_context(
     side: str | None = None,
     market_open: bool = True,
     mode: str = "directional",
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Premarket / opening watch → catalyst_clear + optional OPEN_AUCTION_PLAN.
 
     HIGH_SHOCK and NO BOOK TRADE clear the catalyst flag. Writers hard-block on
     that; directional sizes HALF (spec 4.2) unless a break template is already
     carrying the tape. STAGED watches aligned with the GO side set enter_rule.
+    NO BOOK TRADE is an opening plan: it holds pre-open and until
+    ``OPENING_NO_BOOK_UNTIL_MIN``, then clears (the watch keeps its favored play all day).
     """
     soft: list[str] = []
     hard: list[str] = []
@@ -581,6 +695,9 @@ def assess_opening_context(
     mode_u = str(mode or "directional").lower()
 
     no_book = any(tok in fav_u for tok in ("NO BOOK", "MAP ONLY — NO FADE", "MAP ONLY — NO BOUNCE"))
+    if no_book and market_open:
+        t = now or _ist_now()
+        no_book = (t.hour * 60 + t.minute) < OPENING_NO_BOOK_UNTIL_MIN
     high_shock = risk == "HIGH_SHOCK"
     catalyst_clear = not (high_shock or no_book)
 
@@ -736,6 +853,104 @@ def is_continuation_key(strategy_key: str | None) -> bool:
     return "CONTINUATION" in str(strategy_key or "").upper()
 
 
+# |session CVD| on the index future that counts as one-sided flow. Same scale as the
+# session-cumulative 1m bar ``cvd`` (its last bar equals ``closing_cvd``).
+# VERIFY: set from two sessions (4-Dec, 7-Dec), not calibrated.
+STRONG_FLOW_CVD = {
+    "NIFTY": 40_000.0,
+    "BANKNIFTY": 100_000.0,
+    "SENSEX": 500.0,
+}
+FLOW_BAR_MAX_AGE_MIN = 5
+
+
+def live_session_flow(symbol: str, now: datetime | None = None) -> dict | None:
+    """Latest COMPLETED 1m futures bar of today's session, as of ``now``.
+
+    Point-in-time: a bar counts only once ``start + 1m <= now``; nothing written after
+    the close (closing_cvd, thesis_outcome, orderflow_bias) is read. None when there is
+    no completed bar today or the newest one is older than ``FLOW_BAR_MAX_AGE_MIN``.
+    """
+    sym = str(symbol or "").upper()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = (now or _ist_now()).astimezone(ist)
+    latest_start = now - timedelta(minutes=1)
+    try:
+        from sentinel.storage.db import _get_read_conn
+
+        con = _get_read_conn()
+        try:
+            row = con.execute(
+                "SELECT start_ts, cvd, close, vwap FROM sentinel_bars "
+                "WHERE instrument_id = ? AND timeframe = '1m' "
+                "AND start_ts >= ? AND start_ts <= ? "
+                "ORDER BY start_ts DESC LIMIT 1",
+                (f"{sym}-FUT", now.strftime("%Y-%m-%d"), latest_start.isoformat()),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if row is None or row["cvd"] is None:
+        return None
+    try:
+        bar_start = datetime.fromisoformat(str(row["start_ts"])).astimezone(ist)
+    except ValueError:
+        return None
+    if now - bar_start > timedelta(minutes=FLOW_BAR_MAX_AGE_MIN + 1):
+        return None
+    return {
+        "bar_ts": bar_start.isoformat(),
+        "cvd": float(row["cvd"]),
+        "close": float(row["close"]) if row["close"] is not None else None,
+        "vwap": float(row["vwap"]) if row["vwap"] is not None else None,
+    }
+
+
+def leg_direction(contracts: list[dict] | None) -> int:
+    """+1 net bullish legs, -1 net bearish, 0 mixed or none. BUY CE / SELL PE are bullish."""
+    score = 0
+    for leg in contracts or []:
+        action = str(leg.get("action") or "").upper()
+        opt = str(leg.get("opt_type") or leg.get("type") or "").upper()
+        if action not in ("BUY", "SELL") or opt not in ("CE", "PE"):
+            continue
+        bull = (action == "BUY") == (opt == "CE")
+        score += 1 if bull else -1
+    return (score > 0) - (score < 0)
+
+
+def counter_flow_veto(
+    symbol: str,
+    contracts: list[dict] | None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Soft-veto an auto-stage whose net legs lean against strong live session flow.
+
+    Bearish legs while futures session CVD >= +floor, or bullish legs while it is
+    <= -floor. Auto-stage only: a human can still confirm, and the opposite side is
+    never staged. Returns {detail, cvd, floor, bar_ts} when it fires, else None.
+    """
+    sym = str(symbol or "").upper()
+    floor = STRONG_FLOW_CVD.get(sym)
+    if floor is None:
+        return None
+    direction = leg_direction(contracts)
+    if direction == 0:
+        return None
+    flow = live_session_flow(sym, now)
+    if flow is None:
+        return None
+    cvd = flow["cvd"]
+    if direction < 0 and cvd >= floor:
+        detail = "counter_flow_bearish_leg"
+    elif direction > 0 and cvd <= -floor:
+        detail = "counter_flow_bullish_leg"
+    else:
+        return None
+    return {"detail": detail, "cvd": cvd, "floor": floor, "bar_ts": flow["bar_ts"]}
+
+
 def sentinel_side_from_bias(
     *,
     bias: str | None = None,
@@ -883,8 +1098,11 @@ def build_directional_decision(
     sentinel_invalidation: float | None = None,
     sentinel_bias: str | None = None,
     sentinel_category: str | None = None,
+    spot_gap: dict | None = None,
 ) -> GoDecision:
     """Build directional GO from idea/sentinel confluence inputs.
+
+    ``spot_gap`` is ``config.spot_gap_check(...)``; a failing check caps FIRE to SCOUT.
 
     ``chain_ltp`` fills the ATM (or idea) premium when the latch has no LTP —
     required for sentinel-led FIRE (risk + auto-stage).
@@ -1330,6 +1548,12 @@ def build_directional_decision(
         thesis = (
             "SCOUT — touch probability is about 1% and expected value is negative. "
         ) + thesis
+    state, size, thesis = apply_book_conflict_cap(
+        levels=levels, state=state, size=size, soft=soft, thesis=thesis,
+    )
+    state, size, thesis = apply_spot_gap_cap(
+        spot_gap=spot_gap, state=state, size=size, soft=soft, thesis=thesis,
+    )
 
     if state == "HOLD":
         size = "SCOUT"
@@ -1391,6 +1615,7 @@ def build_structure_decision(
     opening_watch: dict | None = None,
     catalyst_risk_level: str | None = None,
     market_open: bool = True,
+    spot_gap: dict | None = None,
 ) -> GoDecision:
     weights = dict(STRUCTURE_WEIGHTS)
     evidence: list[EvidenceItem] = []
@@ -1605,6 +1830,12 @@ def build_structure_decision(
         enter=enter,
     )
     state = state_from_score(score, hard)
+    state, size, thesis = apply_book_conflict_cap(
+        levels=levels, state=state, size=size, soft=soft, thesis=thesis,
+    )
+    state, size, thesis = apply_spot_gap_cap(
+        spot_gap=spot_gap, state=state, size=size, soft=soft, thesis=thesis,
+    )
     if state == "HOLD" and hard:
         thesis = f"HOLD — {', '.join(hard)}. " + thesis
 
@@ -1663,6 +1894,7 @@ def build_writer_decision(
     opening_watch: dict | None = None,
     catalyst_risk_level: str | None = None,
     market_open: bool = True,
+    spot_gap: dict | None = None,
 ) -> GoDecision:
     weights = dict(WRITER_WEIGHTS)
     evidence: list[EvidenceItem] = []
@@ -1810,6 +2042,12 @@ def build_writer_decision(
         enter=enter,
     )
     state = state_from_score(score, hard)
+    state, size, thesis = apply_book_conflict_cap(
+        levels=levels, state=state, size=size, soft=soft, thesis=thesis,
+    )
+    state, size, thesis = apply_spot_gap_cap(
+        spot_gap=spot_gap, state=state, size=size, soft=soft, thesis=thesis,
+    )
     if state == "HOLD" and hard:
         thesis = f"HOLD — {', '.join(hard)}. " + thesis
     if state != "FIRE":

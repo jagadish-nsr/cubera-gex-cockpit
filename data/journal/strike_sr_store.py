@@ -878,8 +878,7 @@ def upsert_idea(idea: dict[str, Any]) -> None:
                     exit_reason, outcome_ts, meta_json, created_ts, updated_ts
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(idea_id) DO UPDATE SET
-                    -- Freeze study fill on first insert: never rewrite entry/target/inval.
-                    tier=excluded.tier,
+                    -- Freeze study fill on first insert: never rewrite entry/target/inval/tier.
                     paper_trade_id=COALESCE(excluded.paper_trade_id, strike_sr_ideas.paper_trade_id),
                     current_ltp=excluded.current_ltp,
                     current_spot=excluded.current_spot,

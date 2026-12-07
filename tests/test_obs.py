@@ -177,6 +177,28 @@ def test_book_fields_name_the_sign():
     assert fields["contract_size"] == config.INDICES["NIFTY"].lot_size
     assert fields["dealer_sign_model"] == "short_call_short_put"
     assert "per_strike" not in fields
+    assert fields["degraded"] is False and fields["circuit_state"] is None
+
+
+def test_book_fields_carry_lkgs_degraded_state():
+    """An LKGS republish must not read as a live book in chain.published (7-Dec SENSEX)."""
+    class Levels:
+        spot = 84164.28
+        total_net_gex = -1.0
+        oi_stale = False
+
+    class Book:
+        symbol = "SENSEX"
+        levels = Levels()
+        is_degraded = True
+        degraded_reason = "Live feed error: chain spot missing"
+        circuit_state = "open"
+
+    fields = book_fields(Book())
+    assert fields["oi_stale"] is False
+    assert fields["degraded"] is True
+    assert fields["degraded_reason"].startswith("Live feed error")
+    assert fields["circuit_state"] == "open"
 
 
 def test_trace_id_does_not_cross_threads():

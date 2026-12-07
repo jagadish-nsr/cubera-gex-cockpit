@@ -367,6 +367,8 @@ async def _start_ingest_lanes():
         start_background()
 
     _run_lane("admin.monitor", _admin)
+    # GO paper marks live in this process in both ingest modes (serve owns the journal).
+    _run_lane("go.marker", _ensure_go_marker)
 
     if external:
         # Serve does not own Dhan threads. Readiness watches ingest.heartbeat.
@@ -944,6 +946,8 @@ def _rec_publisher_loop() -> None:
                             latest_bar=latest_bar,
                             sentinel_bars=sentinel_bars,
                             sentinel_signals=sentinel_sigs,
+                            # Ideas are built on the chain print; the live quote is the check.
+                            spot_gap=config.spot_gap_check(sym, chain_spot, quote_spot),
                         )
                         batch_spot = float(getattr(batch, "spot", 0.0) or 0.0)
                         n_ideas = len(_iter_cached_ideas(batch))
@@ -1427,6 +1431,26 @@ def _ensure_dash_dex(dash):
     except Exception as exc:
         log.debug("DEX ensure skipped: %s", exc)
     return dash
+
+
+def _book_conflict_kpi(view) -> dict:
+    """Conflict flags + one line for the regime KPI, from the same view the lanes de-size on.
+
+    Ideas and GO compute ``regime.classify.conflict_flags`` from the same levels, so the
+    chip and the de-size agree. A de-size flag, not a direction call.
+    """
+    book = bool(getattr(view, "conflict", False))
+    dex = bool(getattr(view, "dex_conflict", False))
+    parts = []
+    if book:
+        parts.append("book/flip conflict")
+    if dex:
+        parts.append("GEX/DEX conflict")
+    return {
+        "conflict": book,
+        "dex_conflict": dex,
+        "conflict_note": (" + ".join(parts) + " · de-size and wait for confirmation") if parts else "",
+    }
 
 
 def _refresh_book_view(dash, *, cover_known: bool = False, cover_frac=None):
@@ -1990,6 +2014,7 @@ def _spot_sot_pack(dash: Any, sym: str = "NIFTY") -> dict:
         spot_held_s = float(getattr(dash, "spot_held_s", 0) or 0) if dash is not None else 0.0
     except (TypeError, ValueError):
         spot_held_s = 0.0
+    gap = _spot_gap_from(sym, spot, chain, source)
     return {
         "spot": spot,
         "chain_spot": chain if chain > 0 else 0.0,
@@ -1997,7 +2022,29 @@ def _spot_sot_pack(dash: Any, sym: str = "NIFTY") -> dict:
         "spot_stale": spot_stale,
         "spot_held_s": round(spot_held_s, 1) if spot_held_s > 0 else 0.0,
         "chain_spot_missing": bool(spot > 0 and chain <= 0 and source in ("quote", "snapshot")),
+        "spot_gap_status": gap["status"],
+        "spot_gap_pts": gap["gap_pts"],
     }
+
+
+def _spot_gap_from(sym: str, spot: float, chain: float, source: Any) -> dict:
+    """``config.spot_gap_check`` for a book. Only an overlaid quote has anything to compare.
+
+    ``spot`` is the display print. When ``source`` is the chain itself the display print IS
+    the book print, so it is passed as no quote rather than compared with itself.
+    """
+    quote = float(spot or 0.0) if source in ("quote", "snapshot") else 0.0
+    return config.spot_gap_check(sym, chain, quote)
+
+
+def _go_spot_gap(dash: Any, sym: str) -> dict:
+    """Spot-gap check for the book a GO decision is about to be built on."""
+    return _spot_gap_from(
+        sym,
+        _extract_active_spot(dash, sym),
+        _extract_chain_spot(dash),
+        getattr(dash, "spot_source", None) if dash is not None else None,
+    )
 
 
 def _attach_spot_sot(payload: dict, dash: Any, sym: str = "NIFTY") -> dict:
@@ -2418,6 +2465,18 @@ def compute_session_schedule_info(now_ist: Optional[datetime] = None) -> dict:
         target_date.year, target_date.month, target_date.day,
         target_clock.preopen_min // 60, target_clock.preopen_min % 60, tzinfo=ist,
     )
+    # Most recent live session open at or before now (today once open, else the prior live day).
+    if is_today_live and t_min >= clock.open_min:
+        last_date, last_clock = today, clock
+    else:
+        last_date = today - timedelta(days=1)
+        while not is_live_session_day(last_date):
+            last_date -= timedelta(days=1)
+        last_clock = clock_for(last_date)
+    last_open_dt = datetime(
+        last_date.year, last_date.month, last_date.day,
+        last_clock.open_min // 60, last_clock.open_min % 60, tzinfo=ist,
+    )
     secs_to_open = max(0, int((open_dt - now_ist).total_seconds()))
     hours_open = secs_to_open // 3600
     mins_open = (secs_to_open % 3600) // 60
@@ -2551,6 +2610,9 @@ def compute_session_schedule_info(now_ist: Optional[datetime] = None) -> dict:
         "reopen_target": when_str,
         "hours_until_open": hours_open,
         "mins_until_open": mins_open,
+        # Exact IST open of the next live session (holiday/weekend/Muhurat aware).
+        "next_open_iso": open_dt.isoformat(),
+        "session_open_iso": last_open_dt.isoformat(),
         "holiday_name": h_name,
         "session_kind": clock.kind,
     }
@@ -3358,13 +3420,15 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         },
         "directional_bias": {
             "val": f"{bias_res.score:+.2f}",
-            "sub": bias_res.regime,
+            # Only skew and India VIX move the number (analytics/directional_bias.py).
+            "sub": f"{bias_res.regime} · {BIAS_SCOPE_LABEL}",
             "raw": round(bias_res.score, 2),
             "color": bias_color,
         },
         "regime": {
             "val": str(dash.view.regime or "NEUTRAL").upper(),
             "sub": f"Mode: {dash.view.mode_label or dash.view.bias or 'Neutral'}",
+            **_book_conflict_kpi(dash.view),
             # Vendor put−call IV gap (vol pts) per expiry; gamma uses vendor IV as-is.
             "iv_parity_gap": dict(getattr(dash.levels, "iv_parity_gap", None) or {}),
         },
@@ -3645,6 +3709,8 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
                 kpis["regime"] = {
                     "val": str(dash.view.regime or "NEUTRAL").upper(),
                     "sub": f"Mode: {dash.view.mode_label or dash.view.bias or 'Neutral'}",
+                    "iv_parity_gap": dict((kpis.get("regime") or {}).get("iv_parity_gap") or {}),
+                    **_book_conflict_kpi(dash.view),
                 }
         except Exception as hp_exc:
             log.debug("hedge-pressure cover refresh: %s", hp_exc)
@@ -4303,6 +4369,15 @@ def _distinct_chase_events(headlines: object) -> list[str]:
     return out
 
 
+def _watch_book_degraded(sym: str) -> bool:
+    try:
+        from app.readiness import chain_is_degraded
+        return chain_is_degraded(sym)
+    except Exception as exc:  # noqa: BLE001 - a probe error is not evidence of a frozen book
+        log.debug("watch degraded probe %s: %s", sym, exc)
+        return False
+
+
 def _log_wall_chase_to_commentary(row: dict) -> dict | None:
     """Publish a rich wall-chase watch into that index's Session Commentary (rising edge)."""
     sym = str(row.get("symbol") or "").upper()
@@ -4377,6 +4452,7 @@ def _log_wall_chase_to_commentary(row: dict) -> dict | None:
             zone=str(row.get("zone") or ""),
             source="WALL_CHASE",
             map_side=map_side or None,
+            book_degraded=_watch_book_degraded(sym),
             extra_facts={
                 "n_events": len(walls_moved),
                 "signal_type": str(row.get("signal_type") or ""),
@@ -4536,7 +4612,8 @@ def _wall_chase_watch_sync(sym: str, idx: Any, dash: DashboardData, empty: dict)
                 "call_wall": {"val": cw},
                 "put_wall": {"val": pw},
                 "gamma_flip": {"val": flip},
-                "regime": {"val": regime},
+                # Same conflict flags the cockpit alert and the GO/Ideas lanes use.
+                "regime": {"val": regime, **_book_conflict_kpi(getattr(dash, "view", None))},
             },
             "orderflow_alerts": _slim_orderflow_alerts(sym),
             "wall_events": wall_events,
@@ -5871,6 +5948,10 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
 
     # CONT alone: size-off already applied; do not paper-stage until ABS/CVD confirms.
     soft = decision.get("soft_flags") or []
+    # The opening plan said NO BOOK TRADE and the window has not passed: a human may
+    # still confirm, but the desk does not stage into it.
+    if "opening_no_book" in soft:
+        return {"status": "skipped", "detail": "opening_no_book"}
     if "continuation_unconfirmed" in soft:
         return {
             "status": "skipped",
@@ -5878,10 +5959,21 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
             "size_tier": decision.get("size_tier"),
         }
 
-    fp = _go_auto_stage_fingerprint(decision)
     sym = str(decision.get("symbol") or "").upper()
     sk = str(decision.get("strategy_key") or "")
     mode = str(decision.get("mode") or "")
+    # Legs against strong live session flow: soft-veto auto-stage only (a human can
+    # still confirm). Never invents the other side.
+    try:
+        from analytics.go_desk import counter_flow_veto
+
+        veto = counter_flow_veto(sym, decision.get("contracts") or [])
+        if veto:
+            return {"status": "skipped", "detail": veto["detail"], "flow": veto}
+    except Exception as exc:
+        log.warning("go counter-flow veto check failed open: %s", exc)
+
+    fp = _go_auto_stage_fingerprint(decision)
     rotated_from: list[str] = []
 
     with _GO_AUTO_STAGE_LOCK:
@@ -6189,6 +6281,78 @@ async def _go_refresh_open_marks(sym: str, dash) -> int:
         _record_mark_audit_safe(row["decision_id"], "chain_refresh", round(net, 2), spot, audit_legs)
         updated += 1
     return updated
+
+
+# 6-Dec: open GO marks refreshed only when a browser polled /api/go/alerts for that index.
+# 4-Dec BANKNIFTY STRUCTURE was last marked 09:21:29, then sat unmarked for ~6h with no
+# time stop, hard stop, or trail, and SESSION_END booked the 09:21 mark as its exit.
+# This marker reprices every index with an open staged GO whether or not it is on screen.
+BIAS_SCOPE_LABEL = "Skew + VIX only"
+
+_GO_MARK_INTERVAL_S = 5.0
+_GO_MARK_SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX")
+_GO_MARK_NO_CHAIN_LOG_S = 60.0
+_GO_MARK_TASK: Optional["asyncio.Task"] = None
+_GO_MARK_NO_CHAIN_LOGGED: dict[str, float] = {}
+
+
+async def _go_mark_cycle(win: str) -> dict[str, int]:
+    """One pass over every index with an open staged GO. Returns marks updated per index.
+
+    An open position whose chain cannot be read is not marked and is reported loudly
+    (rate limited), never marked from a guess.
+    """
+    from data.journal import go_efficiency as go_eff
+
+    out: dict[str, int] = {}
+    for sym in _GO_MARK_SYMBOLS:
+        opens = await asyncio.to_thread(go_eff.list_open, sym)
+        if not opens:
+            continue
+        dash = await _aload_active_dashboard(sym, win)
+        if dash is None or getattr(dash, "levels", None) is None:
+            out[sym] = 0
+            now = time.time()
+            if now - _GO_MARK_NO_CHAIN_LOGGED.get(sym, 0.0) >= _GO_MARK_NO_CHAIN_LOG_S:
+                _GO_MARK_NO_CHAIN_LOGGED[sym] = now
+                log.warning("go.mark: %s has %d open GO(s) but no readable chain", sym, len(opens))
+                event(
+                    "go.mark.no_chain",
+                    level="WARNING",
+                    ok=False,
+                    workflow="go.mark",
+                    symbol=sym,
+                    open=len(opens),
+                )
+            continue
+        out[sym] = await _go_refresh_open_marks(sym, dash)
+    return out
+
+
+async def _go_mark_loop() -> None:
+    while True:
+        try:
+            if not config.is_market_open():
+                await asyncio.sleep(30.0)
+                continue
+            win = _norm_window_key(_ACTIVE_STATE.get("window") or "current_week")
+            await _go_mark_cycle(win)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("go.mark cycle failed", exc_info=True)
+        await asyncio.sleep(_GO_MARK_INTERVAL_S)
+
+
+def _ensure_go_marker() -> None:
+    """Arm the GO marker on the running event loop. Idempotent."""
+    global _GO_MARK_TASK
+    if os.environ.get("COCKPIT_GO_MARKER", "1").strip() == "0":
+        return
+    task = _GO_MARK_TASK
+    if task is not None and not task.done():
+        return
+    _GO_MARK_TASK = asyncio.get_running_loop().create_task(_go_mark_loop(), name="go-marker")
 
 
 
@@ -6620,6 +6784,46 @@ async def _compose_go_decision(
     )
 
 
+_PLAYBOOK_HEALTH_TTL_S = 60.0
+_PLAYBOOK_HEALTH_CACHE: dict = {"at": 0.0, "val": None}
+
+
+def _go_playbook_health() -> dict | None:
+    """Rolling per-playbook verdicts from the GO ledger, cached 60 s. None on failure (logged)."""
+    now = time.monotonic()
+    if _PLAYBOOK_HEALTH_CACHE["val"] is not None and now - _PLAYBOOK_HEALTH_CACHE["at"] < _PLAYBOOK_HEALTH_TTL_S:
+        return _PLAYBOOK_HEALTH_CACHE["val"]
+    try:
+        from data.journal import go_efficiency as go_eff
+
+        val = go_eff.playbook_health()
+    except Exception as exc:
+        log.warning("go playbook health unavailable (no de-size applied): %s", exc)
+        return None
+    _PLAYBOOK_HEALTH_CACHE.update(at=now, val=val)
+    return val
+
+
+def _apply_playbook_health(decision):
+    """Plan 2.2: de-size a playbook whose live-priced record has failed (see go_desk cap)."""
+    from analytics.go_desk import apply_playbook_health_cap
+
+    health = _go_playbook_health()
+    if not health:
+        return decision
+    state, size, thesis = apply_playbook_health_cap(
+        health=health,
+        mode=str(getattr(decision, "mode", "") or ""),
+        strategy_key=str(getattr(decision, "strategy_key", "") or ""),
+        state=decision.state,
+        size=decision.size_tier,
+        soft=decision.soft_flags,
+        thesis=decision.thesis,
+    )
+    decision.state, decision.size_tier, decision.thesis = state, size, thesis
+    return decision
+
+
 def _compose_go_decision_sync(
     sym: str,
     win: str,
@@ -6650,6 +6854,7 @@ def _compose_go_decision_sync(
     vol = ctx["vol"]
     blast_safe = ctx["blast_safe"]
     blast_tag = ctx["blast_tag"]
+    spot_gap = _go_spot_gap(dash, sym)
 
     mode = (mode or "directional").lower()
     if mode not in ("directional", "structure", "writer"):
@@ -6731,6 +6936,7 @@ def _compose_go_decision_sync(
             opening_watch=opening_pack.get("opening_watch"),
             catalyst_risk_level=opening_pack.get("catalyst_risk_level"),
             market_open=bool(opening_pack.get("market_open", True)),
+            spot_gap=spot_gap,
         )
     elif mode == "writer":
         step = int(idx.strike_step)
@@ -6766,6 +6972,7 @@ def _compose_go_decision_sync(
             opening_watch=opening_pack.get("opening_watch"),
             catalyst_risk_level=opening_pack.get("catalyst_risk_level"),
             market_open=bool(opening_pack.get("market_open", True)),
+            spot_gap=spot_gap,
         )
     else:
         bias = float(getattr(batch, "directional_bias_score", 0) or 0) if batch else 0.0
@@ -6879,6 +7086,7 @@ def _compose_go_decision_sync(
             sentinel_invalidation=tape.get("invalidation_level"),
             sentinel_bias=tape.get("bias"),
             sentinel_category=tape.get("category"),
+            spot_gap=spot_gap,
         )
         # Refill leg LTP from the live chain at the final (possibly nudged) strike.
         try:
@@ -6893,7 +7101,7 @@ def _compose_go_decision_sync(
                         leg.ltp = float(px)
         except Exception as exc:
             log.debug("go leg ltp refill: %s", exc)
-    return decision
+    return _apply_playbook_health(decision)
 
 
 @app.get("/api/go/decision")
@@ -8839,6 +9047,9 @@ def _build_market_intel_sync(sym: str, dash: Optional[DashboardData]) -> dict:
         log.exception("Error in get_market_intel: %s", e)
         return {
             "symbol": sym,
+            # The values below are a static template, not a live read.
+            "is_fallback": True,
+            "fallback_reason": str(e)[:200],
             "session_phase": None,
             "macro_verdict": "⚖️ Balanced Sector Dispersion: 9/11 Green Amid Bearish Catalysts",
             "executive_narrative": "Sector breadth and the news tape. Gamma strikes are a concentration map, not a floor or a ceiling.",
@@ -9631,6 +9842,7 @@ async def log_market_alert(payload: dict = Body(...)):
                     put_wall=float(payload.get("put_wall") or 0.0),
                     zone=zone_str,
                     source="ALERT_TAPE",
+                    book_degraded=_watch_book_degraded(sym),
                 )
         except Exception as exc:
             log.debug("alert-tape watch episode: %s", exc)
@@ -10082,6 +10294,9 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
                 "bites": [{"type": "ACT-IF", "pill_class": "bite-actif", "text": "Take profit on T1 long legs as spot touches upper expected move boundary."}],
             },
         ]
+        # Template cards, not observations of this session: consumers must not treat them as live.
+        for c in cards:
+            c["is_placeholder"] = True
 
     return _attach_spot_sot({
         "symbol": sym,
@@ -11695,6 +11910,18 @@ async def root(view: Optional[str] = None):
             content={"error": "UI assets initializing. index.html not yet written."},
         )
     return FileResponse(index_file)
+
+
+@app.get("/lite")
+async def lite_app():
+    """Serve Cubera GEX Lite — Home + per-index minimal cockpits."""
+    lite_file = STATIC_DIR / "lite.html"
+    if not lite_file.exists():
+        return JSONResponse(
+            status_code=503,
+            content={"error": "UI assets initializing. lite.html not yet written."},
+        )
+    return FileResponse(lite_file)
 
 
 # --------------------------------------------------------------------------

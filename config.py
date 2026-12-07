@@ -157,6 +157,72 @@ def withhold_placeholder_ideas(
     return abs(quote - chain) > _PLACEHOLDER_CONFIRM_PTS
 
 
+# Quote-vs-chain spot gap. Walls, flip and OI are computed at ``chain_spot`` (the chain
+# refreshes every 60 s); the GO desk and the header price off the quote LTP. A healthy gap is
+# about a minute of price movement. More than this many listed strike steps means the chain is
+# stale, the chain spot print is held, or the two feeds disagree, so the wall/flip distances
+# are measured from the wrong spot. VERIFY against a few live sessions before tightening.
+SPOT_GAP_STEPS = 2.0
+
+
+def spot_gap_check(
+    symbol: str | None,
+    chain_spot: float,
+    quote_spot: float,
+    *,
+    max_steps: float = SPOT_GAP_STEPS,
+) -> dict:
+    """Is the live quote on the same print the book geometry was computed at?
+
+    ``status``: ``ok`` | ``gap`` | ``chain_missing`` | ``no_quote``.
+    ``ok`` is False only for ``gap`` and ``chain_missing``. ``no_quote`` means there is
+    nothing to compare (the display print IS the chain print), so it is not a refusal.
+    A missing chain spot under a live quote is never collapsed onto the quote: that is how
+    a quote/book divergence stayed invisible.
+    """
+    try:
+        chain = float(chain_spot or 0.0)
+    except (TypeError, ValueError):
+        chain = 0.0
+    try:
+        quote = float(quote_spot or 0.0)
+    except (TypeError, ValueError):
+        quote = 0.0
+    step = strike_step_for(symbol)
+    limit = float(max_steps) * step
+    out = {
+        "status": "ok",
+        "ok": True,
+        "gap_pts": 0.0,
+        "limit_pts": limit,
+        "chain_spot": chain,
+        "quote_spot": quote,
+    }
+    if quote <= 0:
+        out["status"] = "no_quote"
+        return out
+    if chain <= 0:
+        out.update(status="chain_missing", ok=False)
+        return out
+    gap = abs(quote - chain)
+    out["gap_pts"] = round(gap, 2)
+    if gap > limit:
+        out.update(status="gap", ok=False)
+    return out
+
+
+def spot_gap_note(check: dict | None) -> str:
+    """One line for the thesis / tag. Empty when the check is fine or absent."""
+    if not check or check.get("ok", True):
+        return ""
+    if check.get("status") == "chain_missing":
+        return "chain spot missing, wall and flip distances unverified"
+    return (
+        f"quote {check['quote_spot']:.0f} is {check['gap_pts']:.0f} pts off the chain print "
+        f"{check['chain_spot']:.0f} (limit {check['limit_pts']:.0f})"
+    )
+
+
 def get_index(symbol: str | None) -> Index:
     """Resolve a symbol to its Index (None -> the default). Fails loud on an
     unknown symbol rather than silently trading the wrong contract."""

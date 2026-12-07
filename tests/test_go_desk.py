@@ -1027,6 +1027,26 @@ def test_assess_opening_auction_plan_and_no_book():
     assert "high_shock_catalyst" in blocked["hard"]
 
 
+def test_opening_no_book_clears_after_opening_window():
+    """7-Dec: NO BOOK TRADE (status SUPERSEDED) rode every GO stage, 09:15 to 13:41."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    watch = {"status": "SUPERSEDED", "favored_play": "NO BOOK TRADE", "side_hint": "NONE"}
+    at_open = assess_opening_context(
+        watch, side="CE", market_open=True, now=datetime(2026, 12, 7, 9, 15, 44, tzinfo=ist),
+    )
+    assert "opening_no_book" in at_open["soft"]
+    assert at_open["catalyst_clear"] is False
+    later = assess_opening_context(
+        watch, side="PE", market_open=True, mode="writer",
+        now=datetime(2026, 12, 7, 12, 26, 11, tzinfo=ist),
+    )
+    assert "opening_no_book" not in later["soft"]
+    assert later["catalyst_clear"] is True
+    assert "high_shock_catalyst" not in later["hard"]
+
+
 def test_directional_open_auction_enter_rule():
     d = build_directional_decision(
         symbol="NIFTY",
@@ -1105,3 +1125,75 @@ def test_writer_catalyst_from_high_shock_risk_level():
     assert d.state == "HOLD"
     assert "high_shock_catalyst" in d.hard_blocks
     assert d.context.get("catalyst_clear") is False
+
+
+def _flow_db(tmp_path, monkeypatch, bars):
+    """Temp sentinel.db with 1m NIFTY-FUT bars: [(HH:MM, cvd), ...] on 2026-12-07."""
+    import sqlite3
+
+    import sentinel.storage.db as sdb
+
+    db = tmp_path / "sentinel_test.db"
+    monkeypatch.setattr(sdb, "_DB_PATH", db)
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "CREATE TABLE sentinel_bars (instrument_id TEXT, timeframe TEXT, start_ts TEXT, "
+        "close REAL, vwap REAL, cvd REAL)"
+    )
+    for hhmm, cvd in bars:
+        con.execute(
+            "INSERT INTO sentinel_bars VALUES ('NIFTY-FUT','1m',?,25850.0,25870.0,?)",
+            (f"2026-12-07T{hhmm}:00+05:30", cvd),
+        )
+    con.commit()
+    con.close()
+
+
+def _ist(hh, mm, ss=0):
+    from datetime import datetime, timedelta, timezone
+    return datetime(2026, 12, 7, hh, mm, ss, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+
+
+BUY_PE = [{"action": "BUY", "opt_type": "PE", "strike": 25750.0}]
+BUY_CE = [{"action": "BUY", "opt_type": "CE", "strike": 25750.0}]
+
+
+def test_counter_flow_veto_blocks_bearish_leg_on_live_buyer_flow(tmp_path, monkeypatch):
+    """7-Dec 12:26 NF BUY PE: the completed 12:25 bar had session CVD +42,027 (floor 40k)."""
+    from analytics.go_desk import counter_flow_veto
+
+    _flow_db(tmp_path, monkeypatch, [("12:24", 39_500.0), ("12:25", 42_027.1), ("12:26", 42_101.2)])
+    veto = counter_flow_veto("NIFTY", BUY_PE, now=_ist(12, 26, 11))
+    assert veto is not None
+    assert veto["detail"] == "counter_flow_bearish_leg"
+    assert veto["cvd"] == pytest.approx(42_027.1)      # 12:26 bar is not complete yet
+    assert counter_flow_veto("NIFTY", BUY_CE, now=_ist(12, 26, 11)) is None
+
+
+def test_counter_flow_veto_reads_only_completed_bars(tmp_path, monkeypatch):
+    """At 09:15:44 no 1m bar has completed; the in-progress 09:15 bar must not be read."""
+    from analytics.go_desk import counter_flow_veto, live_session_flow
+
+    _flow_db(tmp_path, monkeypatch, [("09:15", 90_000.0)])
+    assert live_session_flow("NIFTY", now=_ist(9, 15, 44)) is None
+    assert counter_flow_veto("NIFTY", BUY_PE, now=_ist(9, 15, 44)) is None
+
+
+def test_counter_flow_veto_ignores_stale_bar_and_mixed_legs(tmp_path, monkeypatch):
+    from analytics.go_desk import counter_flow_veto, leg_direction
+
+    _flow_db(tmp_path, monkeypatch, [("12:00", 80_000.0)])
+    assert counter_flow_veto("NIFTY", BUY_PE, now=_ist(12, 30)) is None
+    strangle = BUY_PE + BUY_CE
+    assert leg_direction(strangle) == 0
+    assert leg_direction([{"action": "SELL", "opt_type": "CE"}]) == -1
+    assert leg_direction([{"action": "SELL", "opt_type": "PE"}]) == 1
+
+
+def test_counter_flow_veto_blocks_bullish_leg_on_seller_flow(tmp_path, monkeypatch):
+    from analytics.go_desk import counter_flow_veto
+
+    _flow_db(tmp_path, monkeypatch, [("13:40", -45_000.0)])
+    veto = counter_flow_veto("NIFTY", BUY_CE, now=_ist(13, 41, 4))
+    assert veto is not None and veto["detail"] == "counter_flow_bullish_leg"
+    assert counter_flow_veto("NIFTY", BUY_PE, now=_ist(13, 41, 4)) is None

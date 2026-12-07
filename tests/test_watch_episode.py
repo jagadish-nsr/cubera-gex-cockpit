@@ -356,3 +356,136 @@ def test_unresolved_watch_expires_three_hours_after_trigger(tmp_path, monkeypatc
     assert out.status == "EXPIRED"
     assert out.resolved_at == "2026-11-26 13:00:00 IST"
     assert out.facts["expired_reason"] == "3h without target or kill"
+
+
+def test_derive_levels_rewrites_kill_text_when_level_moves():
+    """4-Dec Sensex CALL: signal kill ₹84,457 was rewritten to spot−risk while text stayed."""
+    levels = derive_watch_levels(
+        symbol="SENSEX",
+        side="CALL",
+        spot=84056.93,
+        kill_text="Price gets back through ₹84,457",
+        invalidation_level=84457.0,
+        call_wall=84000,
+        put_wall=83500,
+        strike_step=100,
+    )
+    assert levels["kill_level"] < 84056.93
+    assert "84,457" not in levels["kill_text"]
+    parsed = [
+        float(x.replace(",", ""))
+        for x in __import__("re").findall(r"₹([\d,]+(?:\.\d+)?)", levels["kill_text"])
+    ]
+    assert parsed and abs(parsed[-1] - levels["kill_level"]) <= 0.51
+
+
+def _clock(cash_close, fno_close):
+    from data.session_calendar import REGULAR_CLOCK
+    from dataclasses import replace
+
+    return replace(REGULAR_CLOCK, cash_close_min=cash_close, fno_close_min=fno_close)
+
+
+def _arm(now):
+    return open_watch_episode(
+        symbol="NIFTY", side="PUT", stance="PUT WATCH", spot=25698.9, now_ist=now,
+        kill_text="Price gets back through ₹25,864",
+        stretch={"next_map_strike": 25638.9}, strike_step=50, source="ALERT_TAPE",
+    )
+
+
+def test_arming_cutoff_follows_the_session_calendar_not_a_hardcode(tmp_path, monkeypatch):
+    """A session pinned to close at 15:20 must refuse a 15:25 watch; the regular one allows it."""
+    import analytics.watch_episode as we
+
+    monkeypatch.setattr(we, "_journal_path", lambda: tmp_path)
+    t = datetime(2026, 12, 4, 15, 25, tzinfo=IST)
+
+    monkeypatch.setattr("data.session_calendar.clock_for", lambda d=None: _clock(15 * 60 + 20, 15 * 60 + 30))
+    assert _arm(t) is None  # 15:25 is after this session's 15:20 cash close
+
+    monkeypatch.setattr("data.session_calendar.clock_for", lambda d=None: _clock(15 * 60 + 30, 15 * 60 + 40))
+    assert _arm(t) is not None  # same minute, regular 15:30 close
+
+
+def test_expiry_stamp_and_sweep_follow_the_session_calendar(tmp_path, monkeypatch):
+    import analytics.watch_episode as we
+
+    monkeypatch.setattr(we, "_journal_path", lambda: tmp_path)
+    monkeypatch.setattr(we, "_WATCH_SESSION_END_DATE", None)
+    monkeypatch.setattr(
+        we, "_spot_for_session_expire", lambda symbol, *, day, fallback: float(fallback or 83900),
+    )
+    monkeypatch.setattr("data.session_calendar.clock_for", lambda d=None: _clock(15 * 60 + 10, 15 * 60 + 20))
+    ep = _open_call(tmp_path, monkeypatch, datetime(2026, 11, 27, 12, 51, tzinfo=IST))
+
+    # Before this session's 15:20 F&O close the sweep does nothing.
+    assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 15, tzinfo=IST)) == 0
+    # At 15:21 it runs, and the stamp is this session's 15:10 cash close, not 15:30.
+    assert we.expire_active_at_session_end(now=datetime(2026, 11, 27, 15, 21, tzinfo=IST)) == 1
+    on_disk = json.loads((tmp_path / f"{ep.episode_id}.json").read_text())
+    assert on_disk["status"] == "EXPIRED"
+    assert on_disk["resolved_at"] == "2026-11-27 15:10:00 IST"
+
+
+def test_unreadable_calendar_falls_back_to_the_regular_clock_loudly(caplog, monkeypatch):
+    import analytics.watch_episode as we
+
+    def boom(d=None):
+        raise RuntimeError("calendar down")
+
+    monkeypatch.setattr("data.session_calendar.clock_for", boom)
+    with caplog.at_level("WARNING"):
+        clock = we._session_clock(datetime(2026, 12, 4, tzinfo=IST).date())
+    assert clock.cash_close_min == 15 * 60 + 30 and clock.fno_close_min == 15 * 60 + 40
+    assert "session calendar unreadable" in caplog.text
+
+
+def test_open_watch_refuses_after_cash_session_close(tmp_path, monkeypatch):
+    """4-Dec NF PUT opened 15:34 after session-end expire stamped 15:30."""
+    monkeypatch.setattr("analytics.watch_episode._journal_path", lambda: tmp_path)
+    late = datetime(2026, 12, 4, 15, 34, tzinfo=IST)
+    ep = open_watch_episode(
+        symbol="NIFTY",
+        side="PUT",
+        stance="PUT WATCH",
+        spot=25698.9,
+        now_ist=late,
+        kill_text="Price gets back through ₹25,864",
+        stretch={"next_map_strike": 25638.9},
+        strike_step=50,
+        source="ALERT_TAPE",
+    )
+    assert ep is None
+
+
+def test_open_watch_refuses_on_degraded_book(tmp_path, monkeypatch):
+    """A frozen LKGS book must not arm a watch; the same call on a live book does."""
+    monkeypatch.setattr("analytics.watch_episode._journal_path", lambda: tmp_path)
+    at = datetime(2026, 12, 7, 15, 4, tzinfo=IST)
+    kwargs = dict(
+        symbol="SENSEX",
+        side="CALL",
+        stance="CALL WATCH",
+        spot=84164.28,
+        now_ist=at,
+        kill_text="Price gets back through ₹84,000",
+        call_wall=84000.0,
+        stretch={"next_map_strike": 84344.3},
+        strike_step=100,
+        zone="ABOVE_MAGNET",
+        source="ALERT_TAPE",
+    )
+    assert open_watch_episode(**kwargs, book_degraded=True) is None
+    assert open_watch_episode(**kwargs, book_degraded=False) is not None
+
+
+def test_chain_is_degraded_reads_published_snap_meta(monkeypatch):
+    from app import readiness
+    monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+    import time as _t
+    meta = {"fetched_at_epoch": _t.time() - 30, "degraded": True, "degraded_reason": "lkgs"}
+    monkeypatch.setattr("app.latest_snap.read_snap_meta", lambda sym: meta)
+    assert readiness.chain_is_degraded("SENSEX") is True
+    meta["degraded"] = False
+    assert readiness.chain_is_degraded("SENSEX") is False

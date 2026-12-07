@@ -737,6 +737,37 @@ def test_open_market_new_session_resets_trigger(monkeypatch):
     assert float(record["initial_spot"]) == 23110.0
 
 
+def _rec(rec_id, trig, score=88):
+    return {
+        "rec_id": rec_id, "symbol": "NIFTY", "side": "CE", "strike": 25900.0,
+        "option_symbol": "NIFTY 25900 CE", "play_type": "ATM Momentum Play",
+        "play_badge": "MOMENTUM", "triggered_at": trig, "initial_spot": 25910.0,
+        "initial_ltp": 60.0, "quality_score": score, "conviction_tier": "HIGH",
+        "target_1": 80.0, "target_1_spot": 25950.0, "target_2": 95.0,
+        "target_2_spot": 26000.0, "stop_loss": 45.0, "spot_invalidation": 25880.0,
+        "spot_invalidation_text": "Breach below 25880", "risk_reward_ratio": "1 : 2.5",
+        "entry_trigger": "Trigger", "rationale": "Rationale", "catalyst_tags": [],
+        "status": "ACTIVE",
+    }
+
+
+def test_no_new_trigger_in_post_cash_close_fno_minutes(monkeypatch):
+    """7-Dec: 28 setups first seen 15:31–15:39 (F&O extension) were all scored EXPIRED."""
+    import config
+    monkeypatch.setattr(config, "is_market_open", lambda *a, **k: True)
+    assert rs.save_or_update_recommendation(_rec("TEST_LATE_NEW", "2026-12-07 15:39:01")) == ""
+    assert rs.get_recommendation_record("TEST_LATE_NEW") is None
+
+    assert rs.save_or_update_recommendation(_rec("TEST_DAY_REC", "2026-12-07 15:29:00")) \
+        == "2026-12-07 15:29:00"
+    # An existing record still takes marks after the close; its trigger does not move.
+    assert rs.save_or_update_recommendation(_rec("TEST_DAY_REC", "2026-12-07 15:35:00", score=91)) \
+        == "2026-12-07 15:29:00"
+    rec = rs.get_recommendation_record("TEST_DAY_REC")
+    assert rec["triggered_at"] == "2026-12-07 15:29:00"
+    assert int(rec["current_score"]) == 91
+
+
 def test_background_persist_keeps_the_queued_database(tmp_path, monkeypatch):
     """A path restore on the caller thread must not redirect a write already queued."""
     queued = tmp_path / "queued.db"
