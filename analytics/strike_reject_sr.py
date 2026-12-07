@@ -3,7 +3,8 @@
 Rules (locked):
   - Tape is cash index OHLC (never *-FUT).
   - Reject = wick only, body fully on originating side (15m + confirming 5m).
-  - Count spaced 15m rejects (≥2 intervening 15m bars).
+  - Count 15m rejects; adjacent bars are fine (MIN_INTERVENING_15M = 0).
+    The opposite-1-strike invalidation below is what keeps a chain honest.
   - Opposite 1-strike cross between rejects invalidates / resets the chain.
   - Tiers: PROMOTE (2), GOLD (3+), GOLD+ (2nd/3rd after ≥2-strike pullback).
 """
@@ -17,7 +18,7 @@ from typing import Any, Iterable, Sequence
 import config
 
 IST = timezone(timedelta(hours=5, minutes=30))
-MIN_INTERVENING_15M = 2
+MIN_INTERVENING_15M = 0  # relaxed 2026-12-06: adjacent 15m rejects count (1→2→3 may be back-to-back)
 PULLBACK_STEPS_GOLD_PLUS = 2.0
 EMA_BAND_FRAC = 0.25  # soft confluence (logged; not a hard gate on every leg)
 

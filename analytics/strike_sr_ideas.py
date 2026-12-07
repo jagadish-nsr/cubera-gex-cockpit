@@ -437,7 +437,9 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
                     continue
                 if str(lv.get("kind") or "") != str(idea.get("kind") or ""):
                     continue
-                if str(lv.get("status") or "") in ("broken", "invalidated", "expired"):
+                # RUN = 15m close ≥1 strike beyond → fade failed. SWEPT (wick through,
+                # close back) does not stop a fade idea.
+                if str(lv.get("status") or "") in ("run", "broken", "invalidated", "expired"):
                     inval_hit = True
                     break
 

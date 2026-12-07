@@ -3973,6 +3973,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             "resistances": [],
             "supports": [],
             "broken": [],
+            "ladder": {},
             "alerts": [],
             "ideas": [],
             "ideas_done": [],
@@ -4652,8 +4653,10 @@ async def get_strike_sr(symbol: Optional[str] = None, evaluate: int = 0):
     spot = None
     try:
         dash = await _aload_active_dashboard(sym, "current_week")
-        if dash and getattr(dash, "spot", None):
-            spot = float(dash.spot)
+        # DashboardData has no .spot; the spot lives on .levels (same read as /api/status).
+        lv = getattr(dash, "levels", None) if dash else None
+        if lv is not None and float(getattr(lv, "spot", 0) or 0) > 0:
+            spot = float(lv.spot)
     except Exception:
         pass
     if evaluate:

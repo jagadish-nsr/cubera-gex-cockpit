@@ -65,24 +65,6 @@ def _parse_reject_ts(raw: Any, session_date: str) -> datetime | None:
         return None
 
 
-def _expire_prior_session_actives(sym: str, today: str) -> int:
-    """Prior-day active levels must not paint as live S/R."""
-    n = 0
-    for prev in store.list_active_levels(sym, include_broken_today=False, session_date=None):
-        sd = prev.get("session_date") or ""
-        if sd and sd < today and (prev.get("status") or "") == "active":
-            store.mark_status(
-                sym,
-                float(prev["strike"]),
-                prev["kind"],
-                sd,
-                "expired",
-                invalidate_ts=datetime.now(IST).isoformat(),
-            )
-            n += 1
-    return n
-
-
 def _reject_time_sources(prev: dict[str, Any]) -> list[Any]:
     """Prefer ISO stamps (meta / raw); fall back to HH:MM for older rows."""
     meta = prev.get("meta") if isinstance(prev.get("meta"), dict) else {}
@@ -93,53 +75,80 @@ def _reject_time_sources(prev: dict[str, Any]) -> list[Any]:
     return list(prev.get("reject_times") or [])
 
 
-def _apply_breaks(sym: str, b5: list[OhlcBar]) -> int:
-    broken = 0
-    for prev in store.list_active_levels(sym, include_broken_today=False, session_date="today"):
-        rejects: list[CountedReject] = []
+def _apply_fvgs(sym: str, b15: list[OhlcBar]) -> int:
+    """Record new 15m FVGs and mark ACTIVE ones FILLED when a later 15m bar trades into them."""
+    from analytics.fvg import detect_fvgs, fill_ts
+
+    step = float(config.strike_step_for(sym))
+    for z in detect_fvgs(b15, step):
+        store.upsert_fvg(
+            symbol=sym,
+            direction=z["direction"],
+            zone_low=z["zone_low"],
+            zone_high=z["zone_high"],
+            session_date=z["session_date"],
+            formed_ts=z["formed_ts"],
+        )
+    filled = 0
+    for row in store.list_fvgs(sym, statuses=("active",)):
+        formed = _parse_reject_ts(row.get("formed_ts"), row.get("session_date") or "")
+        if formed is None:
+            continue
+        ft = fill_ts(row["direction"], float(row["zone_low"]), float(row["zone_high"]), formed, b15)
+        if ft:
+            store.mark_fvg_filled(int(row["id"]), ft)
+            filled += 1
+    return filled
+
+
+def _last_reject_ts(prev: dict[str, Any]) -> datetime | None:
+    session_date = prev.get("session_date") or ""
+    stamps = [
+        ts for ts in (_parse_reject_ts(t, session_date) for t in _reject_time_sources(prev))
+        if ts is not None
+    ]
+    return max(stamps) if stamps else None
+
+
+def _apply_breaks(sym: str, b15: list[OhlcBar]) -> int:
+    """Sweep/run mitigation on every ACTIVE level (all sessions) from completed 15m bars.
+
+    Levels stay ACTIVE across sessions until swept or run (see level_ledger).
+    """
+    from analytics.level_ledger import classify_mitigation, origin_for_kind
+
+    step = float(config.strike_step_for(sym))
+    n = 0
+    for prev in store.list_active_levels(sym, include_broken_today=False, session_date=None):
         session_date = prev.get("session_date") or ""
-        for t in _reject_time_sources(prev):
-            ts = _parse_reject_ts(t, session_date)
-            if ts is None:
-                continue
-            rejects.append(
-                CountedReject(
-                    ts=ts,
-                    kind=prev["kind"],
-                    trend="DOWN",
-                    confirm_5m_ts=ts,
-                    ohlc=(0.0, 0.0, 0.0, 0.0),
-                )
-            )
-        if not rejects:
+        last = _last_reject_ts(prev)
+        if last is None:
             log.warning(
-                "strike_sr: cannot break-check %s %.0f — no parseable reject times",
+                "strike_sr: cannot mitigation-check %s %.0f — no parseable reject times",
                 sym,
                 float(prev.get("strike") or 0),
             )
             continue
-        fake = StrikeSrLevel(
-            symbol=sym,
-            strike=float(prev["strike"]),
-            kind=prev["kind"],
-            side=prev.get("side") or "R",
-            tier=prev.get("tier") or "PROMOTE",
-            reject_count=int(prev.get("reject_count") or 0),
-            rejects=rejects,
-            session_date=session_date,
-            status="active",
+        res = classify_mitigation(
+            float(prev["strike"]), origin_for_kind(prev["kind"]), b15, step, after_ts=last
         )
-        if level_broken_by_path(fake, b5):
+        if res and res["status"] in ("run", "swept"):
             store.mark_status(
                 sym,
                 float(prev["strike"]),
                 prev["kind"],
                 session_date,
-                "broken",
-                invalidate_ts=datetime.now(IST).isoformat(),
+                res["status"],
+                invalidate_ts=res["ts"],
             )
-            broken += 1
-    return broken
+            n += 1
+            continue
+        want = res["ts"] if res else None  # possible RUN flag; level stays ACTIVE
+        if (prev.get("pending_run_ts") or None) != want:
+            store.set_level_pending(
+                sym, float(prev["strike"]), prev["kind"], session_date, want
+            )
+    return n
 
 
 def evaluate_symbol_cash_sr(
@@ -172,19 +181,31 @@ def evaluate_symbol_cash_sr(
     if len(b5) < 6:
         return {"symbol": sym, "levels": [], "alerts": [], "reason": "insufficient_cash_bars"}
 
-    today = datetime.now(IST).strftime("%Y-%m-%d")
-    try:
-        _expire_prior_session_actives(sym, today)
-    except Exception:
-        log.debug("strike_sr expire prior failed", exc_info=True)
-
-    # Break checks every call (every closed 5m) — not gated on 15m tip.
-    try:
-        _apply_breaks(sym, b5)
-    except Exception:
-        log.debug("strike_sr break apply failed", exc_info=True)
-
     ref_spot = float(spot) if spot and spot > 0 else float(b5[-1].close)
+
+    # POC ledger: capture once per closed 5m tip (sealed prior POCs persist as ACTIVE).
+    try:
+        from analytics.level_ledger import capture_pocs_throttled
+
+        capture_pocs_throttled(sym, ref_spot, b5[-1].start_ts.isoformat())
+    except Exception:
+        log.debug("strike_sr poc capture failed", exc_info=True)
+
+    # Mitigation (sweep/run on completed 15m) every call — levels + POCs, all sessions.
+    try:
+        _apply_breaks(sym, b15)
+    except Exception:
+        log.debug("strike_sr mitigation apply failed", exc_info=True)
+    try:
+        from analytics.level_ledger import apply_poc_mitigation
+
+        apply_poc_mitigation(sym, b15)
+    except Exception:
+        log.debug("strike_sr poc mitigation failed", exc_info=True)
+    try:
+        _apply_fvgs(sym, b15)
+    except Exception:
+        log.debug("strike_sr fvg apply failed", exc_info=True)
 
     # Idea lifecycle every 5m close (target / 1-strike-against inval / paper close).
     idea_events: list[dict] = []
@@ -230,6 +251,12 @@ def evaluate_symbol_cash_sr(
     }
 
     for lv in levels:
+        # A swept/run level stays mitigated: the stateless detector must not resurrect it.
+        prev_row = existing.get((lv.strike, lv.kind, lv.session_date))
+        if prev_row and (prev_row.get("status") or "active") in store.TERMINAL_STATUSES:
+            mit_ts = _parse_reject_ts(prev_row.get("invalidate_ts"), lv.session_date)
+            if mit_ts is None or lv.rejects[-1].ts <= mit_ts:
+                continue  # no reject newer than the mitigation bar
         payload = lv.to_dict(spot=ref_spot)
         # Persist HH:MM for UI + ISO for break parsing
         payload["reject_ts"] = [r.ts.isoformat() for r in lv.rejects]

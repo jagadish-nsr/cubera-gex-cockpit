@@ -127,8 +127,66 @@ def ensure_schema() -> None:
                 )
                 """
             )
+            _create_poc_table(conn)
+            _create_fvg_table(conn)
+            _ensure_column(conn, "strike_sr_levels", "pending_run_ts", "TEXT")
+            _ensure_column(conn, "strike_sr_pocs", "pending_run_ts", "TEXT")
             conn.commit()
         _SCHEMA_READY = True
+
+
+def _create_fvg_table(conn: sqlite3.Connection) -> None:
+    """15m fair value gaps: ACTIVE until a later 15m bar trades into the zone (FILLED)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS strike_sr_fvgs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            zone_low REAL NOT NULL,
+            zone_high REAL NOT NULL,
+            session_date TEXT NOT NULL,
+            formed_ts TEXT NOT NULL,
+            status TEXT NOT NULL,
+            filled_ts TEXT,
+            created_ts TEXT NOT NULL,
+            updated_ts TEXT NOT NULL,
+            UNIQUE(symbol, direction, formed_ts)
+        )
+        """
+    )
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, decl: str) -> None:
+    """Additive migration for DBs created before a column existed."""
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
+def _create_poc_table(conn: sqlite3.Connection) -> None:
+    """Stateful POC ledger: developing → active (sealed) → swept | run."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS strike_sr_pocs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            level_type TEXT NOT NULL,
+            session_date TEXT NOT NULL,
+            price REAL NOT NULL,
+            raw_price REAL,
+            basis REAL,
+            origin TEXT,
+            status TEXT NOT NULL,
+            anchor_ts TEXT,
+            mitigated_ts TEXT,
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_ts TEXT NOT NULL,
+            updated_ts TEXT NOT NULL,
+            UNIQUE(symbol, level_type, session_date)
+        )
+        """
+    )
 
 
 def _ensure_prefs_table(conn: sqlite3.Connection) -> None:
@@ -246,7 +304,8 @@ def mark_status(
             conn.execute(
                 """
                 UPDATE strike_sr_levels
-                SET status=?, invalidate_ts=COALESCE(?, invalidate_ts), last_seen_ts=?
+                SET status=?, invalidate_ts=COALESCE(?, invalidate_ts), last_seen_ts=?,
+                    pending_run_ts=NULL
                 WHERE symbol=? AND strike=? AND kind=? AND session_date=?
                 """,
                 (
@@ -260,6 +319,216 @@ def mark_status(
                 ),
             )
             conn.commit()
+
+
+TERMINAL_STATUSES = ("swept", "run", "broken", "invalidated", "expired")
+
+
+def upsert_developing_poc(
+    *,
+    symbol: str,
+    level_type: str,
+    session_date: str,
+    price: float,
+    raw_price: float | None = None,
+    basis: float | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Today's moving POC. Never touches a row that has already been sealed."""
+    ensure_schema()
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO strike_sr_pocs (
+                    symbol, level_type, session_date, price, raw_price, basis,
+                    status, meta_json, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?, 'developing', ?,?,?)
+                ON CONFLICT(symbol, level_type, session_date) DO UPDATE SET
+                    price=excluded.price, raw_price=excluded.raw_price,
+                    basis=excluded.basis, meta_json=excluded.meta_json,
+                    updated_ts=excluded.updated_ts
+                WHERE strike_sr_pocs.status='developing'
+                """,
+                (
+                    symbol, level_type, session_date, float(price),
+                    None if raw_price is None else float(raw_price),
+                    None if basis is None else float(basis),
+                    json.dumps(meta or {}), now, now,
+                ),
+            )
+            conn.commit()
+
+
+def seal_poc(
+    *,
+    symbol: str,
+    level_type: str,
+    session_date: str,
+    price: float,
+    origin: str,
+    anchor_ts: str,
+    raw_price: float | None = None,
+    basis: float | None = None,
+    meta: dict[str, Any] | None = None,
+) -> bool:
+    """Finished session's POC becomes ACTIVE. No-op if already active/mitigated.
+
+    Returns True when a row was inserted or promoted from ``developing``.
+    """
+    ensure_schema()
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO strike_sr_pocs (
+                    symbol, level_type, session_date, price, raw_price, basis,
+                    origin, status, anchor_ts, meta_json, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?,?, 'active', ?,?,?,?)
+                ON CONFLICT(symbol, level_type, session_date) DO UPDATE SET
+                    price=excluded.price, raw_price=excluded.raw_price,
+                    basis=excluded.basis, origin=excluded.origin,
+                    status='active', anchor_ts=excluded.anchor_ts,
+                    meta_json=excluded.meta_json, updated_ts=excluded.updated_ts
+                WHERE strike_sr_pocs.status='developing'
+                """,
+                (
+                    symbol, level_type, session_date, float(price),
+                    None if raw_price is None else float(raw_price),
+                    None if basis is None else float(basis),
+                    origin, anchor_ts, json.dumps(meta or {}), now, now,
+                ),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+
+def mark_poc(poc_id: int, status: str, mitigated_ts: str | None = None) -> None:
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE strike_sr_pocs SET status=?, mitigated_ts=COALESCE(?, mitigated_ts), "
+                "pending_run_ts=NULL, updated_ts=? WHERE id=?",
+                (status, mitigated_ts, _now_ist().isoformat(), int(poc_id)),
+            )
+            conn.commit()
+
+
+def set_level_pending(
+    symbol: str, strike: float, kind: str, session_date: str, pending_ts: str | None
+) -> None:
+    """Flag (or clear, with None) a possible RUN on an ACTIVE level. Status is untouched."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE strike_sr_levels SET pending_run_ts=? "
+                "WHERE symbol=? AND strike=? AND kind=? AND session_date=? AND status='active'",
+                (pending_ts, symbol, float(strike), kind, session_date),
+            )
+            conn.commit()
+
+
+def set_poc_pending(poc_id: int, pending_ts: str | None) -> None:
+    """Flag (or clear) a possible RUN on an ACTIVE POC. Status is untouched."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE strike_sr_pocs SET pending_run_ts=?, updated_ts=? "
+                "WHERE id=? AND status='active'",
+                (pending_ts, _now_ist().isoformat(), int(poc_id)),
+            )
+            conn.commit()
+
+
+def upsert_fvg(
+    *,
+    symbol: str,
+    direction: str,
+    zone_low: float,
+    zone_high: float,
+    session_date: str,
+    formed_ts: str,
+) -> None:
+    """Record a formed FVG once. Re-detection on later cycles is a no-op (keeps FILLED state)."""
+    ensure_schema()
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO strike_sr_fvgs (
+                    symbol, direction, zone_low, zone_high, session_date, formed_ts,
+                    status, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?, 'active', ?,?)
+                """,
+                (symbol, direction, float(zone_low), float(zone_high), session_date,
+                 formed_ts, now, now),
+            )
+            conn.commit()
+
+
+def mark_fvg_filled(fvg_id: int, filled_ts: str) -> None:
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE strike_sr_fvgs SET status='filled', filled_ts=?, updated_ts=? "
+                "WHERE id=? AND status='active'",
+                (filled_ts, _now_ist().isoformat(), int(fvg_id)),
+            )
+            conn.commit()
+
+
+def list_fvgs(symbol: str, *, statuses: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _conn() as conn:
+        if statuses:
+            q = ",".join("?" * len(statuses))
+            rows = conn.execute(
+                f"SELECT * FROM strike_sr_fvgs WHERE symbol=? AND status IN ({q}) "
+                "ORDER BY session_date DESC, formed_ts DESC",
+                (sym, *statuses),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM strike_sr_fvgs WHERE symbol=? "
+                "ORDER BY session_date DESC, formed_ts DESC",
+                (sym,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_pocs(symbol: str, *, statuses: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _conn() as conn:
+        if statuses:
+            q = ",".join("?" * len(statuses))
+            rows = conn.execute(
+                f"SELECT * FROM strike_sr_pocs WHERE symbol=? AND status IN ({q}) "
+                "ORDER BY session_date DESC, level_type",
+                (sym, *statuses),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM strike_sr_pocs WHERE symbol=? ORDER BY session_date DESC, level_type",
+                (sym,),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        except json.JSONDecodeError:
+            d["meta"] = {}
+        out.append(d)
+    return out
 
 
 def record_alert(
@@ -319,7 +588,7 @@ def list_active_levels(
                 """
                 SELECT * FROM strike_sr_levels
                 WHERE symbol=? AND session_date=?
-                  AND status IN ('active', 'broken', 'invalidated')
+                  AND status IN ('active', 'broken', 'invalidated', 'swept', 'run')
                 ORDER BY strike DESC
                 """,
                 (sym, day),
@@ -396,6 +665,32 @@ def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
                     drop,
                 )
                 deleted += cur.rowcount
+            poc_days = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT session_date FROM strike_sr_pocs ORDER BY session_date DESC"
+                ).fetchall()
+            ]
+            poc_drop = poc_days[retain:]
+            if poc_drop:
+                qm = ",".join("?" * len(poc_drop))
+                cur_p = conn.execute(
+                    f"DELETE FROM strike_sr_pocs WHERE session_date IN ({qm})", poc_drop
+                )
+                deleted += cur_p.rowcount
+            fvg_days = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT session_date FROM strike_sr_fvgs ORDER BY session_date DESC"
+                ).fetchall()
+            ]
+            fvg_drop = fvg_days[retain:]
+            if fvg_drop:
+                qf = ",".join("?" * len(fvg_drop))
+                cur_f = conn.execute(
+                    f"DELETE FROM strike_sr_fvgs WHERE session_date IN ({qf})", fvg_drop
+                )
+                deleted += cur_f.rowcount
             # Cap alert history (acked or older than retain window).
             cur_a = conn.execute(
                 """
@@ -672,11 +967,25 @@ def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
     import config as _cfg
 
     sym = _cfg.index_key(symbol)
-    levels = list_active_levels(sym, session_date="today")
+    today = _now_ist().strftime("%Y-%m-%d")
+    # ACTIVE levels carry across sessions until swept/run; mitigated rows are today's only.
+    levels = [
+        lv for lv in list_active_levels(sym, session_date=None)
+    ] + [
+        lv for lv in list_active_levels(sym, session_date="today")
+        if (lv.get("status") or "active") != "active"
+    ]
+    # One row per (strike, kind): newest session wins.
+    seen: dict[tuple[float, str, bool], dict] = {}
+    for lv in sorted(levels, key=lambda x: str(x.get("session_date") or ""), reverse=True):
+        key = (float(lv["strike"]), str(lv.get("kind") or ""), (lv.get("status") or "active") == "active")
+        seen.setdefault(key, lv)
+    levels = list(seen.values())
     resistances: list[dict] = []
     supports: list[dict] = []
     broken: list[dict] = []
     for lv in levels:
+        lv["carried"] = bool((lv.get("session_date") or "") and lv["session_date"] < today)
         strike = float(lv["strike"])
         if spot and spot > 0:
             lv["distance_to_spot"] = round(strike - float(spot), 1)
@@ -704,9 +1013,17 @@ def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
         auto_paper = is_auto_paper_enabled()
     except Exception:
         log.debug("strike_sr efficiency payload failed", exc_info=True)
+    ladder: dict[str, Any] = {}
+    try:
+        from analytics.level_ledger import ladder_payload
+
+        ladder = ladder_payload(sym, spot)
+    except Exception:
+        log.debug("strike_sr ladder payload failed", exc_info=True)
     return {
         "symbol": sym,
         "spot": spot,
+        "ladder": ladder,
         "resistances": resistances,
         "supports": supports,
         "broken": broken,

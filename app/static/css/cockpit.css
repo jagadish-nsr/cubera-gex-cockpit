@@ -2385,6 +2385,60 @@ body {
   color: var(--ink-faint);
   text-align: right;
 }
+/* Chase ladder: stored S/R + POC levels, ACTIVE until swept / run */
+.strike-sr-ladder {
+  margin: 6px 0 10px;
+  font-size: 0.78rem;
+}
+.sr-ladder-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 4px 10px;
+  border-left: 3px solid transparent;
+  border-top: 1px solid color-mix(in srgb, var(--ink-faint) 25%, transparent);
+}
+.sr-ladder-row.is-poc .sr-ladder-glyph { color: var(--warn); }
+.sr-ladder-row.is-sr .sr-ladder-glyph { color: var(--ink-mute); }
+.sr-ladder-price { font-family: var(--mono); font-weight: 700; }
+.sr-ladder-label { color: var(--ink-mute); font-size: 0.72rem; flex: 1; min-width: 0; }
+.sr-ladder-dist { font-family: var(--mono); font-size: 0.72rem; color: var(--ink-faint); text-align: right; min-width: 52px; }
+.sr-ladder-row.st-developing { opacity: 0.75; font-style: italic; }
+.sr-ladder-row.st-swept,
+.sr-ladder-row.st-run { opacity: 0.5; text-decoration: line-through; }
+.sr-ladder-row.is-next { border-left-color: var(--accent, #38bdf8); background: color-mix(in srgb, var(--accent, #38bdf8) 8%, transparent); }
+.sr-ladder-row.is-chase { border-left-color: var(--go); background: var(--go-bg); }
+.sr-ladder-badge {
+  font-size: 0.64rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--ink-faint) 50%, transparent);
+  color: var(--ink-mute);
+  text-decoration: none;
+}
+.sr-ladder-badge.b-swept { color: var(--warn); border-color: var(--warn); }
+.sr-ladder-badge.b-run { color: var(--stop, #f87171); border-color: var(--stop, #f87171); }
+.sr-ladder-badge.b-next { color: var(--accent, #38bdf8); border-color: var(--accent, #38bdf8); }
+.sr-ladder-badge.b-pending { color: var(--warn); border-style: dashed; border-color: var(--warn); }
+.sr-ladder-badge.b-filled { color: var(--ink-mute); border-style: dotted; }
+.sr-ladder-row.is-fvg .sr-ladder-glyph { color: var(--ink-mute); }
+.sr-ladder-row.is-fvg { border-top-style: dashed; }
+.sr-ladder-badge.b-chase { color: var(--go); border-color: var(--go); }
+.sr-ladder-spot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0;
+  color: var(--accent, #38bdf8);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  border-top: 1px dashed var(--accent, #38bdf8);
+  padding-top: 2px;
+}
+.sr-ladder-chase { margin-top: 6px; padding: 0 10px; color: var(--ink); font-size: 0.74rem; }
+.sr-ladder-note { margin-top: 3px; padding: 0 10px; color: var(--ink-faint); font-size: 0.66rem; }
 .strike-sr-broken {
   margin-top: 8px;
   padding-top: 6px;
@@ -2441,6 +2495,69 @@ body {
 .strike-sr-idea button {
   font-size: 0.68rem;
   padding: 3px 8px;
+}
+.strike-sr-rec {
+  padding: 10px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--ink-faint) 35%, transparent);
+}
+.sr-rec-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.sr-rec-title {
+  font-family: var(--mono);
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+.sr-rec-sub {
+  font-size: 0.72rem;
+  color: var(--ink-mute);
+  flex: 1 1 auto;
+}
+.sr-rec-head .sr-idea-paper {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--ink-mute);
+}
+.sr-rec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 8px 0 0;
+}
+.sr-rec-grid > div {
+  min-width: 0;
+}
+.sr-rec-grid dt {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--ink-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.sr-rec-grid dd {
+  margin: 2px 0 0;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.sr-rec-aux {
+  display: block;
+  font-size: 0.68rem;
+  color: var(--ink-mute);
+}
+.sr-rec-risk {
+  margin-top: 8px;
+  font-size: 0.72rem;
+  color: var(--ink-mute);
+}
+@media (max-width: 480px) {
+  .sr-rec-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .strike-sr-efficiency {
   margin: 8px 10px 0;
@@ -4484,6 +4601,17 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
   overflow: hidden;
 }
 .go-posture-levels { font-family: var(--mono); font-size: 0.64rem; color: var(--ink-mute); }
+.go-sr-chip {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  color: var(--ink);
+  background: var(--surface-1);
+  white-space: nowrap;
+}
 .go-working-banner {
   margin-top: 8px;
   padding: 8px 10px;

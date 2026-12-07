@@ -33,7 +33,7 @@ def test_wick_only_upper_and_rejects_body_cross():
 
 
 def test_promote_two_spaced_wick_rejects_with_5m_confirm():
-    """Synthetic: two upper rejects at 25800 spaced by ≥2 intervening 15m bars."""
+    """Synthetic: two upper rejects at 25800 (gap not required; adjacent covered in test_level_ledger)."""
     # Build 15m grid 09:15..15:15 with DOWN stack closes, and two wick rejects
     bars_15: list[OhlcBar] = []
     bars_5: list[OhlcBar] = []

@@ -620,10 +620,11 @@
                 Auto paper
               </label>
             </div>
-            <p class="structural-map-summary">Wick-only 15m rejects ×2 (spaced), 5m confirm. Fade idea: R→PE / S→CE · inval 1 strike against · tgt 2 strikes.</p>
+            <p class="structural-map-summary">Recommendation: fade a stored level, resistance → PE, support → CE. Entry at first mint. Target: option ×1.5 and spot 2 strikes. Stop: option ×0.5. Invalidate: a 5m close 1 strike against spot. Wick-only 15m rejects (adjacent bars count), 5m confirm.</p>
+            <div id="strike-sr-ideas" class="strike-sr-ideas" aria-label="Fade recommendations"></div>
+            <div id="strike-sr-ladder" class="strike-sr-ladder" aria-label="Chase ladder: next unmitigated level or POC"></div>
             <div id="strike-sr-resistances" class="strike-sr-block" aria-label="Resistances above spot"></div>
             <div id="strike-sr-supports" class="strike-sr-block" aria-label="Supports below spot"></div>
-            <div id="strike-sr-ideas" class="strike-sr-ideas" aria-label="Fade trade ideas"></div>
             <div id="strike-sr-efficiency" class="strike-sr-efficiency" aria-label="Strike S/R paper efficiency"></div>
             <div id="strike-sr-broken" class="strike-sr-broken" aria-label="Broken or invalidated"></div>
           </section>
@@ -650,6 +651,7 @@
               <span id="go-state-pill" class="go-state-pill">HOLD</span>
               <span id="go-posture-thesis" class="go-posture-thesis">Waiting for Decisive GO…</span>
               <span id="go-posture-levels" class="go-posture-levels"></span>
+              <span id="go-sr-chip" class="go-sr-chip" hidden></span>
             </div>
             <div id="go-working-banner" class="go-working-banner" hidden aria-live="polite"></div>
             <div id="go-alerts-strip" class="go-alerts-strip" aria-live="polite"></div>

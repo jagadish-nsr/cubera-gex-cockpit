@@ -4209,6 +4209,121 @@
     }
   }
 
+  function paintGoSrChip(sr) {
+    const chip = document.getElementById("go-sr-chip");
+    if (!chip) return;
+    const ideas = Array.isArray(sr && sr.ideas) ? sr.ideas : [];
+    const live = ideas.filter((i) => i && (i.paper_trade_id || i.idea_id));
+    if (!live.length) {
+      chip.hidden = true;
+      chip.textContent = "";
+      return;
+    }
+    const top = live[0];
+    const strike = Math.round(Number(top.opt_strike) || Number(top.sr_strike) || 0);
+    const tier = String(top.tier || "PROMOTE");
+    const side = String(top.sr_side || top.opt_type || "").toUpperCase();
+    const paper = top.paper_trade_id ? " · paper" : "";
+    chip.hidden = false;
+    chip.textContent = `SR ${strike}${side ? " " + side : ""} ${tier}${paper}`;
+    chip.title = "StrikeSR idea (fade of a stored cash level, paper only). Click to jump to the ladder.";
+    if (!chip.dataset.jumpWired) {
+      // One click from the GO strip to the Strike S/R card, no tab hunting.
+      chip.dataset.jumpWired = "1";
+      chip.style.cursor = "pointer";
+      chip.setAttribute("role", "button");
+      chip.tabIndex = 0;
+      const jump = () => {
+        const card = document.getElementById("strike-sr-card");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+      chip.addEventListener("click", jump);
+      chip.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          jump();
+        }
+      });
+    }
+  }
+
+  function paintStrikeSrLadder(ladder, spot) {
+    const el = document.getElementById("strike-sr-ladder");
+    if (!el) return;
+    const items = Array.isArray(ladder && ladder.items) ? ladder.items : [];
+    if (!items.length) {
+      el.innerHTML = `<div class="structural-map-empty">No stored levels or POCs yet.</div>`;
+      return;
+    }
+    const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const fmt = (n) => Math.round(Number(n) || 0).toLocaleString("en-IN");
+    const nxtUp = ladder.next_above && Number(ladder.next_above.price);
+    const nxtDn = ladder.next_below && Number(ladder.next_below.price);
+    const chaseT = ladder.chase && ladder.chase.target && Number(ladder.chase.target.price);
+    const isPoc = (it) => it.type === "TPO_POC" || it.type === "VPOC";
+    const rowHtml = (it) => {
+      const st = String(it.status || "active");
+      const price = Number(it.price);
+      const isFvg = it.type === "FVG";
+      const glyph = isFvg ? "▭" : isPoc(it) ? "◆" : "▬";
+      const pending = st === "active" && !!it.pending_run_ts;
+      const badge = st === "swept" ? "SWEPT" : st === "run" ? "RUN" : st === "developing" ? "DEV"
+        : st === "filled" ? "FILLED" : pending ? "RUN?" : "";
+      const isNext = !isFvg && st === "active" && (price === nxtUp || price === nxtDn);
+      const isChase = !isFvg && st === "active" && chaseT === price;
+      const priceTxt = isFvg
+        ? `${fmt(it.zone_low)}–${fmt(it.zone_high)}`
+        : fmt(price);
+      const steps = it.distance_steps != null
+        ? `${it.distance_steps > 0 ? "+" : ""}${Number(it.distance_steps).toFixed(1)} st` : "";
+      const cls = [
+        "sr-ladder-row",
+        `st-${esc(st)}`,
+        isFvg ? "is-fvg" : isPoc(it) ? "is-poc" : "is-sr",
+        isNext ? "is-next" : "",
+        isChase ? "is-chase" : "",
+      ].filter(Boolean).join(" ");
+      let tipText = "";
+      if (isFvg) tipText = "15m fair value gap. Map zone: FILLED when a 15m bar trades into it. Not a target.";
+      if (isPoc(it) && it.basis != null) tipText = `cash-basis; futures basis ${Number(it.basis).toFixed(1)}`;
+      if (!isPoc(it) && Array.isArray(it.reject_times) && it.reject_times.length) {
+        const pb = Number(it.max_pullback_steps || 0);
+        tipText = `rejects ${it.reject_times.join(" · ")}${pb >= 2 ? ` · pullback ${pb.toFixed(1)} steps` : ""}`;
+      }
+      const tip = tipText ? ` title="${esc(tipText)}"` : "";
+      return `<div class="${cls}"${tip}>
+        <span class="sr-ladder-glyph">${glyph}</span>
+        <span class="sr-ladder-price">${priceTxt}</span>
+        <span class="sr-ladder-label">${esc(it.label)}${!isPoc(it) && it.session_date ? ` · ${esc(String(it.session_date).slice(5))}` : ""}</span>
+        ${badge ? `<span class="sr-ladder-badge b-${pending ? "pending" : esc(st)}"${pending ? ` title="Possible RUN since ${esc(String(it.pending_run_ts).slice(11, 16))} — wick through, close inside one strike. Confirmed by a 15m close one strike beyond; a close back = SWEPT."` : ""}>${badge}</span>` : ""}
+        ${isChase ? `<span class="sr-ladder-badge b-chase">CHASE ${esc(ladder.chase.direction)}</span>` : (isNext ? `<span class="sr-ladder-badge b-next">NEXT</span>` : "")}
+        <span class="sr-ladder-dist">${steps}</span>
+      </div>`;
+    };
+    const spotRow = Number(spot) > 0
+      ? { __spot: true, price: Number(spot) } : null;
+    const rows = [];
+    let placed = !spotRow;
+    items.forEach((it) => {
+      if (!placed && Number(it.price) < spotRow.price) {
+        rows.push(`<div class="sr-ladder-spot"><span>▶ spot ${fmt(spotRow.price)}</span></div>`);
+        placed = true;
+      }
+      rows.push(rowHtml(it));
+    });
+    if (!placed) rows.push(`<div class="sr-ladder-spot"><span>▶ spot ${fmt(spotRow.price)}</span></div>`);
+    const chase = ladder.chase;
+    const line = chase
+      ? `<div class="sr-ladder-chase">After ${esc(chase.because)}: next unmitigated level ${esc(String(chase.direction).toLowerCase())} → ${
+        chase.target ? `${fmt(chase.target.price)} (${esc(chase.target.label)}, ${Math.abs(Number(chase.target.distance_steps)).toFixed(1)} strikes)` : "none stored"}</div>`
+      : `<div class="sr-ladder-chase">Next unmitigated: ${
+        ladder.next_above ? `above ${fmt(ladder.next_above.price)} (${esc(ladder.next_above.label)})` : "above —"} · ${
+        ladder.next_below ? `below ${fmt(ladder.next_below.price)} (${esc(ladder.next_below.label)})` : "below —"}</div>`;
+    el.innerHTML = `<div class="strike-sr-label">Chase ladder · ACTIVE until swept/run</div>${rows.join("")}${line}
+      <div class="sr-ladder-note">${esc(ladder.rule || "")}</div>`;
+  }
+
   function paintStrikeSr(payload) {
     const spotEl = document.getElementById("strike-sr-spot");
     const resEl = document.getElementById("strike-sr-resistances");
@@ -4219,6 +4334,9 @@
     const autoEl = document.getElementById("strike-sr-auto-paper");
     if (!resEl || !supEl) return;
     const sr = payload || {};
+    state.lastStrikeSr = sr;
+    paintGoSrChip(sr);
+    paintStrikeSrLadder(sr.ladder, Number(sr.spot));
     const spot = Number(sr.spot);
     if (spotEl) {
       spotEl.textContent = spot > 0 ? `Spot ${Math.round(spot).toLocaleString("en-IN")}` : "Spot —";
@@ -4252,25 +4370,46 @@
       return `<div class="strike-sr-row">
         <span class="sr-strike">${Math.round(Number(lv.strike) || 0)}</span>
         <span class="sr-tier ${tierClass(lv.tier)}">${lv.tier || "PROMOTE"}</span>
-        <span class="sr-meta">${lv.side || ""}×${n} ${times}${pbTxt}</span>
+        <span class="sr-meta">${lv.side || ""}×${n} ${times}${pbTxt}${lv.carried ? ` · from ${String(lv.session_date || "").slice(5)}` : ""}</span>
         <span class="sr-dist">${distTxt}</span>
       </div>`;
     };
     const ideaHtml = (idea) => {
+      const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+      const fmtInr = (n) => `₹${Math.round(Number(n) || 0).toLocaleString("en-IN")}`;
+      const fmtPx = (n) => `₹${(Number(n) || 0).toFixed(1)}`;
+      const fmtLvl = (n) => Math.round(Number(n) || 0).toLocaleString("en-IN");
       const strike = Math.round(Number(idea.opt_strike) || 0);
-      const side = String(idea.opt_type || "");
+      const optType = String(idea.opt_type || "").toUpperCase();
+      const lot = Number(idea.lot_size) || 0;
       const entry = Number(idea.option_entry) || 0;
-      const tgt = Math.round(Number(idea.spot_target) || 0);
-      const inval = Math.round(Number(idea.spot_invalidation) || 0);
-      const sl = Number(idea.option_sl) || 0;
-      const maxLoss = Number(idea.max_loss_inr) || 0;
+      const tgtPx = Number(idea.option_target) || 0;
+      const slPx = Number(idea.option_sl) || 0;
+      const spotTgt = Number(idea.spot_target) || 0;
+      const inval = Number(idea.spot_invalidation) || 0;
+      const risk = Number(idea.max_loss_inr) || 0;
+      const isPut = optType === "PE";
+      const invalRule = isPut ? "5m close above" : "5m close below";
+      const fadeSide = idea.sr_side === "R" ? "resistance" : "support";
+      const gainTxt = lot && tgtPx > entry ? ` (+${fmtInr((tgtPx - entry) * lot)}/lot)` : "";
+      const lossTxt = lot && slPx < entry ? ` (−${fmtInr((entry - slPx) * lot)}/lot)` : "";
       const paper = idea.paper_trade_id
-        ? `<span class="sr-idea-paper">${idea.paper_trade_id}</span>`
-        : `<button type="button" class="btn-ghost strike-sr-confirm-paper" data-idea-id="${idea.idea_id}">Paper</button>`;
-      return `<div class="strike-sr-idea">
-        <span class="sr-idea-contract">${strike}${side} · ${idea.tier || ""}</span>
-        <span class="sr-idea-levels">fade ${idea.sr_side || ""} · entry ₹${entry.toFixed(1)} · tgt ${tgt} · inval ${inval} · SL ₹${sl.toFixed(1)} · max ₹${Math.round(maxLoss)}</span>
-        <span class="sr-idea-actions">${paper}</span>
+        ? `<span class="sr-idea-paper">Paper ${esc(idea.paper_trade_id)}</span>`
+        : `<button type="button" class="btn-ghost strike-sr-confirm-paper" data-idea-id="${esc(idea.idea_id)}">Paper</button>`;
+      return `<div class="strike-sr-rec">
+        <div class="sr-rec-head">
+          <span class="sr-rec-title">Buy ${strike} ${esc(optType)}</span>
+          <span class="sr-rec-sub">fade ${esc(fadeSide)} ${fmtLvl(idea.sr_strike)} · ${esc(idea.tier || "")}${lot ? ` · lot ${lot}` : ""}</span>
+          ${paper}
+        </div>
+        <dl class="sr-rec-grid">
+          <div><dt title="Premium at the first mint; frozen for the study">Entry</dt><dd>${fmtPx(entry)}</dd></div>
+          <div><dt>Target</dt><dd>${fmtPx(tgtPx)}${gainTxt}<span class="sr-rec-aux">spot ${fmtLvl(spotTgt)} (2 strikes)</span></dd></div>
+          <div><dt>Stop loss</dt><dd>${fmtPx(slPx)}${lossTxt}</dd></div>
+          <div><dt>Invalidate</dt><dd>${invalRule} ${fmtLvl(inval)} (spot, 1 strike against)</dd></div>
+        </dl>
+        <div class="sr-rec-risk">Premium at risk: ${fmtInr(risk)}${lot ? ` for ${lot} qty` : ""}</div>
       </div>`;
     };
     const resistances = Array.isArray(sr.resistances) ? sr.resistances : [];
@@ -4283,32 +4422,30 @@
     supEl.innerHTML = supports.length
       ? `<div class="strike-sr-label">Supports (below)</div>${supports.map(rowHtml).join("")}`
       : `<div class="structural-map-empty">No active support rejects.</div>`;
-    if (ideasEl) {
-      ideasEl.innerHTML = ideas.length
-        ? `<div class="strike-sr-label">Fade ideas</div>${ideas.map(ideaHtml).join("")}`
-        : `<div class="structural-map-empty">No near-spot fade idea yet.</div>`;
-      ideasEl.querySelectorAll(".strike-sr-confirm-paper").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const id = btn.getAttribute("data-idea-id");
-          if (!id) return;
-          btn.disabled = true;
-          try {
-            const r = await fetch(`/api/strike-sr/ideas/${encodeURIComponent(id)}/confirm-paper`, { method: "POST" });
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            const idea = await r.json();
-            showToast(`Paper ${idea.paper_trade_id || id}`, "📄");
-            const next = Array.isArray(sr.ideas) ? sr.ideas.slice() : [];
-            const ix = next.findIndex((x) => String(x.idea_id) === String(id));
-            if (ix >= 0) next[ix] = { ...next[ix], ...idea };
-            else next.unshift(idea);
-            paintStrikeSr({ ...sr, ideas: next });
-          } catch (err) {
-            showToast(`Paper failed: ${err.message || err}`, "⚠️");
-            btn.disabled = false;
-          }
-        });
+    ideasEl.innerHTML = ideas.length
+        ? `<div class="strike-sr-label">Recommendation (paper)</div>${ideas.map(ideaHtml).join("")}`
+        : `<div class="structural-map-empty">No fade recommendation: spot is not within 1.5 strikes of a stored level.</div>`;
+    ideasEl.querySelectorAll(".strike-sr-confirm-paper").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-idea-id");
+        if (!id) return;
+        btn.disabled = true;
+        try {
+          const r = await fetch(`/api/strike-sr/ideas/${encodeURIComponent(id)}/confirm-paper`, { method: "POST" });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const idea = await r.json();
+          showToast(`Paper ${idea.paper_trade_id || id}`, "📄");
+          const next = Array.isArray(sr.ideas) ? sr.ideas.slice() : [];
+          const ix = next.findIndex((x) => String(x.idea_id) === String(id));
+          if (ix >= 0) next[ix] = { ...next[ix], ...idea };
+          else next.unshift(idea);
+          paintStrikeSr({ ...sr, ideas: next });
+        } catch (err) {
+          showToast(`Paper failed: ${err.message || err}`, "⚠️");
+          btn.disabled = false;
+        }
       });
-    }
+    });
     if (effEl) {
       const e = sr.efficiency || {};
       const closed = Number(e.closed) || 0;
@@ -4622,6 +4759,7 @@
         ctx.lot_size ? `lot ${ctx.lot_size}` : null,
       ].filter(Boolean).join(" · ");
     }
+    paintGoSrChip(state.lastStrikeSr || null);
 
     const legs = decision.contracts || [];
     const strikeLine = legs.length
