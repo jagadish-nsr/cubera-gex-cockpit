@@ -903,28 +903,33 @@ def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
     return res
 
 
+def _stamped_today(as_of: Any) -> bool:
+    """True only for a parseable timestamp stamped on today's IST date."""
+    from datetime import datetime, timedelta, timezone
+    text = str(as_of or "")
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+    return len(text) >= 10 and text[:10] == today
+
+
 def _substitute_chain_spot(symbol: str) -> tuple[float | None, str | None]:
     """A live index spot for a chain whose own underlying price is missing or <= 0.
 
     The fresh WS tick first (memory, <= ``STALE_AFTER_S`` old), then the live
-    ``/marketfeed/quote`` for the same index. A quote stamped on another day is refused.
+    ``/marketfeed/quote`` for the same index. A price stamped on another day, or
+    carrying no stamp at all, is refused: the store's write time says when the tick
+    was cached, not when it traded.
     Returns ``(None, None)`` when neither is usable, so the caller fails loud."""
     try:
         from app import spot_ticker
         tick = spot_ticker.latest(symbol.upper()) or {}
         ltp = _num(tick.get("ltp"))
-        if ltp is not None and ltp > 0:
+        if ltp is not None and ltp > 0 and _stamped_today(tick.get("as_of")):
             return ltp, "ws_tick"
     except Exception:  # noqa: BLE001 - ingest runs without the WS store
         pass
     quote = fetch_index_ohlc(symbol, skip_cache=True) or {}
     ltp = _num(quote.get("ltp"))
-    as_of = str(quote.get("as_of") or "")
-    if ltp is None or ltp <= 0:
-        return None, None
-    from datetime import datetime, timedelta, timezone
-    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
-    if as_of and as_of[:10] != today:
+    if ltp is None or ltp <= 0 or not _stamped_today(quote.get("as_of")):
         return None, None
     return ltp, "index_quote"
 
