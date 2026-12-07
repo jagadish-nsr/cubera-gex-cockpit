@@ -1105,3 +1105,37 @@ def test_writer_catalyst_from_high_shock_risk_level():
     assert d.state == "HOLD"
     assert "high_shock_catalyst" in d.hard_blocks
     assert d.context.get("catalyst_clear") is False
+
+
+def test_trend_day_desk_fade_veto_on_map_ok_buyer(monkeypatch):
+    """4-Dec: STRUCTURE/VOL/ICEBERG on MAP_OK + strong CVD must soft-veto auto-stage."""
+    from analytics.go_desk import trend_day_desk_fade_veto
+
+    rec = {
+        "thesis_outcome": "MAP_OK",
+        "closing_cvd": 300668.0,
+        "orderflow_bias": "Institutional Net Buyers (+)",
+    }
+    monkeypatch.setattr(
+        "data.pre_post_market.get_persisted_auction_record",
+        lambda symbol, trade_date=None: rec,
+    )
+    assert trend_day_desk_fade_veto("BANKNIFTY", "STRUCTURE") == "trend_day_map_ok_buyer"
+    assert trend_day_desk_fade_veto("BANKNIFTY", "VOL_DISPERSION") == "trend_day_map_ok_buyer"
+    assert trend_day_desk_fade_veto("BANKNIFTY", "ICEBERG_FADE") == "trend_day_map_ok_buyer"
+    assert trend_day_desk_fade_veto("BANKNIFTY", "CONTINUATION_BULL") is None
+    assert trend_day_desk_fade_veto("BANKNIFTY", "StrikeSR") is None
+
+
+def test_trend_day_desk_fade_veto_skips_without_buyer_tape(monkeypatch):
+    from analytics.go_desk import trend_day_desk_fade_veto
+
+    monkeypatch.setattr(
+        "data.pre_post_market.get_persisted_auction_record",
+        lambda symbol, trade_date=None: {
+            "thesis_outcome": "MAP_OK",
+            "closing_cvd": 10.0,
+            "orderflow_bias": "Mixed",
+        },
+    )
+    assert trend_day_desk_fade_veto("BANKNIFTY", "STRUCTURE") is None

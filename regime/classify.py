@@ -57,6 +57,67 @@ class RegimeView:
     hedge_pressure_strike: float | None = None
 
 
+def book_flip_conflict(regime: str, in_positive_zone: bool | None) -> bool:
+    """Aggregate call−put sign disagrees with which side of the flip spot is on.
+
+    ``in_positive_zone`` is ``spot >= flip``; None (no flip) cannot be tested and
+    returns False, same as the zone-undetermined note in ``classify``.
+    """
+    if in_positive_zone is None:
+        return False
+    if regime == "POSITIVE" and not in_positive_zone:
+        return True
+    if regime == "NEGATIVE" and in_positive_zone:
+        return True
+    return False
+
+
+def gex_dex_conflict(regime: str, total_net_dex: float | None) -> bool:
+    """GEX regime and net DEX signs disagree under ``short_call_short_put``.
+
+    Call-heavy books tend to carry negative short-call DEX; put-heavy books
+    positive short-put DEX. The opposite pairing is a de-size flag, not a call.
+    """
+    if total_net_dex is None or total_net_dex == 0:
+        return False
+    if regime == "POSITIVE" and total_net_dex > 0:
+        return True
+    if regime == "NEGATIVE" and total_net_dex < 0:
+        return True
+    return False
+
+
+def conflict_flags(levels, spot: float | None = None) -> tuple[bool, bool]:
+    """``(book_flip_conflict, gex_dex_conflict)`` for a Levels-like object.
+
+    Same rules as ``classify``, so a lane that gates on this agrees with the
+    cockpit and CLI. ``spot`` overrides ``levels.spot`` when a lane prices off a
+    different live print. Missing regime/flip/spot cannot be tested and return
+    False for that flag, they are never read as a conflict or as clear by guess.
+    """
+    if levels is None:
+        return False, False
+    regime = getattr(levels, "regime", None)
+    if regime not in ("POSITIVE", "NEGATIVE"):
+        return False, False
+    try:
+        flip = getattr(levels, "flip", None)
+        flip_f = float(flip) if flip is not None else None
+        raw_spot = spot if spot is not None else getattr(levels, "spot", None)
+        spot_f = float(raw_spot) if raw_spot is not None else None
+    except (TypeError, ValueError):
+        flip_f = spot_f = None
+    in_pos = None
+    if flip_f is not None and flip_f > 0 and spot_f is not None and spot_f > 0:
+        in_pos = spot_f >= flip_f
+    dex_raw = getattr(levels, "total_net_dex", None)
+    try:
+        dex = float(dex_raw) if dex_raw is not None else None
+    except (TypeError, ValueError):
+        dex = None
+    return book_flip_conflict(regime, in_pos), gex_dex_conflict(regime, dex)
+
+
 def classify(
     spot: float,
     call_wall: float,
@@ -102,12 +163,7 @@ def classify(
         put_role = "put concentration"
 
     # --- conflict: aggregate regime sign vs local flip zone ----------------
-    conflict = False
-    if in_pos is not None:
-        if regime == "POSITIVE" and not in_pos:
-            conflict = True
-        elif regime == "NEGATIVE" and in_pos:
-            conflict = True
+    conflict = book_flip_conflict(regime, in_pos)
     if conflict:
         notes.append(
             f"CONFLICT: aggregate book {regime} disagrees with spot-vs-balance "
@@ -117,12 +173,7 @@ def classify(
     # --- GEX vs DEX inventory conflict (de-size; not a direction call) -----
     # Call-heavy gamma books tend to carry negative short-call DEX; put-heavy
     # books tend to carry positive short-put DEX. Opposite pairing → caution.
-    dex_conflict = False
-    if total_net_dex is not None and total_net_dex != 0 and regime in ("POSITIVE", "NEGATIVE"):
-        if regime == "POSITIVE" and total_net_dex > 0:
-            dex_conflict = True
-        elif regime == "NEGATIVE" and total_net_dex < 0:
-            dex_conflict = True
+    dex_conflict = gex_dex_conflict(regime, total_net_dex)
     if dex_conflict:
         notes.append(
             "CONFLICT: GEX regime and net DEX signs disagree under short_call_short_put "

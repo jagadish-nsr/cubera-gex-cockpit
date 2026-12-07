@@ -95,6 +95,30 @@ GATES: tuple[HardGate, ...] = (
         owner="target_engine.runner.run_target_engine",
     ),
     HardGate(
+        name="go_book_conflict_cap",
+        refuse_reason="book_flip_conflict / gex_dex_conflict: FIRE capped to SCOUT",
+        required_context=("regime", "flip", "spot"),
+        owner="analytics.go_desk.apply_book_conflict_cap (directional, structure, writer)",
+    ),
+    HardGate(
+        name="ideas_book_conflict_desize",
+        refuse_reason="book_flip_conflict / gex_dex_conflict: idea risk de-sized",
+        required_context=("regime", "flip", "spot"),
+        owner="analytics.trade_ideas.generate_trade_recommendations (BOOK_CONFLICT_SIZE_MULT)",
+    ),
+    HardGate(
+        name="go_spot_gap_cap",
+        refuse_reason="quote_chain_gap / chain_spot_missing: FIRE capped to SCOUT",
+        required_context=("chain_spot", "quote_spot"),
+        owner="analytics.go_desk.apply_spot_gap_cap (directional, structure, writer)",
+    ),
+    HardGate(
+        name="ideas_spot_gap_desize",
+        refuse_reason="QUOTE/CHAIN GAP / CHAIN SPOT MISSING: idea risk de-sized",
+        required_context=("chain_spot", "quote_spot"),
+        owner="web_server._rec_publisher_loop → trade_ideas.SPOT_GAP_SIZE_MULT",
+    ),
+    HardGate(
         name="blast_equal_walls",
         refuse_reason="pin_geometry",  # soft-flag, not a hard refuse
         required_context=("call_wall", "put_wall"),
@@ -186,6 +210,31 @@ def assert_blast_flags_equal_walls(source: str) -> None:
         raise AssertionError(
             "gammablast missing equal-walls soft-flag wiring: " + ", ".join(missing)
         )
+
+
+def assert_book_conflict_wired(source: str, *, needle: str) -> None:
+    """Static guard: a money lane must call the shared conflict de-size.
+
+    ``needle`` is ``apply_book_conflict_cap`` for the GO builders and
+    ``conflict_flags`` for Trade Ideas. Book/flip and GEX↔DEX conflict used to live
+    only in regime/classify and the CLI, so a conflicted book could still FIRE.
+    """
+    if needle not in source:
+        raise AssertionError(
+            f"money lane missing book-conflict de-size wiring: expected {needle!r}"
+        )
+
+
+def assert_spot_gap_wired(source: str, *, needle: str) -> None:
+    """Static guard: a money lane must act on the quote-vs-chain spot check.
+
+    ``needle`` is ``apply_spot_gap_cap`` for the GO builders, ``spot_gap`` for Trade Ideas,
+    ``spot_gap_check`` for the publisher and ``spot_gap=spot_gap`` for the GO compose.
+    Walls and flip are measured at the chain print; without this a stale chain priced off
+    a live quote could still FIRE.
+    """
+    if needle not in source:
+        raise AssertionError(f"money lane missing spot-gap wiring: expected {needle!r}")
 
 
 def assert_tab_banner_sources(cockpit_js: str) -> None:

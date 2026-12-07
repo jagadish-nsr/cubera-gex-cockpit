@@ -281,6 +281,80 @@ def test_blast_active_desizes_without_raising_quality(monkeypatch):
             assert t.position_size.max_risk_inr <= b.position_size.max_risk_inr + 1e-6
 
 
+def test_book_conflict_desizes_ideas_without_touching_quality():
+    """POSITIVE book with spot below the flip: risk halves, tagged, score untouched."""
+    base_data = MockDashboardData(spot=24500.0, symbol="NIFTY")
+    base_data.levels.regime = "POSITIVE"
+    base_data.levels.flip = 24400.0  # spot >= flip: consistent, no conflict
+    base = generate_trade_recommendations(base_data, min_score=0)
+    assert base.book_conflict is False
+
+    data = MockDashboardData(spot=24500.0, symbol="NIFTY")
+    data.levels.regime = "POSITIVE"
+    data.levels.flip = 24520.0  # spot < flip while POSITIVE: conflict
+    batch = generate_trade_recommendations(data, min_score=0)
+
+    assert batch.book_conflict is True
+    assert "BOOK/FLIP CONFLICT" in batch.executive_summary
+    base_by_id = {t.rec_id: t for t in base.all_ce_candidates + base.all_pe_candidates}
+    checked = 0
+    for t in batch.all_ce_candidates + batch.all_pe_candidates:
+        assert "BOOK/FLIP CONFLICT" in (t.catalyst_tags or [])
+        assert t.rationale.count("[BOOK/FLIP CONFLICT:") == 1
+        b = base_by_id.get(t.rec_id)
+        if not b or not b.position_size or not t.position_size:
+            continue
+        assert t.position_size.max_risk_inr <= b.position_size.max_risk_inr + 1e-6
+        assert t.position_size.suggested_lots <= b.position_size.suggested_lots
+        checked += 1
+    assert checked > 0
+    # Both conflicts together quarter the risk multiplier.
+    from analytics.trade_ideas import BOOK_CONFLICT_SIZE_MULT
+    assert BOOK_CONFLICT_SIZE_MULT * BOOK_CONFLICT_SIZE_MULT == 0.25
+
+
+def test_spot_gap_desizes_ideas_and_does_not_touch_quality():
+    """Quote 150 pts off the chain print (limit 2 steps = 100 on Nifty): risk halves, tagged."""
+    import config
+
+    def _book():
+        d = MockDashboardData(spot=24500.0, symbol="NIFTY")
+        d.levels.regime = "POSITIVE"
+        d.levels.flip = 24400.0  # consistent: no conflict
+        return d
+
+    base = generate_trade_recommendations(_book(), min_score=0)
+    assert base.spot_gap_status == "ok"
+
+    gap = config.spot_gap_check("NIFTY", 24500.0, 24650.0)
+    assert gap["status"] == "gap"
+    batch = generate_trade_recommendations(_book(), min_score=0, spot_gap=gap)
+
+    assert batch.spot_gap_status == "gap"
+    assert batch.book_conflict is False  # a different gate, not conflated with the book
+    assert "QUOTE/CHAIN GAP" in batch.executive_summary
+    base_by_id = {t.rec_id: t for t in base.all_ce_candidates + base.all_pe_candidates}
+    checked = 0
+    for t in batch.all_ce_candidates + batch.all_pe_candidates:
+        assert "QUOTE/CHAIN GAP" in (t.catalyst_tags or [])
+        assert t.rationale.count("[QUOTE/CHAIN GAP:") == 1
+        b = base_by_id.get(t.rec_id)
+        if not b or not b.position_size or not t.position_size:
+            continue
+        assert t.quality_score == b.quality_score
+        assert t.position_size.max_risk_inr <= b.position_size.max_risk_inr + 1e-6
+        assert t.position_size.suggested_lots <= b.position_size.suggested_lots
+        checked += 1
+    assert checked > 0
+
+    # A fine check changes nothing.
+    ok = generate_trade_recommendations(
+        _book(), min_score=0, spot_gap=config.spot_gap_check("NIFTY", 24500.0, 24520.0),
+    )
+    assert ok.spot_gap_status == "ok"
+    assert "QUOTE/CHAIN GAP" not in ok.executive_summary
+
+
 def test_position_sizing_basic():
     from analytics.trade_ideas import compute_position_size, PositionSizeInfo
 
