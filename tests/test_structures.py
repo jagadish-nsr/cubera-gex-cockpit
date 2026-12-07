@@ -60,11 +60,46 @@ def test_mid_and_none_wait_no_legs():
 def test_expiry_day_notes():
     L = _Levels(spot=23800, call_wall=24000, put_wall=23600)
     cs = suggest_structure(L, "calm", lot_size=65, is_expiry_day=True)
-    assert "PIN" in cs.expiry_note and "BLAST" in cs.expiry_note
+    # Calm bucket is a vol context with the blast tail named, not a pin forecast.
+    assert "calmer forward volatility" in cs.expiry_note and "BLAST" in cs.expiry_note
+    assert "base case" not in cs.expiry_note
     csn = suggest_structure(L, "wild", lot_size=65, is_expiry_day=True)
     assert "BLAST" in csn.expiry_note
     # Not expiry day -> no note.
     assert suggest_structure(L, "calm", lot_size=65, is_expiry_day=False).expiry_note == ""
+
+
+def test_no_pin_forecast_language_in_any_expiry_note():
+    """CLAUDE.md: |GEX| rank is vol context, not a pin call. Only 'not a pin' may appear."""
+    import re
+
+    from structures.suggest import _expiry_note
+
+    pin = re.compile(r"\bpin(?:s|ned|ning)?\b", re.IGNORECASE)
+    notes = [
+        _expiry_note(regime, adj)
+        for regime in ("calm", "mid", "wild", None)
+        for adj in (None, {}, {"active": True}, {"coiling": True})
+    ]
+    assert len(set(notes)) >= 4  # every branch was actually reached
+    for note in notes:
+        stripped = re.sub(r"not a pin( forecast)?", "", note, flags=re.IGNORECASE)
+        assert not pin.search(stripped), f"pin language in expiry note: {note}"
+
+
+def test_sentinel_condor_confirmation_does_not_call_a_pin():
+    from types import SimpleNamespace
+
+    from structures.suggest import suggest_structures
+
+    L = _Levels(spot=23800, call_wall=24000, put_wall=23600)
+    sig = SimpleNamespace(type="ABSORPTION_BULL", score=80, rvol_tod=1.4)
+    cands = suggest_structures(L, "calm", lot_size=65, sentinel_signals=[sig])
+    condors = [c for c in cands if "condor" in c.name.lower()]
+    assert condors
+    for c in condors:
+        assert "Confirmed by Sentinel" in c.rationale
+        assert "pinning" not in c.rationale.lower()
 
 
 def test_expiry_blast_active_overrides_note_and_keeps_shorts_off_magnet():

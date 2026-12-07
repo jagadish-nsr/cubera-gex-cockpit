@@ -20,7 +20,7 @@ class CandidateStructure:
     rationale: str = ""
     risk_note: str = ""
     exit_by: str = ""
-    expiry_note: str = ""   # set on expiry day (pin vs gamma-blast context)
+    expiry_note: str = ""   # set on expiry day (vol context and blast location, never a pin call)
     illustrative: bool = True
     pricing: dict | None = None  # credit / BEs / payoff note when premiums are available
 
@@ -134,7 +134,7 @@ def suggest_structures(
                 elif "put" in cs.name.lower() and "BULL" in sig_name:
                     cs.rationale += f" [⚡ Confirmed by Sentinel: {sig_name} at Support (Score: {score}, RVol: {rvol:.1f}×)]"
                 elif "condor" in cs.name.lower() and ("ABSORPTION" in sig_name or "EXHAUSTION" in sig_name):
-                    cs.rationale += f" [⚡ Confirmed by Sentinel: {sig_name} Pinning (Score: {score})]"
+                    cs.rationale += f" [⚡ Confirmed by Sentinel: {sig_name} inside the range (Score: {score})]"
 
     return candidates
 
@@ -155,15 +155,16 @@ def _expiry_note(vol_regime, blast_adj: dict | None = None) -> str:
             "Nearness is a map, not a coil that must break. Mild de-size. Do not sell the magnet."
         )
     if vol_regime == "calm":
-        return ("EXPIRY DAY: HIGH gamma concentration. A PIN toward the crowded strikes is the "
-                "historical base case for this bucket, and a late break can become a GAMMA BLAST. "
-                "The blast is the tail. Do not sell the magnet.")
+        return ("EXPIRY DAY: HIGH gamma concentration. In the research sample this bucket had "
+                "calmer forward volatility. That is a vol context, not a pin forecast, and a late "
+                "break through a gamma strike can still become a GAMMA BLAST. "
+                "Do not sell the magnet.")
     if vol_regime == "wild":
         return ("EXPIRY DAY + LOW gamma concentration -> GAMMA-BLAST risk: moves can widen in "
                 "the last hour. Buying beyond the concentration is a low-probability lottery "
                 "(theta crush is brutal) — tiny size only, if at all.")
-    return ("EXPIRY DAY: mixed gamma concentration — both a PIN and a BLAST are possible. "
-            "Wait.")
+    return ("EXPIRY DAY: mixed gamma concentration. The volatility context is unclear, "
+            "so there is no read either way. Wait.")
 
 
 def _beyond(wall: float, step: int, side: int) -> int:
