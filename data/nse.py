@@ -110,7 +110,7 @@ def parse_nse_option_chain(payload: dict) -> tuple[list[dict], float]:
         or payload.get("underlyingValue")
     )
     if spot is None:
-        raise ValueError("NSE payload missing underlyingValue (spot)")
+        raise ValueError("Chain payload missing underlyingValue (spot)")
 
     def _mid(side: dict) -> float | None:
         # v3 uses buyPrice1/sellPrice1; the old endpoint used bidprice/askPrice.

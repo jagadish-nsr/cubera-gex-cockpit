@@ -777,6 +777,9 @@ def _to_nse_rows(dhan_json: dict, expiry_iso: str, lot_size: int = 1) -> tuple[l
     spot = next((data[k] for k in _SPOT_KEYS if data.get(k) is not None), None)
     if not oc or spot is None:
         raise ValueError(f"Dhan chain missing oc/spot (keys={sorted(data)[:12]}) — shape mismatch")
+    spot = _num(spot)
+    if spot is None or spot <= 0:
+        spot = None          # a non-positive underlying last_price is a bad tick, not a spot
     exp = _ddmmyyyy(expiry_iso)
     rows: list[dict] = []
     for strike_key, cell in oc.items():
@@ -810,7 +813,7 @@ def _to_nse_rows(dhan_json: dict, expiry_iso: str, lot_size: int = 1) -> tuple[l
                 "expiryDate": exp,
                 nse_side: side_payload,
             })
-    return rows, float(spot)
+    return rows, spot
 
 
 def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
@@ -867,9 +870,30 @@ def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
             raise
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{e}: {type(ex).__name__} {str(ex)[:120]}")
-    if not merged or spot is None:
+    if not merged:
         raise RuntimeError(f"Dhan chain produced no data. errors: {errors or 'empty'}")
-    res = {"records": {"data": merged, "underlyingValue": spot}}
+    spot_source = "dhan_chain"
+    if spot is None:
+        spot, spot_source = _substitute_chain_spot(symbol)
+        if spot is None:
+            raise RuntimeError(
+                f"Dhan {symbol.upper()} chain spot missing or <= 0 and no fresh index quote "
+                f"to substitute. errors: {errors or 'none'}"
+            )
+        try:
+            from app.obs import event
+            event(
+                "dhan.chain_spot_substituted",
+                level="WARNING",
+                ok=False,
+                workflow=f"chain.{symbol.upper()}",
+                symbol=symbol.upper(),
+                spot=spot,
+                spot_source=spot_source,
+            )
+        except Exception:
+            pass
+    res = {"records": {"data": merged, "underlyingValue": spot, "spotSource": spot_source}}
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         with open(cache_file, "w") as f:
@@ -877,6 +901,32 @@ def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
     except Exception:
         pass
     return res
+
+
+def _substitute_chain_spot(symbol: str) -> tuple[float | None, str | None]:
+    """A live index spot for a chain whose own underlying price is missing or <= 0.
+
+    The fresh WS tick first (memory, <= ``STALE_AFTER_S`` old), then the live
+    ``/marketfeed/quote`` for the same index. A quote stamped on another day is refused.
+    Returns ``(None, None)`` when neither is usable, so the caller fails loud."""
+    try:
+        from app import spot_ticker
+        tick = spot_ticker.latest(symbol.upper()) or {}
+        ltp = _num(tick.get("ltp"))
+        if ltp is not None and ltp > 0:
+            return ltp, "ws_tick"
+    except Exception:  # noqa: BLE001 - ingest runs without the WS store
+        pass
+    quote = fetch_index_ohlc(symbol, skip_cache=True) or {}
+    ltp = _num(quote.get("ltp"))
+    as_of = str(quote.get("as_of") or "")
+    if ltp is None or ltp <= 0:
+        return None, None
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+    if as_of and as_of[:10] != today:
+        return None, None
+    return ltp, "index_quote"
 
 
 def _window_expiries(symbol: str, max_expiries: int | None, force_live: bool = False) -> list[str]:
