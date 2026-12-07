@@ -99,7 +99,11 @@ def _mitigation_bars(sym: str, today_15m: list[OhlcBar]) -> list[OhlcBar]:
         log.debug("strike_sr history bars failed", exc_info=True)
     for b in today_15m:
         merged[b.start_ts] = b
-    return sorted(merged.values(), key=lambda x: x.start_ts)
+    # Pre-open (09:00-09:14) and post-close buckets are not continuous trading: they must
+    # never sweep, run or fill anything. The first bar that can mitigate is 09:15.
+    from analytics.level_ledger import session_bars
+
+    return sorted(session_bars(list(merged.values())), key=lambda x: x.start_ts)
 
 
 def _apply_fvgs(sym: str, b15: list[OhlcBar], fill_bars: list[OhlcBar] | None = None) -> int:

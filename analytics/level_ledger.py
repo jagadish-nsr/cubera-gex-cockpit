@@ -40,6 +40,28 @@ _LAST_CAPTURE: dict[str, str] = {}
 
 # ── pure logic ──────────────────────────────────────────────────────────────
 
+def in_session(ts: datetime) -> bool:
+    """True when a bar starting at ``ts`` lies inside that day's cash session.
+
+    The pre-open call auction (09:00-09:14) and anything from the cash close on are not
+    continuous trading, so they must never sweep or run a level. The window comes from the
+    session calendar (regular 09:15-15:30; Muhurat per its pinned hours), never a literal.
+    """
+    from data.session_calendar import IST as _CAL_IST, clock_for
+
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=_CAL_IST)
+    ts = ts.astimezone(_CAL_IST)
+    clock = clock_for(ts.date())
+    minute = ts.hour * 60 + ts.minute
+    return clock.open_min <= minute < clock.cash_close_min
+
+
+def session_bars(bars: Sequence[Any]) -> list[Any]:
+    """Keep only bars that start inside their day's cash session (see ``in_session``)."""
+    return [b for b in bars if in_session(b.start_ts)]
+
+
 def classify_mitigation(
     price: float,
     origin: str,
@@ -60,6 +82,9 @@ def classify_mitigation(
         and the pending bar is reported as ``ts``. A later close one strike beyond confirms the
         RUN; a later close back on the origin side makes it a SWEPT.
     Returns None when nothing has happened yet.
+
+    Only bars inside the cash session count (``session_bars``): the 09:00 pre-open bucket is
+    ignored, so the first bar that can mitigate a level is the 09:15 bar.
     """
     if step <= 0:
         raise ValueError("step must be positive")
@@ -67,7 +92,7 @@ def classify_mitigation(
         raise ValueError(f"origin must be BELOW or ABOVE, got {origin!r}")
     through = price + step if origin == "BELOW" else price - step
     pending: dict[str, Any] | None = None
-    for b in sorted(bars_15m, key=lambda x: x.start_ts):
+    for b in sorted(session_bars(bars_15m), key=lambda x: x.start_ts):
         if after_ts is not None and b.start_ts <= after_ts:
             continue
         close = float(b.close)
@@ -385,10 +410,37 @@ def capture_pocs_throttled(sym: str, spot: float, tip: str) -> dict[str, Any] | 
     return capture_pocs(sym, spot)
 
 
-def apply_poc_mitigation(sym: str, bars_15m: Sequence[Any]) -> list[dict[str, Any]]:
-    """Sweep/run check on every ACTIVE POC using completed 15m bars."""
+def heal_out_of_session_poc_mitigations(sym: str) -> list[dict[str, Any]]:
+    """Reopen POCs whose swept/run stamp came from a bar outside the cash session.
+
+    Rows written before the session filter existed could be mitigated by the 09:00 pre-open
+    bucket. They go back to ACTIVE here and the normal scan re-decides them from session
+    bars only. Idempotent: a row stamped by a session bar is never touched.
+    """
     from data.journal import strike_sr_store as store
 
+    healed: list[dict[str, Any]] = []
+    for p in store.list_pocs(sym, statuses=("swept", "run")):
+        ts = _parse_iso(p.get("mitigated_ts"))
+        if ts is None or in_session(ts):
+            continue
+        store.reopen_poc(int(p["id"]))
+        healed.append(
+            {"id": p["id"], "type": p["level_type"], "price": p["price"],
+             "was": p["status"], "mitigated_ts": p.get("mitigated_ts")}
+        )
+        log.warning(
+            "strike_sr poc healed: %s %s %.2f was %s at %s (outside cash session) -> active",
+            sym, p["level_type"], float(p["price"]), p["status"], p.get("mitigated_ts"),
+        )
+    return healed
+
+
+def apply_poc_mitigation(sym: str, bars_15m: Sequence[Any]) -> list[dict[str, Any]]:
+    """Sweep/run check on every ACTIVE POC using completed 15m bars (session bars only)."""
+    from data.journal import strike_sr_store as store
+
+    heal_out_of_session_poc_mitigations(sym)
     step = float(config.strike_step_for(sym))
     events: list[dict[str, Any]] = []
     for p in store.list_pocs(sym, statuses=("active",)):
