@@ -512,3 +512,46 @@ def test_spot_leg_target_books_seen_premium_not_option_target(tmp_path, monkeypa
     closed = sr_store.get_idea(idea["idea_id"])
     assert closed["exit_price"] == 132.0
     assert closed["meta"]["target_leg"] == "spot"
+
+
+def test_missed_premium_keeps_last_real_mark_for_spot_leg_fill(tmp_path, monkeypatch):
+    """Two passes with no option price must not reset the mark to the entry premium."""
+    ideas, sr_store, prices = _ideas_env(tmp_path, monkeypatch, ltp=100.0)
+    monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
+    monkeypatch.setattr("sentinel.storage.db.list_recent_bars", lambda *a, **k: [])
+    idea = ideas.mint_idea_for_level(_bn_level(63800.0, "lower"), spot=63810.0)
+    prices["ltp"] = 120.0
+    assert ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=63900.0) == []
+    prices["ltp"] = None
+    assert ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=63910.0) == []
+    assert ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=63920.0) == []
+    row = sr_store.get_idea(idea["idea_id"])
+    assert row["current_ltp"] == 120.0 and row["pnl_pts"] == 20.0
+    assert row["current_spot"] == 63920.0
+    events = ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=64005.0)
+    assert events[0]["exit_price"] == 120.0 and events[0]["target_leg"] == "spot"
+
+
+def _late_attach_idea(tmp_path, monkeypatch, *, hh):
+    import data.journal.store as journal_store
+
+    ideas, sr_store, prices = _ideas_env(tmp_path, monkeypatch, hh=13, ltp=100.0)
+    idea = ideas.mint_idea_for_level(_bn_level(63800.0, "lower"), spot=63810.0)
+    assert idea and not idea.get("paper_trade_id")  # auto paper was off at mint
+    ideas.set_auto_paper_enabled(True)
+    monkeypatch.setattr(ideas, "_now_ist", lambda: datetime.now(IST).replace(hour=hh, minute=26 if hh == 15 else 0))
+    prices["ltp"] = 130.0
+    ideas.mint_idea_for_level(_bn_level(63800.0, "lower"), spot=63840.0)
+    return idea, [t for t in journal_store.list_open_trades("BANKNIFTY") if t.exit_by == ideas.EXIT_BY]
+
+
+def test_late_paper_attach_fills_at_the_current_premium(tmp_path, monkeypatch):
+    _, trades = _late_attach_idea(tmp_path, monkeypatch, hh=14)
+    assert len(trades) == 1
+    assert trades[0].legs[0]["ltp"] == 130.0  # not the 100.0 minted at 13:00
+    assert trades[0].entry_spot == 63840.0
+
+
+def test_late_paper_attach_refused_inside_mint_cutoff(tmp_path, monkeypatch):
+    idea, trades = _late_attach_idea(tmp_path, monkeypatch, hh=15)
+    assert trades == []

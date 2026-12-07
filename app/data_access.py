@@ -152,6 +152,9 @@ class DashboardData:
     # later be overlaid with the quote-lane LTP for display; never lose the book spot.
     chain_spot: float | None = None
     spot_source: str | None = None     # "chain" | "quote" | "snapshot"
+    # Where the chain's own spot came from: "dhan_chain" (the vendor's price) or, when
+    # the vendor sent none, "ws_tick" / "index_quote". None for non-Dhan chains.
+    chain_spot_origin: str | None = None
 
     @property
     def raw_agg(self) -> dict:
@@ -423,6 +426,7 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
     fetched_at = datetime.now(timezone.utc)
     day_ohlc = None
     source_note = None
+    chain_spot_origin = None
     proxy_vanna = None
 
     cb = get_circuit_breaker(idx.symbol)
@@ -492,6 +496,10 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
                 raise TimeoutError(f"{idx.symbol} chain was not ready within 35s")
             payload, source, day_ohlc, source_note = chain
             rows, spot = parse_nse_option_chain(payload)
+            chain_spot_origin = str((payload.get("records") or {}).get("spotSource") or "") or None
+            if chain_spot_origin in ("ws_tick", "index_quote"):
+                note = f"Chain spot substituted from {chain_spot_origin} (vendor spot missing)"
+                source_note = f"{source_note}; {note}" if source_note else note
             # Wall through gate+HTTP+JSON parse. News/sectors continue in parallel.
             network_ms = (time.monotonic() - t_start) * 1000.0
             t_compute0 = time.perf_counter()
@@ -649,6 +657,7 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
         compute_ms=round(float(compute_ms), 1),
         chain_spot=book_spot if book_spot > 0 else None,
         spot_source="chain" if book_spot > 0 else None,
+        chain_spot_origin=chain_spot_origin,
     )
     get_lkgs_manager().store(idx.symbol, bundle, fetched_at=fetched_at)
     return bundle

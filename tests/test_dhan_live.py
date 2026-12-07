@@ -125,6 +125,11 @@ def test_to_nse_rows_treats_zero_spot_as_missing():
     assert rows and spot is None
 
 
+def _ist_today() -> str:
+    from datetime import timedelta
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+
+
 def _zero_spot_chain(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     raw = _sample_chain()
@@ -143,7 +148,8 @@ def _zero_spot_chain(monkeypatch, tmp_path):
 def test_fetch_chain_substitutes_fresh_ws_spot_when_chain_spot_is_zero(monkeypatch, tmp_path):
     from app import spot_ticker
     _zero_spot_chain(monkeypatch, tmp_path)
-    monkeypatch.setattr(spot_ticker, "latest", lambda sym: {"ltp": 84164.28})
+    monkeypatch.setattr(spot_ticker, "latest",
+                        lambda sym: {"ltp": 84164.28, "as_of": f"{_ist_today()} 10:15:00"})
     monkeypatch.setattr(dhan_live, "fetch_index_ohlc",
                         lambda *a, **k: pytest.fail("quote must not be called when the tick is fresh"))
     res = dhan_live.fetch_chain("SENSEX", force_live=True)
@@ -172,6 +178,28 @@ def test_fetch_chain_refuses_prior_day_quote_and_names_dhan(monkeypatch, tmp_pat
     monkeypatch.setattr(spot_ticker, "latest", lambda sym: None)
     monkeypatch.setattr(dhan_live, "fetch_index_ohlc",
                         lambda *a, **k: {"ltp": 83796.94, "as_of": "2026-12-04 15:29:59"})
+    with pytest.raises(RuntimeError, match="Dhan SENSEX chain spot missing or <= 0"):
+        dhan_live.fetch_chain("SENSEX", force_live=True)
+
+
+@pytest.mark.parametrize("tick", [
+    {"ltp": 84000.0},                                         # no stamp
+    {"ltp": 84000.0, "as_of": "2026-12-04 15:29:59"},         # prior session seeded into the store
+])
+def test_fetch_chain_refuses_unstamped_or_prior_day_ws_tick(monkeypatch, tmp_path, tick):
+    from app import spot_ticker
+    _zero_spot_chain(monkeypatch, tmp_path)
+    monkeypatch.setattr(spot_ticker, "latest", lambda sym: tick)
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="Dhan SENSEX chain spot missing or <= 0"):
+        dhan_live.fetch_chain("SENSEX", force_live=True)
+
+
+def test_fetch_chain_refuses_unstamped_index_quote(monkeypatch, tmp_path):
+    from app import spot_ticker
+    _zero_spot_chain(monkeypatch, tmp_path)
+    monkeypatch.setattr(spot_ticker, "latest", lambda sym: None)
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc", lambda *a, **k: {"ltp": 83796.94, "as_of": None})
     with pytest.raises(RuntimeError, match="Dhan SENSEX chain spot missing or <= 0"):
         dhan_live.fetch_chain("SENSEX", force_live=True)
 

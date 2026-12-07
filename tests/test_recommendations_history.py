@@ -911,3 +911,28 @@ def test_recommendations_history_chronological_order_by_trigger_time():
         "REC_MIDDAY_TARGET",
         "REC_MORNING_ALL_DAY",
     ], f"Unexpected order: {rec_ids}"
+
+
+def test_refused_post_close_setup_leaves_no_ml_row_or_score_history():
+    from analytics.trade_ideas import _persist_recommendation_items
+
+    class _Store:
+        def __init__(self):
+            self.calls = []
+
+        def save_or_update_recommendation(self, payload):
+            self.calls.append(("save", payload["rec_id"]))
+            return "" if payload["rec_id"] == "LATE" else "2026-12-07 11:00:00"
+
+        def log_ml_features(self, feat):
+            self.calls.append(("ml", feat["sample_id"]))
+
+        def append_score_history(self, **kw):
+            self.calls.append(("hist", kw["rec_id"]))
+
+    store = _Store()
+    _persist_recommendation_items(store, [
+        ({"rec_id": "LATE"}, {"sample_id": "LATE"}, {"rec_id": "LATE"}),
+        ({"rec_id": "OK"}, {"sample_id": "OK"}, {"rec_id": "OK"}),
+    ])
+    assert store.calls == [("save", "LATE"), ("save", "OK"), ("ml", "OK"), ("hist", "OK")]

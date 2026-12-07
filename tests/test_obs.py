@@ -517,3 +517,16 @@ def test_middleware_journals_server_timing_even_without_the_contextvar(monkeypat
     status, _headers, _body = _asgi(app, "GET", "/api/cockpit-data")
     assert status == 200
     assert captured["stages"] == {"load": 40.0, "build": 2400.0}
+
+
+def test_book_fields_name_the_chain_spot_origin():
+    class Levels:
+        spot = 84164.28
+        total_net_gex = -1.0
+
+    class Book:
+        symbol = "SENSEX"
+        levels = Levels()
+        chain_spot_origin = "ws_tick"
+
+    assert book_fields(Book())["chain_spot_origin"] == "ws_tick"

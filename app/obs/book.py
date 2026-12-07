@@ -61,6 +61,7 @@ def book_fields(data) -> dict:
             "oi_timestamp": oi,
             "oi_stale": bool(getattr(levels, "oi_stale", False)),
             "spot": _num(getattr(levels, "spot", None)),
+            "chain_spot_origin": getattr(data, "chain_spot_origin", None),
             "call_wall": _num(getattr(levels, "call_wall", None)),
             "put_wall": _num(getattr(levels, "put_wall", None)),
             "flip": _num(getattr(levels, "flip", None)),
