@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 6, READY_FOR_PROMOTE 2, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 19
+Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 
 ## REGRESSION
 
@@ -90,34 +90,6 @@ Status counts: REGRESSION 6, READY_FOR_PROMOTE 2, PLANNED 7, DEFERRED 2, PROMOTE
 - Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-## READY_FOR_PROMOTE
-
-### CI-0036 [P1] SENSEX is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 2 time(s), first 2026-12-03, last 2026-12-07
-- Fingerprint: `8f34d7708fa57a6b`
-- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
-- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
-- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
-- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
-- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
-- Plan hash: `d7b0dacf2313`
-- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
-
-### CI-0037 [P2] 1 duplicate paper entries in the same second
-
-- Workflow: go_paper; category: data-truth
-- Seen 1 time(s), first 2026-12-07, last 2026-12-07
-- Fingerprint: `b6b66ef11febceb0`
-- Root cause: The 7 Dec pair is pt_20261207_130000_4CA5, a Bank Nifty 63900 put closed SPOT_INVAL, and pt_20261207_130000_8B7B, a 63800 call closed TARGET. Both are STRIKE_SR at 13:00:00. The auditor keyed only symbol, strategy, and the entry second, so two different legs counted as one duplicate.
-- Fix plan: In app/ci_agent/auditors/go_paper.py, include the leg identity (action, type, strike) in the same-second key. Rows that share a second but not the legs are not duplicates. Identical legs in the same second still are. Do not block a call and a put from opening together.
-- Test plan: tests/test_ci_agent_evaluator.py::test_go_paper_same_second_counts_the_leg_not_just_the_clock uses the 63900 put and 63800 call and expects same_second_duplicates 0. test_go_paper_same_second_same_leg_is_a_duplicate expects 1.
-- Target files: `app/ci_agent/auditors/go_paper.py`, `tests/test_ci_agent_evaluator.py`
-- Success metric: same-second paper rows counted as duplicates when the legs differ (baseline 1, expect down, min sample 1)
-- Plan hash: `e3d68af32d4c`
-- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
 
 ## PLANNED
 
@@ -221,6 +193,20 @@ Status counts: REGRESSION 6, READY_FOR_PROMOTE 2, PLANNED 7, DEFERRED 2, PROMOTE
 
 ## PROMOTED
 
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 2 time(s), first 2026-12-03, last 2026-12-07
+- Fingerprint: `8f34d7708fa57a6b`
+- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
+- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
+- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
+- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
+- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
+- Plan hash: `d7b0dacf2313`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
+
 ### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
 
 - Workflow: order_flow; category: reliability
@@ -234,6 +220,20 @@ Status counts: REGRESSION 6, READY_FOR_PROMOTE 2, PLANNED 7, DEFERRED 2, PROMOTE
 - Plan hash: `1570136ecc0f`
 - Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.207 at 2026-12-07T21:12:14+05:30
+
+### CI-0037 [P2] 1 duplicate paper entries in the same second
+
+- Workflow: go_paper; category: data-truth
+- Seen 1 time(s), first 2026-12-07, last 2026-12-07
+- Fingerprint: `b6b66ef11febceb0`
+- Root cause: The 7 Dec pair is pt_20261207_130000_4CA5, a Bank Nifty 63900 put closed SPOT_INVAL, and pt_20261207_130000_8B7B, a 63800 call closed TARGET. Both are STRIKE_SR at 13:00:00. The auditor keyed only symbol, strategy, and the entry second, so two different legs counted as one duplicate.
+- Fix plan: In app/ci_agent/auditors/go_paper.py, include the leg identity (action, type, strike) in the same-second key. Rows that share a second but not the legs are not duplicates. Identical legs in the same second still are. Do not block a call and a put from opening together.
+- Test plan: tests/test_ci_agent_evaluator.py::test_go_paper_same_second_counts_the_leg_not_just_the_clock uses the 63900 put and 63800 call and expects same_second_duplicates 0. test_go_paper_same_second_same_leg_is_a_duplicate expects 1.
+- Target files: `app/ci_agent/auditors/go_paper.py`, `tests/test_ci_agent_evaluator.py`
+- Success metric: same-second paper rows counted as duplicates when the legs differ (baseline 1, expect down, min sample 1)
+- Plan hash: `e3d68af32d4c`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
 
 ## VERIFIED
 
