@@ -291,7 +291,9 @@ def mint_idea_for_level(
     want_paper = is_auto_paper_enabled() if open_paper is None else bool(open_paper)
 
     if existing and str(existing.get("status") or "").upper() == "ACTIVE":
-        # Freeze study fill: marks + tier/meta only; optional late paper attach.
+        # Freeze study fill: marks + live meta only; optional late paper attach.
+        # ``tier`` and ``meta.reject_count`` stay as minted — a later reject must not
+        # relabel the entry (tier stats would carry look-ahead).
         curr = _resolve_option_ltp(sym, float(existing["opt_strike"]), str(existing["opt_type"]))
         entry = float(existing.get("option_entry") or 0)
         disp = float(curr) if curr and curr > 0 else float(existing.get("current_ltp") or entry)
@@ -301,7 +303,9 @@ def mint_idea_for_level(
             pt_id = _open_paper(existing, force=False)
         meta = dict(existing.get("meta") or {}) if isinstance(existing.get("meta"), dict) else {}
         if level.get("reject_count") is not None:
-            meta["reject_count"] = int(level.get("reject_count") or 0)
+            meta["reject_count_now"] = int(level.get("reject_count") or 0)
+        if level.get("tier"):
+            meta["tier_now"] = str(level.get("tier"))
         store.update_idea_outcome(
             idea_id,
             status="ACTIVE",
@@ -309,7 +313,6 @@ def mint_idea_for_level(
             current_spot=float(spot) if spot > 0 else float(existing.get("current_spot") or 0),
             pnl_pts=pnl,
             paper_trade_id=pt_id if pt_id else None,
-            tier=str(level.get("tier") or existing.get("tier") or "PROMOTE"),
             meta=meta,
         )
         refreshed = store.get_idea(idea_id) or existing
@@ -503,11 +506,17 @@ def efficiency_metrics(symbol: str | None = None, *, session_date: str | None = 
     closed_n = len(wins) + len(losses)
     net = sum(float(t.net_realized_pnl or 0) for t in rows if t.status == "CLOSED")
     by_reason: dict[str, int] = {}
+    by_tier: dict[str, dict[str, Any]] = {}
     for t in rows:
         if t.status != "CLOSED":
             continue
         r = str(t.exit_reason or "UNKNOWN")
         by_reason[r] = by_reason.get(r, 0) + 1
+        tier = str((t.entry_regime or {}).get("tier") or "UNKNOWN")
+        b = by_tier.setdefault(tier, {"n": 0, "wins": 0, "net_pnl": 0.0})
+        b["n"] += 1
+        b["wins"] += int((t.net_realized_pnl or 0) > 0)
+        b["net_pnl"] = round(b["net_pnl"] + float(t.net_realized_pnl or 0), 2)
     return {
         "strategy": "STRIKE_SR",
         "exit_by": EXIT_BY,
@@ -521,5 +530,6 @@ def efficiency_metrics(symbol: str | None = None, *, session_date: str | None = 
         "net_pnl": round(net, 2),
         "avg_pnl": round(net / closed_n, 2) if closed_n else None,
         "by_exit_reason": by_reason,
+        "by_entry_tier": by_tier,
         "auto_paper": is_auto_paper_enabled(),
     }

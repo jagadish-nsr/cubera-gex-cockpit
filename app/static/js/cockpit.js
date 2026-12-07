@@ -4393,6 +4393,8 @@
       const isPut = optType === "PE";
       const invalRule = isPut ? "5m close above" : "5m close below";
       const fadeSide = idea.sr_side === "R" ? "resistance" : "support";
+      const tierNow = (idea.meta && idea.meta.tier_now) || "";
+      const tierTxt = `${idea.tier || ""}${tierNow && tierNow !== idea.tier ? ` at entry (now ${tierNow})` : ""}`;
       const gainTxt = lot && tgtPx > entry ? ` (+${fmtInr((tgtPx - entry) * lot)}/lot)` : "";
       const lossTxt = lot && slPx < entry ? ` (−${fmtInr((entry - slPx) * lot)}/lot)` : "";
       const paper = idea.paper_trade_id
@@ -4401,7 +4403,7 @@
       return `<div class="strike-sr-rec">
         <div class="sr-rec-head">
           <span class="sr-rec-title">Buy ${strike} ${esc(optType)}</span>
-          <span class="sr-rec-sub">fade ${esc(fadeSide)} ${fmtLvl(idea.sr_strike)} · ${esc(idea.tier || "")}${lot ? ` · lot ${lot}` : ""}</span>
+          <span class="sr-rec-sub">fade ${esc(fadeSide)} ${fmtLvl(idea.sr_strike)} · ${esc(tierTxt)}${lot ? ` · lot ${lot}` : ""}</span>
           ${paper}
         </div>
         <dl class="sr-rec-grid">

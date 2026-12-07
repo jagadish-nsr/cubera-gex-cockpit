@@ -329,8 +329,11 @@ def test_active_idea_freezes_entry_on_remint(tmp_path, monkeypatch):
     assert second.get("paper_trade_id") == paper_id
     assert second["current_ltp"] == 55.0
     assert second["pnl_pts"] == 15.0
-    assert second["tier"] == "GOLD+"
-    assert (second.get("meta") or {}).get("reject_count") == 4
+    assert second["tier"] == "GOLD"
+    meta = second.get("meta") or {}
+    assert meta.get("reject_count") == 3
+    assert meta.get("tier_now") == "GOLD+"
+    assert meta.get("reject_count_now") == 4
 
 
 def test_upsert_idea_conflict_keeps_frozen_fill(tmp_path, monkeypatch):
@@ -378,7 +381,7 @@ def test_upsert_idea_conflict_keeps_frozen_fill(tmp_path, monkeypatch):
     assert got["option_entry"] == 40.0
     assert got["spot_target"] == 25700.0
     assert got["spot_invalidation"] == 25850.0
-    assert got["tier"] == "GOLD"
+    assert got["tier"] == "PROMOTE"
     assert got["current_ltp"] == 45.0
     assert (got.get("meta") or {}).get("reject_count") == 3
 
