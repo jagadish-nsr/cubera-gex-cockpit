@@ -298,6 +298,30 @@ def test_go_paper_flags_sub_rupee_buy_late_entry_and_orphans(prod):
     assert any("earlier days are still open" in t and s == "P1" for t, s in sev.items())
 
 
+def test_go_paper_same_second_counts_the_leg_not_just_the_clock(prod):
+    """7 Dec 13:00:00 Bank Nifty: a 63900 put and a 63800 call are two trades."""
+    pe = json.dumps([{"action": "BUY", "type": "PE", "strike": 63900, "ltp": 946.0}])
+    ce = json.dumps([{"action": "BUY", "type": "CE", "strike": 63800, "ltp": 1266.35}])
+    _paper_db(prod, [
+        ("pe", "BANKNIFTY", "STRIKE_SR", "CLOSED", f"{DAY}T13:00:00+05:30", None, pe, -946.0, -10.0, "SPOT_INVAL"),
+        ("ce", "BANKNIFTY", "STRIKE_SR", "CLOSED", f"{DAY}T13:00:00+05:30", None, ce, -1266.35, 20.0, "TARGET"),
+    ])
+    r = go_paper.audit(ctx_for(prod))
+    assert r.metrics["same_second_duplicates"] == 0
+    assert not any("duplicate" in f.title for f in r.findings)
+
+
+def test_go_paper_same_second_same_leg_is_a_duplicate(prod):
+    same = json.dumps([{"action": "BUY", "type": "PE", "strike": 63900, "ltp": 900.0}])
+    _paper_db(prod, [
+        ("a", "BANKNIFTY", "STRIKE_SR", "CLOSED", f"{DAY}T13:00:00+05:30", None, same, -900.0, -10.0, "SPOT_INVAL"),
+        ("b", "BANKNIFTY", "STRIKE_SR", "CLOSED", f"{DAY}T13:00:00+05:30", None, same, -900.0, -5.0, "TARGET"),
+    ])
+    r = go_paper.audit(ctx_for(prod))
+    assert r.metrics["same_second_duplicates"] == 1
+    assert any("duplicate" in f.title for f in r.findings)
+
+
 def _commentary_db(prod, rows):
     conn = sqlite3.connect(prod / "data/journal/commentary.db")
     conn.execute("CREATE TABLE commentary_entries (entry_id TEXT, ts TEXT, symbol TEXT, phase TEXT, headline TEXT, "

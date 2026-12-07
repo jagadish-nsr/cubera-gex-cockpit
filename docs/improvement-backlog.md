@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
+Status counts: REGRESSION 6, READY_FOR_PROMOTE 2, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 19
 
 ## REGRESSION
 
@@ -38,7 +38,7 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0019 [P2] Burst of slow HTTP responses
 
 - Workflow: topology; category: live-PERFORMANCE
-- Seen 4 time(s), first 2026-11-30, last 2026-12-03
+- Seen 5 time(s), first 2026-11-30, last 2026-12-04
 - Fingerprint: `211ae4683a799215`
 - Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
 - Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
@@ -48,6 +48,20 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Plan hash: `35b5b1f91447`
 - Approved by admin at 2026-12-02T21:50:26+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.191 at 2026-12-02T22:47:54+05:30
+
+### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
+
+- Workflow: order_flow; category: live-DATA_TRUTH
+- Seen 2 time(s), first 2026-12-01, last 2026-12-07
+- Fingerprint: `d8bed0f1710f3203`
+- Root cause: on_tick held the non-reentrant feed lock and called _schedule_gap_resync, which takes the same lock. A completed bar whose tip was at least 3 minutes behind froze the ingest thread with no error, so the 1m tape stopped.
+- Fix plan: on_tick records that a resync is needed and calls _schedule_gap_resync only after the lock block exits. The lock stays a plain Lock.
+- Test plan: tests/test_sentinel_live_gap_resync_lock.py sends a 14:08 Nifty tick against a 14:04 bar and asserts the resync runs once with the lock free.
+- Target files: `sentinel/feed/live.py`
+- Success metric: sessions where the sentinel 1m tape stops before the close (baseline 1, expect down, min sample 1)
+- Plan hash: `ed21d31a4826`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
 
 ### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
 
@@ -66,7 +80,7 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 4 time(s), first 2026-11-27, last 2026-12-03
+- Seen 6 time(s), first 2026-11-27, last 2026-12-07
 - Fingerprint: `0d8ffd4625bb2349`
 - Root cause: A degraded chain was written with stale left false, so one bad row was not flagged.
 - Fix plan: A degraded chain marks the tape row stale. Already on dev; this promote ships it.
@@ -77,12 +91,40 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
+## READY_FOR_PROMOTE
+
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 2 time(s), first 2026-12-03, last 2026-12-07
+- Fingerprint: `8f34d7708fa57a6b`
+- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
+- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
+- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
+- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
+- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
+- Plan hash: `d7b0dacf2313`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+
+### CI-0037 [P2] 1 duplicate paper entries in the same second
+
+- Workflow: go_paper; category: data-truth
+- Seen 1 time(s), first 2026-12-07, last 2026-12-07
+- Fingerprint: `b6b66ef11febceb0`
+- Root cause: The 7 Dec pair is pt_20261207_130000_4CA5, a Bank Nifty 63900 put closed SPOT_INVAL, and pt_20261207_130000_8B7B, a 63800 call closed TARGET. Both are STRIKE_SR at 13:00:00. The auditor keyed only symbol, strategy, and the entry second, so two different legs counted as one duplicate.
+- Fix plan: In app/ci_agent/auditors/go_paper.py, include the leg identity (action, type, strike) in the same-second key. Rows that share a second but not the legs are not duplicates. Identical legs in the same second still are. Do not block a call and a put from opening together.
+- Test plan: tests/test_ci_agent_evaluator.py::test_go_paper_same_second_counts_the_leg_not_just_the_clock uses the 63900 put and 63800 call and expects same_second_duplicates 0. test_go_paper_same_second_same_leg_is_a_duplicate expects 1.
+- Target files: `app/ci_agent/auditors/go_paper.py`, `tests/test_ci_agent_evaluator.py`
+- Success metric: same-second paper rows counted as duplicates when the legs differ (baseline 1, expect down, min sample 1)
+- Plan hash: `e3d68af32d4c`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+
 ## PLANNED
 
 ### CI-0030 [P0] Readiness is false during the session
 
 - Workflow: topology; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Seen 2 time(s), first 2026-12-01, last 2026-12-07
 - Fingerprint: `e155f59e3eeec777`
 - Root cause: E1 shows readiness was false in the session with degrade_mode FEED_DOWN. The only reason recorded is feed_age_5639s, and the incident ran from 09:18:11 to 15:39:00 over 172 monitor ticks with 1 flap. That reason is not ws_disconnected, so the socket still looked connected but had delivered no tick for about 94 minutes. This is inferred from the reason string and the code, not observed directly. In `app/readiness.py`, `_feed_probe` and `_feed_probe_from_heartbeat` correctly flag the feed as not ok once the tick age passes FEED_STALE_S. That is the intended fail-loud behaviour, so the readiness probe is not the bug. The bug is that nothing recovers a silent socket. In `app/ws_spot_feed.py`, `request_reconnect` is only called from the token-refresh path in `data/dhan.py`. There is no watchdog for a connected socket that has stopped ticking while the market is open. A silent feed therefore stays down until something else resets it (E1 status_at_eval RESOLVED). One thing I could not determine is whether the 5639s age was a real Dhan outage or the WS thread being wedged. The evidence has only this single reason sample, with no per-tick feed ages.
 - Fix plan: Add a small stale-feed watchdog and leave the readiness thresholds and logic unchanged, so degraded data is never hidden. (1) In `app/ws_spot_feed.py`, add `reconnect_if_silent(now=None, *, silence_s=60.0, cooldown_s=120.0)`. When `config.is_market_open()` is true, `ws_connected` is true, and the age of `last_tick_epoch` exceeds `silence_s`, it calls `request_reconnect('stale_feed')`. It never reconnects more than once per `cooldown_s`, and it records the last attempt time and a reconnect counter in `_STATUS`. Choose `silence_s` above FEED_STALE_S (30s) so a brief gap does not cause reconnect churn. (2) Call it from `write_beat` in `app/ingest_heartbeat.py`, which already runs every beat in the process that owns the socket. Wrap the call in try/except so the heartbeat cannot fail because of it. (3) Add the reconnect count and last reconnect time to `get_status()` so the recovery is visible. If a reconnect does not restore ticks, readiness stays false with feed_age_*; the watchdog never marks the feed live. No order path is touched.
@@ -94,7 +136,7 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0020 [P1] Readiness SLO breached: 154/361 minutes not ready (42.7%)
 
 - Workflow: topology; category: slo
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Seen 2 time(s), first 2026-12-01, last 2026-12-07
 - Fingerprint: `c71ad535f1da7ec3`
 - Root cause: E1 shows 154 of 361 session minutes not ready (burn 42.66%). Every one of those minutes is in mode FEED_DOWN (modes: FEED_DOWN 154, OK 207). degraded_but_ready is 0, so the readiness gate refused to call the system live during all 154 minutes, which is the correct fail-loud behavior. The SLO breach therefore reports a real market-data feed outage and not a defect in the SLO accounting. E1 does not show whether this was one continuous outage or many short ones, and it does not show why the feed went down. The cause is upstream of app/slo_monitor.py (feed or ingest), and no file I can name contains it. Within slo_monitor.py, the only gap I can verify from the source is that record_readiness_minute keeps a running streak but never records when an outage episode began or how many distinct episodes occurred. Operators therefore cannot tell one 154-minute outage from dozens of flaps. They also cannot tell whether the NOT_READY_STREAK_CRIT=3 alert fired once or repeatedly. I cannot honestly claim a code fix inside this file removes the outage.
 - Fix plan: Make no change to readiness semantics, thresholds, or the ready/not-ready decision. Degraded data must never be relabelled as ready, and the SLO target must not be loosened. Make one small diagnostic addition in record_readiness_minute. Track module-level state for the current outage episode (episode start minute key, episode count for the session date, and longest streak), all guarded by the existing _lock and cleared in reset_for_tests. Include the new fields (not_ready_since, episodes, longest_streak) in the slo.readiness.minute event and in the returned dict. Also add the degrade_mode string to the returned dict, since it is currently only logged. A follow-up backlog item should target the feed or ingest layer once the episode data shows whether the outage was continuous or flapping. This item does not claim to fix the feed.
@@ -106,7 +148,7 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0021 [P1] Chains were degraded for 154/361 in-window minutes
 
 - Workflow: topology; category: reliability
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Seen 2 time(s), first 2026-12-01, last 2026-12-07
 - Fingerprint: `a2cfed048582572e`
 - Root cause: The finding's title points at the wrong component. E1 records one mode for all 154 bad minutes: FEED_DOWN 154, OK 207, degraded_but_ready 0, and no CHAIN_DEGRADED minutes. In app/readiness.py, _resolve_degrade_mode returns FEED_DOWN as soon as the spot WebSocket probe (_feed_probe or _feed_probe_from_heartbeat) reports ok=False, and it checks this before looking at chain freshness. So every one of the 154 not-ready minutes in E1 was a dead or non-live spot tick feed, not a degraded option chain. Neither app/live_fetcher.py nor data/dhan_live.py decides this mode, so a change in either would not move E1. E1 also cannot tell us why the feed was down, because the readiness minute stores only the mode. Reading the code shows part of the reason: when the socket is connected and the last tick is fresh but is_live is False, both probe paths return ok=False with an empty reason. readiness then records the generic 'feed_not_live', and the WebSocket error carried on the probe never reaches the reasons list. The outage was real, but the system did not record its cause, which goes against the fail-loud invariant.
 - Fix plan: 1) Re-route CI-0021 to the spot-feed workflow instead of chains, since E1 shows no chain-degraded minutes. Do not touch the chain fetcher or the Dhan rate gate for this item. 2) Make the smallest code change in app/readiness.py so a FEED_DOWN minute always names its cause. In both _feed_probe and _feed_probe_from_heartbeat, when ok is False and no reason was set, use 'feed_not_live'; if ws_error is non-empty, append it, truncated to about 80 characters, as ':<ws_error>'. In build_readiness, put that reason string into reasons unchanged. Do not change any threshold, the order of degrade modes, or the ready/not-ready decision. Being not ready while the feed is down stays exactly as it is. The only change is that the not-ready minute now carries a cause the next session evaluation can attribute (disconnected, no ticks, stale age, or connected but not live). The fix for the feed itself is planned once one session of attributed reasons exists.
@@ -139,22 +181,10 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Success metric: LIVE|readiness.feed-silence monitor ticks per session (E1 ticks while the incident is open) (baseline 176, expect down, min sample 3)
 - Plan hash: `c81e20b47961`
 
-### CI-0036 [P1] SENSEX is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-03, last 2026-12-03
-- Fingerprint: `8f34d7708fa57a6b`
-- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
-- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
-- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
-- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
-- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
-- Plan hash: `d7b0dacf2313`
-
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 3 time(s), first 2026-11-30, last 2026-12-03
+- Seen 4 time(s), first 2026-11-30, last 2026-12-04
 - Fingerprint: `aa6907e4c79ac70d`
 - Root cause: E1 shows one stale row on the BANKNIFTY tape. The session has 46 of 76 expected rows, and the largest gap between rows is 17 minutes. In scripts/log_timeseries.py, capture_once() sets row['stale'] from three sources: OI staleness, a degraded chain, and the spot-vs-parity check in annotate_spot_check(). It then writes the row and returns a log line. That line does not say the row is stale or why. _note_capture() emits the same 'timeseries.appended' event for a stale row as for a clean one. The only visible tag is '[published book]', which does not mean stale. So the flag lands in the CSV, but the operator and obs stream get no warning and no cause (stale chain, degraded feed, or stuck spot). The cause of this particular row cannot be determined from E1 alone. The flag itself is correct and should not be suppressed. The problem is that it is silent at capture time, and that silence is the defect I can fix from this file. The 17-minute gap and the 46/76 row count are a separate coverage problem. E1 does not show that they are related to the stale row.
 - Fix plan: In capture_once() in scripts/log_timeseries.py, when row['stale'] is truthy, add a '  [STALE: <reasons>]' tag to the returned log line. Build the reasons from what the function already has in hand: the spot_stale flag on strike_rows[0], getattr(data, 'is_degraded', False), getattr(levels, 'oi_stale', False), and from_published. In _note_capture(), when the message contains '[STALE', emit a WARNING 'timeseries.stale' event with ok=False and workflow='timeseries', next to the existing event. Keep writing the row with stale=1 exactly as now. Do not drop, repair, or relabel it, and do not change the GEX convention or any lot size.
@@ -166,7 +196,7 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0018 [P3] SENSEX tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 4 time(s), first 2026-11-30, last 2026-12-03
+- Seen 5 time(s), first 2026-11-30, last 2026-12-04
 - Fingerprint: `1e5529fb58663605`
 - Root cause: E1 shows 1 stale row out of 45 captured on SENSEX. The flag itself is correct. It comes from build_row, where stale is oi_stale or is_degraded, and from the strike-level spot_stale check that capture_once ORs into row['stale']. The problem is that the capture path never says why the row is stale. The log line printed by capture_once, the 'timeseries.appended' event from _note_capture, and the published-book fallback all carry the same text for a stale row as for a clean one. The only trace is the stale CSV column. So the cause of the one stale row (OI staleness, degraded chain, stuck chain spot, or a reused published pickle up to 180s old) cannot be told from the evidence. E1 gives no reason and no per-row detail. E1 also shows a coverage gap: 45 rows against 76 expected, a max gap of 14 min, and a last row at 15:27. That gap is a separate issue and is not explained by the stale flag. This item is a visibility defect in the capture path, not wrong data. Stale data is already flagged in the CSV, but it is not announced loudly or attributed to a cause when it is captured.
 - Fix plan: Change only scripts/log_timeseries.py, and leave the flag logic untouched. Do not suppress, drop, or relabel any stale row. In capture_once, work out the reasons for a stale row from existing fields: levels.oi_stale, data.is_degraded, strike_rows[0].get('spot_stale'), and from_published. Then (1) add a visible 'STALE(<reasons>)' tag to the returned log line, in the same place as the existing published_tag, so a stale row is never printed like a live one. (2) Have _note_capture emit a WARNING 'timeseries.stale' event with the symbol and the reason list when the returned row or line is stale. Keep the 'skipped' and 'appended' events as they are. Reasons are plain strings, with no substring matching on symbol names. No change to the lot sizes, the GEX sign model, or the CSV schema.
@@ -191,19 +221,19 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 
 ## PROMOTED
 
-### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
+### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
 
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `15bc424756d8756f`
-- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
-- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
-- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
-- Target files: `sentinel/feed/live.py`
-- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
-- Plan hash: `2a935cf9132a`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+- Workflow: order_flow; category: reliability
+- Seen 6 time(s), first 2026-11-26, last 2026-12-07
+- Fingerprint: `89562c25104b18c5`
+- Root cause: On 7 Dec, prod v5.3.204 logged tick_age 0-1s, trailing_gap 1-2m, and internal_gap 2m, then scheduled a SENSEX-FUT resync 38 times. A live tip was reset for a 2-minute hole inside the window. The tape still reached 15:30.
+- Fix plan: When ticks are fresh, the aggregator is live, and the trailing gap is under 8 minutes, an internal hole under 8 minutes does not schedule a resync. Silence, a missing aggregator, or a stuck tip still resyncs. This rule is the one in sentinel/feed/live.py on v5.3.207. The new test locks the 7 Dec numbers.
+- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole puts a live SENSEX-FUT aggregator, a fresh tick, trailing gap 1, and internal gap 2, and asserts no resync. It fails if a 2-minute hole resets a live tip.
+- Target files: `sentinel/feed/live.py`, `tests/test_sentinel.py`
+- Success metric: SENSEX-FUT silence resyncs in one session (baseline 38, expect down, min sample 1)
+- Plan hash: `1570136ecc0f`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.207 at 2026-12-07T21:12:14+05:30
 
 ## VERIFIED
 
@@ -305,6 +335,20 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
+### CI-0023 [P1] NIFTY-FUT has 290 of 376 in-session 1m bars (last 14:04)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-01, last 2026-12-01
+- Fingerprint: `15bc424756d8756f`
+- Root cause: E1 shows the NIFTY-FUT tape is contiguous from 09:15 to 14:04 (290 bars, max_gap_min 1) and then stops. So the shortfall against the 376 expected bars is a trailing stop, not scattered holes. The code has a self-deadlock that fits this pattern, although E1 alone cannot prove it. In `LiveSentinelManager.on_tick`, the whole completed-bar path runs inside `with _LOCK:`, and `_LOCK` is a non-reentrant `threading.Lock`. Inside that block, when `trailing_1m_gap_minutes(...) >= _GAP_RESYNC_MINUTES`, it calls `self._schedule_gap_resync(...)`. That method starts with `with _LOCK:` on the same thread, so it blocks forever while still holding `_LOCK`. This can happen when ticks resume after a pause of about 3 minutes or more, because the stale bar is emitted with a late `tick_dt`. After that, every later `on_tick` blocks on `_LOCK`. `_poll_silent_instruments` also blocks on its `with _LOCK:`, and `sync_live_session(force=True)` cannot claim its slot. The watchdog that exists to heal this exact case is frozen by the same lock. There is no error or log line, so the tape just stops. This breaks the 'fail loud, not silent' rule, and the cockpit would show a stale tape as if it were current.
+- Fix plan: In `sentinel/feed/live.py::on_tick`, never call `_schedule_gap_resync` while holding `_LOCK`. Set a local `resync_needed = False` before the `with _LOCK:` block. In the gap-watchdog `try`, keep computing `gap` and logging the warning, but only set `resync_needed = True`. After the `with _LOCK:` block exits, call `self._schedule_gap_resync(instrument_id, symbol)` if the flag is set. Do not switch `_LOCK` to an RLock, because `sync_live_session` depends on it being a plain lock. Do not change thresholds, cooldowns, lot-size logic or anything else.
+- Test plan: Add a test in the existing sentinel feed tests, for example `tests/test_sentinel_live_gap_resync_lock.py`. Build a fresh `LiveSentinelManager`. Put a stub aggregator in `_aggregators['NIFTY-FUT']` whose `add_tick` returns a completed 1m Bar for 14:04 and whose `check_micro_burst` returns None. Monkeypatch these in `sentinel.feed.live`: `save_bar` (no-op), `list_recent_bars` (returns bars ending 14:04), `list_recent_signals` (returns `[]`), `_normalize_tick_time` (returns 14:08 IST, so the trailing gap is at least 3), and `_arm_recommendations_if_needed` (no-op). Replace `_schedule_gap_resync` with a spy that records `live._LOCK.locked()` at call time. Call `on_tick({'ltp': 24000.0, 'ltt': None}, 'NIFTY')`. Assert the spy was called once and `_LOCK.locked()` was False at that moment. Before the fix the spy sees the lock held, so the test fails. After the fix it passes. A spy is used instead of the real method so the failing case cannot hang the test run. Optionally add a second test that runs the real `_schedule_gap_resync` with `threading.Thread` and `sync_live_session` stubbed. Run `on_tick` in a worker thread, `join(timeout=5)`, and assert the thread is not alive.
+- Target files: `sentinel/feed/live.py`
+- Success metric: order_flow NIFTY-FUT in-session 1m bar completeness (bars / expected in-session bars) per session evaluation (baseline 0.771, expect up, min sample 3)
+- Plan hash: `2a935cf9132a`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
+
 ### CI-0025 [P1] 483 recommendation cycles refused for a missing VWAP after the open
 
 - Workflow: recommendations; category: availability
@@ -346,20 +390,6 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Plan hash: `ae79808f241a`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
-
-### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
-
-- Workflow: order_flow; category: reliability
-- Seen 4 time(s), first 2026-11-26, last 2026-12-01
-- Fingerprint: `89562c25104b18c5`
-- Root cause: The silence poll treated an older hole inside the window as a live gap while ticks were fresh, so SENSEX-FUT was resynced over and over.
-- Fix plan: Resync only when the latest 1-minute bar is stale, or when ticks themselves go quiet. Already on dev; this promote ships it.
-- Test plan: sentinel/feed/live.py trailing_1m_gap_minutes; a fresh tick with an older hole does not schedule a resync.
-- Target files: `sentinel/feed/live.py`
-- Success metric: SENSEX-FUT silence resyncs in one session (baseline 20, expect down, min sample 1)
-- Plan hash: `f0227f680476`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0011 [P2] 4 paper entries were opened at or after 15:30
 
@@ -444,20 +474,6 @@ Status counts: REGRESSION 5, PLANNED 8, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Plan hash: `c24dfb3a0e1f`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
-
-- Workflow: order_flow; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `d8bed0f1710f3203`
-- Root cause: on_tick held the non-reentrant feed lock and called _schedule_gap_resync, which takes the same lock. A completed bar whose tip was at least 3 minutes behind froze the ingest thread with no error, so the 1m tape stopped.
-- Fix plan: on_tick records that a resync is needed and calls _schedule_gap_resync only after the lock block exits. The lock stays a plain Lock.
-- Test plan: tests/test_sentinel_live_gap_resync_lock.py sends a 14:08 Nifty tick against a 14:04 bar and asserts the resync runs once with the lock free.
-- Target files: `sentinel/feed/live.py`
-- Success metric: sessions where the sentinel 1m tape stops before the close (baseline 1, expect down, min sample 1)
-- Plan hash: `ed21d31a4826`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
 
 ### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
 

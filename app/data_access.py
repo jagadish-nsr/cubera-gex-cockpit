@@ -201,21 +201,36 @@ def _live_greeks(contracts, spot: float, lot: float) -> dict:
         return out
 
 
+def _exact_index_symbol(idx) -> str:
+    """Symbol from ``config.get_index``. Exact key, so BANKNIFTY is not NIFTY."""
+    try:
+        return config.get_index(getattr(idx, "symbol", None)).symbol
+    except (ValueError, AttributeError):
+        return ""
+
+
 def _fetch_live_chain(idx, live_source: str | None, max_expiries: int | None = None,
                       force_live: bool = False):
     """Pull the LIVE chain as an NSE-shaped payload, honouring the Dhan-primary / NSE-backup
     policy (config.LIVE_SOURCE). Returns (payload, source, day_ohlc, note). Dhan failures (expired
     24h token, un-subscribed Data API, network, or a shape mismatch that makes the adapter raise)
-    fall back to the NSE scrape — a stale token degrades the feed, never breaks the dashboard."""
+    fall back to the NSE scrape — a stale token degrades the feed, never breaks the dashboard.
+
+    SENSEX has no NSE scrape. A non-yield Dhan miss is retried once. A second miss raises
+    the Dhan error and does not serve a synthetic book (7 Dec: a single miss became a
+    last-known-good book). ``DhanChainYield`` is not retried.
+    """
     from data.nse import fetch_chain as nse_fetch
     pref = (live_source or config.LIVE_SOURCE or "auto").lower()
     note = None
+    sensex = _exact_index_symbol(idx) == "SENSEX"
     if pref in ("dhan", "auto"):
         from data.dhan import token_status
         has_token = bool(token_status().get("present"))
         if has_token:
-            try:
-                from data import dhan_live
+            from data import dhan_live
+
+            def _once():
                 payload = dhan_live.fetch_chain(
                     idx.symbol, max_expiries=max_expiries, force_live=force_live,
                 )
@@ -235,16 +250,31 @@ def _fetch_live_chain(idx, live_source: str | None, max_expiries: int | None = N
                         ohlc = _ws_ohlc if (_ws_ohlc and _ws_age < _stale) else dhan_live.fetch_index_ohlc(idx.symbol)
                 except Exception:  # noqa: BLE001
                     ohlc = dhan_live.fetch_index_ohlc(idx.symbol, skip_cache=force_live)
+                return payload, ohlc
+
+            try:
+                payload, ohlc = _once()
                 return payload, "dhan", ohlc, None
             except dhan_live.DhanChainYield:
                 # Prod ingest owns the quota; an NSE scrape here would be a second, different book.
                 raise
             except Exception as e:  # noqa: BLE001 - fall back to NSE, flagged
+                if sensex:
+                    try:
+                        payload, ohlc = _once()
+                        return payload, "dhan", ohlc, None
+                    except dhan_live.DhanChainYield:
+                        raise
+                    except Exception as retry_exc:
+                        raise RuntimeError(
+                            "No live SENSEX chain "
+                            f"({type(retry_exc).__name__}: {str(retry_exc)[:120]})"
+                        ) from retry_exc
                 note = f"Dhan unavailable ({type(e).__name__}: {str(e)[:120]}) — using NSE."
         else:
             note = "No Dhan token — using NSE. Paste a token to enable the Dhan feed."
 
-    if idx.symbol == "SENSEX" and pref != "nse":
+    if sensex and pref != "nse":
         raise RuntimeError(
             "No live SENSEX chain. This process does not substitute a synthetic book."
         )

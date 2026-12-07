@@ -20,6 +20,22 @@ LATE_ENTRY_MIN = CLOSE_MIN  # no new entry at or after 15:30
 OPEN_STATUSES = ("OPEN", "STAGED", "PENDING")
 
 
+def _leg_key(text: str) -> tuple:
+    """Identity of the booked legs. Strike and side, not the premium."""
+    rows = []
+    for leg in _legs(text):
+        try:
+            strike = float(leg.get("strike") or 0)
+        except (TypeError, ValueError):
+            strike = 0.0
+        rows.append((
+            str(leg.get("action") or "").upper(),
+            str(leg.get("type") or "").upper(),
+            strike,
+        ))
+    return tuple(sorted(rows))
+
+
 def _legs(text: str) -> list:
     try:
         out = json.loads(text or "[]")
@@ -80,7 +96,9 @@ def audit(ctx: AuditContext) -> AuditResult:
             ltp = leg.get("ltp")
             if str(leg.get("action", "")).upper() == "BUY" and isinstance(ltp, (int, float)) and ltp < MIN_BUY_PREMIUM:
                 cheap.append({"id": x["trade_id"], "ltp": ltp, "strike": leg.get("strike")})
-        dup[(x["symbol"], x["strategy_type"], x["entry_ts"][:19])] += 1
+        # Same second is not a duplicate when the legs differ. 7 Dec: a Bank Nifty
+        # 63900 put and a 63800 call both opened at 13:00:00 and both were real fills.
+        dup[(x["symbol"], x["strategy_type"], x["entry_ts"][:19], _leg_key(x["legs_json"]))] += 1
     dups = {f"{k[0]}|{k[1]}|{k[2]}": n for k, n in dup.items() if n > 1}
     r.metrics.update({"late_entries": len(late), "sub_rupee_buys": len(cheap), "same_second_duplicates": len(dups)})
     if late:

@@ -220,6 +220,74 @@ def test_fetch_chain_falls_through_to_source_selection(monkeypatch):
     assert source == "dhan" and note is None and ohlc == {"high": 2, "low": 1}
 
 
+def test_sensex_retries_one_dhan_miss_and_does_not_scrape_nse(monkeypatch):
+    """7 Dec: one failed Sensex pull became a last-known-good book."""
+    import app.data_access as da
+
+    class _Idx:
+        symbol = "SENSEX"
+        has_weekly = True
+
+    calls = {"n": 0}
+
+    def _chain(sym, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("dhan timed out")
+        return {"records": {"data": [{"strike": 83000}], "underlyingValue": 83600.0}}
+
+    monkeypatch.setattr("app.spot_ticker._STORE", {})
+    monkeypatch.setattr(dhan_live, "fetch_chain", _chain)
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc", lambda sym, **k: {"high": 2, "low": 1})
+    monkeypatch.setattr("data.dhan.token_status", lambda: {"present": True})
+    monkeypatch.setattr(
+        "data.nse.fetch_chain",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("NSE scrape")),
+    )
+    payload, source, _ohlc, note = da._fetch_live_chain(_Idx(), "dhan", max_expiries=1, force_live=True)
+    assert calls["n"] == 2
+    assert source == "dhan" and note is None
+    assert payload["records"]["underlyingValue"] == 83600.0
+
+
+def test_sensex_second_dhan_miss_names_the_error_and_skips_nse(monkeypatch):
+    import app.data_access as da
+
+    class _Idx:
+        symbol = "SENSEX"
+
+    monkeypatch.setattr("app.spot_ticker._STORE", {})
+    monkeypatch.setattr(dhan_live, "fetch_chain", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("gate closed")))
+    monkeypatch.setattr(dhan_live, "fetch_index_ohlc", lambda *a, **k: None)
+    monkeypatch.setattr("data.dhan.token_status", lambda: {"present": True})
+    monkeypatch.setattr(
+        "data.nse.fetch_chain",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("NSE scrape")),
+    )
+    with pytest.raises(RuntimeError, match="gate closed") as exc:
+        da._fetch_live_chain(_Idx(), "auto")
+    assert isinstance(exc.value.__cause__, TimeoutError)
+
+
+def test_sensex_chain_yield_is_not_retried(monkeypatch):
+    import app.data_access as da
+
+    class _Idx:
+        symbol = "SENSEX"
+
+    calls = {"n": 0}
+
+    def _chain(*_a, **_k):
+        calls["n"] += 1
+        raise dhan_live.DhanChainYield("owned")
+
+    monkeypatch.setattr(dhan_live, "fetch_chain", _chain)
+    monkeypatch.setattr("data.dhan.token_status", lambda: {"present": True})
+    with pytest.raises(dhan_live.DhanChainYield):
+        da._fetch_live_chain(_Idx(), "dhan")
+    assert calls["n"] == 1
+
+
 def test_jwt_exp_and_token_status(monkeypatch):
     exp = int(datetime.now(timezone.utc).timestamp()) + 3600
     payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).rstrip(b"=").decode()
