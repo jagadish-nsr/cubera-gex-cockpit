@@ -5958,16 +5958,16 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
     sym = str(decision.get("symbol") or "").upper()
     sk = str(decision.get("strategy_key") or "")
     mode = str(decision.get("mode") or "")
-    # 4-Dec: desk fade structures on a MAP_OK buyer tape went 0/5. Soft-veto
-    # auto-stage only (human can still confirm). Never invents the other side.
+    # Legs against strong live session flow: soft-veto auto-stage only (a human can
+    # still confirm). Never invents the other side.
     try:
-        from analytics.go_desk import trend_day_desk_fade_veto
+        from analytics.go_desk import counter_flow_veto
 
-        veto = trend_day_desk_fade_veto(sym, sk)
+        veto = counter_flow_veto(sym, decision.get("contracts") or [])
         if veto:
-            return {"status": "skipped", "detail": veto}
+            return {"status": "skipped", "detail": veto["detail"], "flow": veto}
     except Exception as exc:
-        log.warning("go trend-day fade veto check failed open: %s", exc)
+        log.warning("go counter-flow veto check failed open: %s", exc)
 
     fp = _go_auto_stage_fingerprint(decision)
     rotated_from: list[str] = []

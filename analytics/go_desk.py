@@ -6,7 +6,6 @@ Every FIRE/SCOUT carries an evidence pack the trader can double-check.
 
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -844,96 +843,102 @@ def is_continuation_key(strategy_key: str | None) -> bool:
     return "CONTINUATION" in str(strategy_key or "").upper()
 
 
-# Desk fade / book structures that underperformed on a same-day MAP_OK buyer tape
-# (4-Dec: STRUCTURE / VOL_DISPERSION / ICEBERG_FADE went 0/5 while BN CVD was +301k).
-_DESK_FADE_STRATEGY_KEYS = frozenset({
-    "STRUCTURE",
-    "VOL_DISPERSION",
-    "ICEBERG_FADE",
-})
-# Session CVD floors for "strongly positive" net buyers (futures closing_cvd scale).
-_STRONG_BUYER_CVD = {
+# |session CVD| on the index future that counts as one-sided flow. Same scale as the
+# session-cumulative 1m bar ``cvd`` (its last bar equals ``closing_cvd``).
+# VERIFY: set from two sessions (4-Dec, 7-Dec), not calibrated.
+STRONG_FLOW_CVD = {
     "NIFTY": 40_000.0,
     "BANKNIFTY": 100_000.0,
     "SENSEX": 500.0,
 }
+FLOW_BAR_MAX_AGE_MIN = 5
 
 
-def _path_thesis_is_map_ok(rec: dict | None) -> bool:
-    if not isinstance(rec, dict):
-        return False
-    if str(rec.get("thesis_outcome") or "").upper() == "MAP_OK":
-        return True
-    raw = rec.get("path_json")
-    try:
-        path = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        path = None
-    if not isinstance(path, list) or not path:
-        return False
-    last = path[-1] if isinstance(path[-1], dict) else {}
-    return str(last.get("thesis_state") or "").upper() == "MAP_OK"
+def live_session_flow(symbol: str, now: datetime | None = None) -> dict | None:
+    """Latest COMPLETED 1m futures bar of today's session, as of ``now``.
 
-
-def _session_cvd_strong_buyer(symbol: str, rec: dict | None) -> bool:
-    sym = str(symbol or "").upper()
-    floor = float(_STRONG_BUYER_CVD.get(sym, 40_000.0))
-    cvd = None
-    if isinstance(rec, dict) and rec.get("closing_cvd") is not None:
-        try:
-            cvd = float(rec.get("closing_cvd"))
-        except (TypeError, ValueError):
-            cvd = None
-    if cvd is None:
-        try:
-            from pathlib import Path
-            import sqlite3
-
-            root = Path(__file__).resolve().parents[1]
-            db = root / "data" / "sentinel.db"
-            if db.exists():
-                with sqlite3.connect(str(db)) as con:
-                    con.row_factory = sqlite3.Row
-                    day = _ist_now().strftime("%Y-%m-%d")
-                    row = con.execute(
-                        "SELECT closing_cvd FROM sentinel_daily_cvd "
-                        "WHERE trade_date = ? AND (instrument_id = ? OR symbol = ?) "
-                        "ORDER BY updated_at DESC LIMIT 1",
-                        (day, f"{sym}-FUT", sym),
-                    ).fetchone()
-                    if row is not None and row["closing_cvd"] is not None:
-                        cvd = float(row["closing_cvd"])
-        except Exception:
-            cvd = None
-    if cvd is None:
-        bias = str((rec or {}).get("orderflow_bias") or "").upper()
-        return "BUYER" in bias
-    return cvd >= floor
-
-
-def trend_day_desk_fade_veto(symbol: str, strategy_key: str | None) -> str | None:
-    """Soft-veto desk fade structures when the same-day path is MAP_OK and CVD is a strong buyer.
-
-    Paper study only — blocks auto-stage, never auto-executes the opposite side.
-    Returns a skip detail string when the veto fires, else None.
+    Point-in-time: a bar counts only once ``start + 1m <= now``; nothing written after
+    the close (closing_cvd, thesis_outcome, orderflow_bias) is read. None when there is
+    no completed bar today or the newest one is older than ``FLOW_BAR_MAX_AGE_MIN``.
     """
-    sk = str(strategy_key or "").upper().replace(" ", "_")
-    if sk not in _DESK_FADE_STRATEGY_KEYS:
-        return None
     sym = str(symbol or "").upper()
-    if sym not in _STRONG_BUYER_CVD:
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = (now or _ist_now()).astimezone(ist)
+    latest_start = now - timedelta(minutes=1)
+    try:
+        from sentinel.storage.db import _get_read_conn
+
+        con = _get_read_conn()
+        try:
+            row = con.execute(
+                "SELECT start_ts, cvd, close, vwap FROM sentinel_bars "
+                "WHERE instrument_id = ? AND timeframe = '1m' "
+                "AND start_ts >= ? AND start_ts <= ? "
+                "ORDER BY start_ts DESC LIMIT 1",
+                (f"{sym}-FUT", now.strftime("%Y-%m-%d"), latest_start.isoformat()),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if row is None or row["cvd"] is None:
         return None
     try:
-        from data.pre_post_market import get_persisted_auction_record
+        bar_start = datetime.fromisoformat(str(row["start_ts"])).astimezone(ist)
+    except ValueError:
+        return None
+    if now - bar_start > timedelta(minutes=FLOW_BAR_MAX_AGE_MIN + 1):
+        return None
+    return {
+        "bar_ts": bar_start.isoformat(),
+        "cvd": float(row["cvd"]),
+        "close": float(row["close"]) if row["close"] is not None else None,
+        "vwap": float(row["vwap"]) if row["vwap"] is not None else None,
+    }
 
-        rec = get_persisted_auction_record(sym)
-    except Exception:
-        rec = None
-    if not _path_thesis_is_map_ok(rec):
+
+def leg_direction(contracts: list[dict] | None) -> int:
+    """+1 net bullish legs, -1 net bearish, 0 mixed or none. BUY CE / SELL PE are bullish."""
+    score = 0
+    for leg in contracts or []:
+        action = str(leg.get("action") or "").upper()
+        opt = str(leg.get("opt_type") or leg.get("type") or "").upper()
+        if action not in ("BUY", "SELL") or opt not in ("CE", "PE"):
+            continue
+        bull = (action == "BUY") == (opt == "CE")
+        score += 1 if bull else -1
+    return (score > 0) - (score < 0)
+
+
+def counter_flow_veto(
+    symbol: str,
+    contracts: list[dict] | None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Soft-veto an auto-stage whose net legs lean against strong live session flow.
+
+    Bearish legs while futures session CVD >= +floor, or bullish legs while it is
+    <= -floor. Auto-stage only: a human can still confirm, and the opposite side is
+    never staged. Returns {detail, cvd, floor, bar_ts} when it fires, else None.
+    """
+    sym = str(symbol or "").upper()
+    floor = STRONG_FLOW_CVD.get(sym)
+    if floor is None:
         return None
-    if not _session_cvd_strong_buyer(sym, rec):
+    direction = leg_direction(contracts)
+    if direction == 0:
         return None
-    return "trend_day_map_ok_buyer"
+    flow = live_session_flow(sym, now)
+    if flow is None:
+        return None
+    cvd = flow["cvd"]
+    if direction < 0 and cvd >= floor:
+        detail = "counter_flow_bearish_leg"
+    elif direction > 0 and cvd <= -floor:
+        detail = "counter_flow_bullish_leg"
+    else:
+        return None
+    return {"detail": detail, "cvd": cvd, "floor": floor, "bar_ts": flow["bar_ts"]}
 
 
 def sentinel_side_from_bias(
