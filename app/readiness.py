@@ -77,6 +77,11 @@ def _chain_from_meta(symbol: str, out: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def chain_is_degraded(symbol: str) -> bool:
+    """True when the published book for ``symbol`` is a last-known-good (frozen) snapshot."""
+    return bool(_chain_probe(symbol).get("degraded"))
+
+
 def _chain_probe(symbol: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "symbol": symbol,

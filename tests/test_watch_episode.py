@@ -457,3 +457,35 @@ def test_open_watch_refuses_after_cash_session_close(tmp_path, monkeypatch):
         source="ALERT_TAPE",
     )
     assert ep is None
+
+
+def test_open_watch_refuses_on_degraded_book(tmp_path, monkeypatch):
+    """A frozen LKGS book must not arm a watch; the same call on a live book does."""
+    monkeypatch.setattr("analytics.watch_episode._journal_path", lambda: tmp_path)
+    at = datetime(2026, 12, 7, 15, 4, tzinfo=IST)
+    kwargs = dict(
+        symbol="SENSEX",
+        side="CALL",
+        stance="CALL WATCH",
+        spot=84164.28,
+        now_ist=at,
+        kill_text="Price gets back through ₹84,000",
+        call_wall=84000.0,
+        stretch={"next_map_strike": 84344.3},
+        strike_step=100,
+        zone="ABOVE_MAGNET",
+        source="ALERT_TAPE",
+    )
+    assert open_watch_episode(**kwargs, book_degraded=True) is None
+    assert open_watch_episode(**kwargs, book_degraded=False) is not None
+
+
+def test_chain_is_degraded_reads_published_snap_meta(monkeypatch):
+    from app import readiness
+    monkeypatch.setenv("COCKPIT_INGEST_EXTERNAL", "1")
+    import time as _t
+    meta = {"fetched_at_epoch": _t.time() - 30, "degraded": True, "degraded_reason": "lkgs"}
+    monkeypatch.setattr("app.latest_snap.read_snap_meta", lambda sym: meta)
+    assert readiness.chain_is_degraded("SENSEX") is True
+    meta["degraded"] = False
+    assert readiness.chain_is_degraded("SENSEX") is False

@@ -258,13 +258,18 @@ def open_watch_episode(
     source: str = "WALL_CHASE",
     extra_facts: dict | None = None,
     map_side: str | None = None,
+    book_degraded: bool = False,
 ) -> WatchEpisode | None:
     """Create + persist an ACTIVE watch episode (caller dedupes rising edge).
 
     Side is taken from the WATCH stance. Kill/target geometry follows that
     side — never the opposite wall-chase map side. Returns None when map_side
-    (or an explicit side) disagrees with stance.
+    (or an explicit side) disagrees with stance, or when the book is degraded
+    (last-known-good / breaker open): its spot and walls are frozen, so the
+    trigger, kill and target would be timed off a stale map.
     """
+    if book_degraded:
+        return None
     now = now_ist or datetime.now(tz=IST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)

@@ -4369,6 +4369,15 @@ def _distinct_chase_events(headlines: object) -> list[str]:
     return out
 
 
+def _watch_book_degraded(sym: str) -> bool:
+    try:
+        from app.readiness import chain_is_degraded
+        return chain_is_degraded(sym)
+    except Exception as exc:  # noqa: BLE001 - a probe error is not evidence of a frozen book
+        log.debug("watch degraded probe %s: %s", sym, exc)
+        return False
+
+
 def _log_wall_chase_to_commentary(row: dict) -> dict | None:
     """Publish a rich wall-chase watch into that index's Session Commentary (rising edge)."""
     sym = str(row.get("symbol") or "").upper()
@@ -4443,6 +4452,7 @@ def _log_wall_chase_to_commentary(row: dict) -> dict | None:
             zone=str(row.get("zone") or ""),
             source="WALL_CHASE",
             map_side=map_side or None,
+            book_degraded=_watch_book_degraded(sym),
             extra_facts={
                 "n_events": len(walls_moved),
                 "signal_type": str(row.get("signal_type") or ""),
@@ -9828,6 +9838,7 @@ async def log_market_alert(payload: dict = Body(...)):
                     put_wall=float(payload.get("put_wall") or 0.0),
                     zone=zone_str,
                     source="ALERT_TAPE",
+                    book_degraded=_watch_book_degraded(sym),
                 )
         except Exception as exc:
             log.debug("alert-tape watch episode: %s", exc)
