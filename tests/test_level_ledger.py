@@ -405,7 +405,10 @@ def test_wick_bar_that_is_not_a_counted_reject_still_sweeps(store, monkeypatch):
     monkeypatch.setattr("config.strike_step_for", lambda s: 50)
     counted = {(lv.strike, lv.kind, lv.session_date): max(r.ts for r in lv.rejects)}
     # a later 15m wick through 25800 closing back, with no 5m confirm -> not a counted reject
-    later = b15 + [_bar(_ts(16, 0), 25790, 25815, 25785, 25795)]
+    # (15:15 is the last in-session bar; a 16:00 bar would be post-close and ignored)
+    later = [b for b in b15 if b.start_ts != _ts(15, 15)] + [
+        _bar(_ts(15, 15), 25790, 25815, 25785, 25795)
+    ]
     assert live._apply_breaks("NIFTY", later, counted) == 1
     assert store.list_active_levels("NIFTY", session_date=None) == []
 
@@ -599,3 +602,69 @@ def test_mitigation_bars_merge_stored_sessions_with_today(monkeypatch):
     assert [(b.start_ts, b.close) for b in out] == [
         (_ts(15, 0, "2026-12-02"), 100.0), (_ts(9, 15, "2026-12-03"), 300.0),
     ]
+
+
+# ── session hours: only 09:15 .. 15:30 bars can mitigate ─────────────────────
+
+def test_in_session_window_is_0915_to_1530_exclusive():
+    from analytics.level_ledger import in_session, session_bars
+
+    assert not in_session(_ts(9, 0))      # pre-open call auction bucket
+    assert not in_session(_ts(9, 14))
+    assert in_session(_ts(9, 15))         # first continuous bar
+    assert in_session(_ts(15, 15))        # last 15m bar
+    assert not in_session(_ts(15, 30))    # post-close
+    bars = [_bar(_ts(9, 0), 1, 1, 1, 1), _bar(_ts(9, 15), 1, 1, 1, 1), _bar(_ts(15, 30), 1, 1, 1, 1)]
+    assert [b.start_ts for b in session_bars(bars)] == [_ts(9, 15)]
+
+
+def test_pre_open_bar_never_mitigates_but_0915_bar_does():
+    # Level 25850 approached from below. The 09:00 bucket wicks through and closes back.
+    pre_open = _bar(_ts(9, 0, "2026-12-04"), 25820, 25870, 25815, 25830)
+    assert classify_mitigation(25850.0, "BELOW", [pre_open], STEP) is None
+    first = _bar(_ts(9, 15, "2026-12-04"), 25820, 25870, 25815, 25830)
+    res = classify_mitigation(25850.0, "BELOW", [pre_open, first], STEP)
+    assert res and res["status"] == "swept" and res["ts"].startswith("2026-12-04T09:15")
+    # a post-close bucket cannot run it either
+    late = _bar(_ts(15, 30, "2026-12-04"), 25900, 25960, 25890, 25950)
+    assert classify_mitigation(25850.0, "BELOW", [late], STEP) is None
+
+
+def test_poc_scan_skips_pre_open_bucket(store, monkeypatch):
+    import analytics.level_ledger as ll
+
+    store.seal_poc(symbol="NIFTY", level_type="VPOC", session_date="2026-12-03",
+                   price=25850.0, origin="BELOW", anchor_ts="2026-12-03T15:30:00+05:30")
+    monkeypatch.setattr("config.strike_step_for", lambda s: 50)
+    pre = [_bar(_ts(9, 0, "2026-12-04"), 25820, 25870, 25815, 25830)]
+    assert ll.apply_poc_mitigation("NIFTY", pre) == []
+    assert store.list_pocs("NIFTY")[0]["status"] == "active"
+    ev = ll.apply_poc_mitigation("NIFTY", pre + [_bar(_ts(9, 15, "2026-12-04"), 25820, 25870, 25815, 25830)])
+    assert ev and ev[0]["status"] == "swept"
+    assert store.list_pocs("NIFTY")[0]["mitigated_ts"].startswith("2026-12-04T09:15")
+
+
+def test_heal_reopens_out_of_session_mitigation_and_rescans(store, monkeypatch):
+    import analytics.level_ledger as ll
+
+    monkeypatch.setattr("config.strike_step_for", lambda s: 50)
+    for lt, px in (("VPOC", 25850.0), ("TPO_POC", 25900.0)):
+        store.seal_poc(symbol="NIFTY", level_type=lt, session_date="2026-12-03",
+                       price=px, origin="BELOW", anchor_ts="2026-12-03T15:30:00+05:30")
+    rows = {r["level_type"]: r for r in store.list_pocs("NIFTY")}
+    # legacy damage: VPOC swept by the 09:00 bucket; TPO_POC properly swept at 09:30
+    store.mark_poc(int(rows["VPOC"]["id"]), "swept", "2026-12-04T09:00:00+05:30")
+    store.mark_poc(int(rows["TPO_POC"]["id"]), "swept", "2026-12-04T09:30:00+05:30")
+
+    healed = ll.heal_out_of_session_poc_mitigations("NIFTY")
+    assert [h["type"] for h in healed] == ["VPOC"]
+    now = {r["level_type"]: r for r in store.list_pocs("NIFTY")}
+    assert now["VPOC"]["status"] == "active" and now["VPOC"]["mitigated_ts"] is None
+    assert now["TPO_POC"]["status"] == "swept"  # session-stamped rows are untouched
+    assert ll.heal_out_of_session_poc_mitigations("NIFTY") == []  # idempotent
+
+    # the normal scan then re-decides it from session bars only: quiet session -> stays ACTIVE
+    quiet = [_bar(_ts(9, 0, "2026-12-04"), 25820, 25870, 25815, 25830),
+             _bar(_ts(9, 15, "2026-12-04"), 25800, 25830, 25790, 25820)]
+    assert ll.apply_poc_mitigation("NIFTY", quiet) == []
+    assert {r["level_type"]: r["status"] for r in store.list_pocs("NIFTY")}["VPOC"] == "active"

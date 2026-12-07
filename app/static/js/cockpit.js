@@ -4325,6 +4325,105 @@
       <div class="sr-ladder-note">${esc(ladder.rule || "")}</div>`;
   }
 
+  // ── Strike S/R recommendation card ──────────────────────────────────────
+  // Pure helpers (no DOM / state) so tests can run them under JavaScriptCore.
+
+  function strikeSrHm(ts) {
+    const m = String(ts || "").match(/T(\d{2}:\d{2})/);
+    return m ? m[1] : "";
+  }
+
+  // The idea's own lifecycle: it is minted ("triggered") when spot reaches a stored level,
+  // then closes at its spot target or spot invalidation. Closed ideas stay on the card.
+  function strikeSrIdeaStatus(idea) {
+    const st = String((idea && idea.status) || "ACTIVE").toUpperCase();
+    if (st === "TARGET_HIT") return { key: "target", label: "TARGET HIT", closed: true };
+    if (st === "INVALIDATED") return { key: "inval", label: "INVALIDATED", closed: true };
+    if (st === "ACTIVE") {
+      return idea && idea.paper_trade_id
+        ? { key: "active", label: "ACTIVE · PAPER OPEN", closed: false }
+        : { key: "watch", label: "ACTIVE · NO PAPER", closed: false };
+    }
+    return { key: "other", label: st.replace(/_/g, " "), closed: true };
+  }
+
+  function strikeSrIdeaHtml(idea) {
+    const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const fmtInr = (n) => `₹${Math.round(Number(n) || 0).toLocaleString("en-IN")}`;
+    const fmtSigned = (n) => `${n >= 0 ? "+" : "−"}${fmtInr(Math.abs(n))}`;
+    const fmtPx = (n) => `₹${(Number(n) || 0).toFixed(1)}`;
+    const fmtLvl = (n) => Math.round(Number(n) || 0).toLocaleString("en-IN");
+    const strike = Math.round(Number(idea.opt_strike) || 0);
+    const optType = String(idea.opt_type || "").toUpperCase();
+    const lot = Number(idea.lot_size) || 0;
+    const entry = Number(idea.option_entry) || 0;
+    const tgtPx = Number(idea.option_target) || 0;
+    const slPx = Number(idea.option_sl) || 0;
+    const spotTgt = Number(idea.spot_target) || 0;
+    const inval = Number(idea.spot_invalidation) || 0;
+    const risk = Number(idea.max_loss_inr) || 0;
+    const isPut = optType === "PE";
+    const invalRule = isPut ? "5m close above" : "5m close below";
+    const fadeSide = idea.sr_side === "R" ? "resistance" : "support";
+    const tierNow = (idea.meta && idea.meta.tier_now) || "";
+    const tierTxt = `${idea.tier || ""}${tierNow && tierNow !== idea.tier ? ` at entry (now ${tierNow})` : ""}`;
+    const gainTxt = lot && tgtPx > entry ? ` (+${fmtInr((tgtPx - entry) * lot)}/lot)` : "";
+    const lossTxt = lot && slPx < entry ? ` (−${fmtInr((entry - slPx) * lot)}/lot)` : "";
+    const status = strikeSrIdeaStatus(idea);
+    const paper = idea.paper_trade_id
+      ? `<span class="sr-idea-paper">Paper ${esc(idea.paper_trade_id)}</span>`
+      : (status.closed
+        ? `<span class="sr-idea-paper">no paper trade</span>`
+        : `<button type="button" class="btn-ghost strike-sr-confirm-paper" data-idea-id="${esc(idea.idea_id)}">Paper</button>`);
+
+    // Timeline: when it triggered, then either the live mark or how it closed.
+    const trigHm = strikeSrHm(idea.created_ts);
+    const trigSpot = Number(idea.spot_entry) || 0;
+    const times = [];
+    times.push(`<span>Triggered ${esc(trigHm || "—")}${trigSpot ? ` · spot ${fmtLvl(trigSpot)}` : ""}</span>`);
+    if (status.closed) {
+      const exitPx = Number(idea.exit_price);
+      const hasExit = Number.isFinite(exitPx) && exitPx > 0 && entry > 0;
+      const pts = hasExit ? exitPx - entry : null;
+      const cls = pts == null ? "" : (pts >= 0 ? "is-win" : "is-loss");
+      const closedHm = strikeSrHm(idea.outcome_ts);
+      times.push(`<span>Closed ${esc(closedHm || "—")}</span>`);
+      if (hasExit) {
+        const inr = lot ? ` · ${fmtSigned(pts * lot)}/lot` : "";
+        times.push(`<span class="${cls}">Exit ${fmtPx(exitPx)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts${inr})</span>`);
+      } else {
+        times.push(`<span>Exit price not recorded</span>`);
+      }
+    } else {
+      const ltp = Number(idea.current_ltp);
+      if (Number.isFinite(ltp) && ltp > 0 && entry > 0) {
+        const pts = ltp - entry;
+        const markHm = strikeSrHm(idea.updated_ts);
+        times.push(`<span class="${pts >= 0 ? "is-win" : "is-loss"}">Mark ${fmtPx(ltp)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts)${markHm ? ` · ${esc(markHm)}` : ""}</span>`);
+      } else {
+        times.push(`<span>No premium mark yet</span>`);
+      }
+    }
+
+    return `<div class="strike-sr-rec ${status.closed ? "is-closed" : "is-open"} st-${status.key}" data-idea-id="${esc(idea.idea_id)}">
+      <div class="sr-rec-head">
+        <span class="sr-rec-title">Buy ${strike} ${esc(optType)}</span>
+        <span class="sr-rec-status st-${status.key}">${esc(status.label)}</span>
+        <span class="sr-rec-sub">fade ${esc(fadeSide)} ${fmtLvl(idea.sr_strike)} · ${esc(tierTxt)}${lot ? ` · lot ${lot}` : ""}</span>
+        ${paper}
+      </div>
+      <div class="sr-rec-times">${times.join("")}</div>
+      <dl class="sr-rec-grid">
+        <div><dt title="Premium at the first mint; frozen for the study">Entry</dt><dd>${fmtPx(entry)}</dd></div>
+        <div><dt>Target</dt><dd>${fmtPx(tgtPx)}${gainTxt}<span class="sr-rec-aux">spot ${fmtLvl(spotTgt)} (2 strikes)</span></dd></div>
+        <div><dt>Stop loss</dt><dd>${fmtPx(slPx)}${lossTxt}</dd></div>
+        <div><dt>Invalidate</dt><dd>${invalRule} ${fmtLvl(inval)} (spot, 1 strike against)</dd></div>
+      </dl>
+      <div class="sr-rec-risk">Premium at risk: ${fmtInr(risk)}${lot ? ` for ${lot} qty` : ""}</div>
+    </div>`;
+  }
+
   function paintStrikeSr(payload) {
     const spotEl = document.getElementById("strike-sr-spot");
     const resEl = document.getElementById("strike-sr-resistances");
@@ -4375,46 +4474,7 @@
         <span class="sr-dist">${distTxt}</span>
       </div>`;
     };
-    const ideaHtml = (idea) => {
-      const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => (
-        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-      const fmtInr = (n) => `₹${Math.round(Number(n) || 0).toLocaleString("en-IN")}`;
-      const fmtPx = (n) => `₹${(Number(n) || 0).toFixed(1)}`;
-      const fmtLvl = (n) => Math.round(Number(n) || 0).toLocaleString("en-IN");
-      const strike = Math.round(Number(idea.opt_strike) || 0);
-      const optType = String(idea.opt_type || "").toUpperCase();
-      const lot = Number(idea.lot_size) || 0;
-      const entry = Number(idea.option_entry) || 0;
-      const tgtPx = Number(idea.option_target) || 0;
-      const slPx = Number(idea.option_sl) || 0;
-      const spotTgt = Number(idea.spot_target) || 0;
-      const inval = Number(idea.spot_invalidation) || 0;
-      const risk = Number(idea.max_loss_inr) || 0;
-      const isPut = optType === "PE";
-      const invalRule = isPut ? "5m close above" : "5m close below";
-      const fadeSide = idea.sr_side === "R" ? "resistance" : "support";
-      const tierNow = (idea.meta && idea.meta.tier_now) || "";
-      const tierTxt = `${idea.tier || ""}${tierNow && tierNow !== idea.tier ? ` at entry (now ${tierNow})` : ""}`;
-      const gainTxt = lot && tgtPx > entry ? ` (+${fmtInr((tgtPx - entry) * lot)}/lot)` : "";
-      const lossTxt = lot && slPx < entry ? ` (−${fmtInr((entry - slPx) * lot)}/lot)` : "";
-      const paper = idea.paper_trade_id
-        ? `<span class="sr-idea-paper">Paper ${esc(idea.paper_trade_id)}</span>`
-        : `<button type="button" class="btn-ghost strike-sr-confirm-paper" data-idea-id="${esc(idea.idea_id)}">Paper</button>`;
-      return `<div class="strike-sr-rec">
-        <div class="sr-rec-head">
-          <span class="sr-rec-title">Buy ${strike} ${esc(optType)}</span>
-          <span class="sr-rec-sub">fade ${esc(fadeSide)} ${fmtLvl(idea.sr_strike)} · ${esc(tierTxt)}${lot ? ` · lot ${lot}` : ""}</span>
-          ${paper}
-        </div>
-        <dl class="sr-rec-grid">
-          <div><dt title="Premium at the first mint; frozen for the study">Entry</dt><dd>${fmtPx(entry)}</dd></div>
-          <div><dt>Target</dt><dd>${fmtPx(tgtPx)}${gainTxt}<span class="sr-rec-aux">spot ${fmtLvl(spotTgt)} (2 strikes)</span></dd></div>
-          <div><dt>Stop loss</dt><dd>${fmtPx(slPx)}${lossTxt}</dd></div>
-          <div><dt>Invalidate</dt><dd>${invalRule} ${fmtLvl(inval)} (spot, 1 strike against)</dd></div>
-        </dl>
-        <div class="sr-rec-risk">Premium at risk: ${fmtInr(risk)}${lot ? ` for ${lot} qty` : ""}</div>
-      </div>`;
-    };
+    const ideaHtml = strikeSrIdeaHtml;
     const resistances = Array.isArray(sr.resistances) ? sr.resistances : [];
     const supports = Array.isArray(sr.supports) ? sr.supports : [];
     const broken = Array.isArray(sr.broken) ? sr.broken : [];
@@ -4425,9 +4485,13 @@
     supEl.innerHTML = supports.length
       ? `<div class="strike-sr-label">Supports (below)</div>${supports.map(rowHtml).join("")}`
       : `<div class="structural-map-empty">No active support rejects.</div>`;
-    ideasEl.innerHTML = ideas.length
-        ? `<div class="strike-sr-label">Recommendation (paper)</div>${ideas.map(ideaHtml).join("")}`
-        : `<div class="structural-map-empty">No fade recommendation: spot is not within 1.5 strikes of a stored level.</div>`;
+    // Closed recommendations stay on the card for the session, below the active ones.
+    const ideasDone = Array.isArray(sr.ideas_done) ? sr.ideas_done : [];
+    const activeIds = new Set(ideas.map((x) => String(x.idea_id)));
+    const doneOnly = ideasDone.filter((x) => !activeIds.has(String(x.idea_id)));
+    ideasEl.innerHTML = (ideas.length || doneOnly.length)
+        ? `<div class="strike-sr-label">Recommendations (paper) · ${ideas.length} active · ${doneOnly.length} closed</div>${ideas.concat(doneOnly).map(ideaHtml).join("")}`
+        : `<div class="structural-map-empty">No fade recommendation yet today: spot has not been within 1.5 strikes of a stored level.</div>`;
     ideasEl.querySelectorAll(".strike-sr-confirm-paper").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-idea-id");
@@ -4488,15 +4552,73 @@
     });
   })();
 
+  // A toast is for something that just happened. The server re-sends every unacknowledged
+  // alert on each poll, and the seen-set used to live in memory only, so a page refresh
+  // replayed them all (including days-old ones). Now: seen ids persist in localStorage, and
+  // anything older than the freshness window is marked seen without a toast.
+  const STRIKE_SR_ALERT_FRESH_MS = 10 * 60 * 1000;
+  const STRIKE_SR_SEEN_KEY = "cubera_strike_sr_alerts_seen";
+  const STRIKE_SR_SEEN_KEEP_MS = 36 * 60 * 60 * 1000;
+  const STRIKE_SR_SEEN_MAX = 300;
+
+  function strikeSrAlertAgeMs(createdTs, nowMs) {
+    // JS Date only guarantees 3 fractional digits; the store writes 6.
+    const t = Date.parse(String(createdTs || "").replace(/(\.\d{3})\d+/, "$1"));
+    return Number.isFinite(t) ? nowMs - t : null;
+  }
+
+  // Returns { fresh, seen }: alerts to toast now, and the updated seen map (id -> epoch ms).
+  function pickFreshStrikeSrAlerts(alerts, seenIn, nowMs) {
+    const seen = {};
+    for (const k of Object.keys(seenIn || {})) {
+      if (nowMs - Number(seenIn[k]) <= STRIKE_SR_SEEN_KEEP_MS) seen[k] = Number(seenIn[k]);
+    }
+    const fresh = [];
+    for (const a of Array.isArray(alerts) ? alerts : []) {
+      const eid = String(a.event_id || a.message || "");
+      if (!eid || seen[eid] != null) continue;
+      seen[eid] = nowMs;
+      const age = strikeSrAlertAgeMs(a.created_ts, nowMs);
+      // No usable timestamp, or older than the window (or implausibly in the future): no toast.
+      if (age == null || age > STRIKE_SR_ALERT_FRESH_MS || age < -60000) continue;
+      fresh.push(a);
+    }
+    const ids = Object.keys(seen);
+    if (ids.length > STRIKE_SR_SEEN_MAX) {
+      ids.sort((x, y) => seen[y] - seen[x]);
+      ids.slice(STRIKE_SR_SEEN_MAX).forEach((k) => { delete seen[k]; });
+    }
+    return { fresh, seen };
+  }
+
+  function loadStrikeSrSeen() {
+    try {
+      const raw = localStorage.getItem(STRIKE_SR_SEEN_KEY);
+      const obj = raw ? JSON.parse(raw) : {};
+      return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
+    } catch (err) {
+      console.warn("Strike S/R seen-alert read failed", err);
+      return {};
+    }
+  }
+
+  function saveStrikeSrSeen(seen) {
+    try {
+      localStorage.setItem(STRIKE_SR_SEEN_KEY, JSON.stringify(seen));
+    } catch (err) {
+      console.warn("Strike S/R seen-alert write failed", err);
+    }
+  }
+
   function processStrikeSrAlerts(alerts) {
     if (!Array.isArray(alerts) || !alerts.length) return;
-    state.strikeSrAlertSeen = state.strikeSrAlertSeen || {};
     const now = Date.now();
+    if (!state.strikeSrAlertSeen) state.strikeSrAlertSeen = loadStrikeSrSeen();
+    const picked = pickFreshStrikeSrAlerts(alerts, state.strikeSrAlertSeen, now);
+    state.strikeSrAlertSeen = picked.seen;
+    saveStrikeSrSeen(picked.seen);
     let bell = false;
-    for (const a of alerts) {
-      const eid = String(a.event_id || a.message || "");
-      if (!eid || state.strikeSrAlertSeen[eid]) continue;
-      state.strikeSrAlertSeen[eid] = true;
+    for (const a of picked.fresh) {
       const tier = String(a.tier || "").toUpperCase();
       const icon = tier === "GOLD+" ? "🥇" : (tier === "GOLD" ? "🟡" : "📍");
       showToast(a.message || `Strike S/R ${tier}`, icon);

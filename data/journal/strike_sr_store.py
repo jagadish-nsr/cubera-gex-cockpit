@@ -449,6 +449,20 @@ def mark_poc(poc_id: int, status: str, mitigated_ts: str | None = None) -> None:
             conn.commit()
 
 
+def reopen_poc(poc_id: int) -> None:
+    """Put a swept/run POC back to ACTIVE (clears the mitigation stamp). Used by the heal that
+    undoes a mitigation recorded from an out-of-session bar; the next scan re-decides it."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE strike_sr_pocs SET status='active', mitigated_ts=NULL, "
+                "pending_run_ts=NULL, updated_ts=? WHERE id=?",
+                (_now_ist().isoformat(), int(poc_id)),
+            )
+            conn.commit()
+
+
 def set_level_pending(
     symbol: str, strike: float, kind: str, session_date: str, pending_ts: str | None
 ) -> None:
@@ -673,27 +687,37 @@ def list_display_levels(symbol: str) -> list[dict[str, Any]]:
     return list(seen.values())
 
 
-def list_recent_alerts(symbol: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+ALERT_FEED_MAX_AGE_MIN = 30  # the cockpit feed carries an alert this long, then drops it
+
+
+def list_recent_alerts(
+    symbol: str | None = None,
+    *,
+    limit: int = 20,
+    max_age_min: float | None = None,
+) -> list[dict[str, Any]]:
+    """Unacknowledged alerts, newest first. ``max_age_min`` drops anything older (None = no cap).
+
+    Nothing acknowledges alerts server-side, so without an age cap an alert from days ago was
+    re-sent on every poll for as long as the row existed.
+    """
     ensure_schema()
+    clauses = ["acked=0"]
+    params: list[Any] = []
+    if symbol:
+        clauses.append("symbol=?")
+        params.append(symbol.upper().replace("-FUT", ""))
+    if max_age_min is not None:
+        cutoff = _now_ist() - timedelta(minutes=float(max_age_min))
+        clauses.append("created_ts>=?")
+        params.append(cutoff.isoformat())
+    params.append(int(limit))
     with _conn() as conn:
-        if symbol:
-            rows = conn.execute(
-                """
-                SELECT * FROM strike_sr_alerts
-                WHERE symbol=? AND acked=0
-                ORDER BY created_ts DESC LIMIT ?
-                """,
-                (symbol.upper().replace("-FUT", ""), limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM strike_sr_alerts
-                WHERE acked=0
-                ORDER BY created_ts DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM strike_sr_alerts WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_ts DESC LIMIT ?",
+            params,
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1084,9 +1108,10 @@ def cockpit_payload(symbol: str, spot: float | None = None) -> dict[str, Any]:
         "resistances": resistances,
         "supports": supports,
         "broken": broken,
-        "alerts": list_recent_alerts(sym, limit=10),
+        "alerts": list_recent_alerts(sym, limit=10, max_age_min=ALERT_FEED_MAX_AGE_MIN),
         "ideas": active_ideas,
-        "ideas_done": done_ideas[:8],
+        # every closed idea of the session stays on the card (list_ideas caps the day at 20)
+        "ideas_done": done_ideas,
         "efficiency": efficiency,
         "auto_paper": auto_paper,
     }

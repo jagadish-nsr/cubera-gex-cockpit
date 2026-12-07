@@ -2555,6 +2555,33 @@ body {
   font-size: 0.72rem;
   color: var(--ink-mute);
 }
+/* status badge + the trigger / closed timeline of one recommendation */
+.sr-rec-status {
+  font-size: 0.64rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--ink-faint) 50%, transparent);
+  color: var(--ink-mute);
+  letter-spacing: 0.03em;
+}
+.sr-rec-status.st-active { color: var(--accent, #38bdf8); border-color: var(--accent, #38bdf8); }
+.sr-rec-status.st-watch { color: var(--warn); border-color: var(--warn); border-style: dashed; }
+.sr-rec-status.st-target { color: var(--go); border-color: var(--go); }
+.sr-rec-status.st-inval { color: var(--stop, #f87171); border-color: var(--stop, #f87171); }
+.sr-rec-times {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--ink-mute);
+}
+.sr-rec-times .is-win { color: var(--go); }
+.sr-rec-times .is-loss { color: var(--stop, #f87171); }
+.strike-sr-rec.is-closed .sr-rec-title,
+.strike-sr-rec.is-closed .sr-rec-grid { opacity: 0.7; }
 @media (max-width: 480px) {
   .sr-rec-grid {
     grid-template-columns: minmax(0, 1fr);
