@@ -293,6 +293,99 @@ def test_micro_continuation_needs_a_gamma_strike():
     assert sig.confidence == "MEDIUM"
 
 
+def _bear_continuation_bar() -> Bar:
+    return Bar(
+        instrument_id="NIFTY-FUT",
+        timeframe="1m",
+        start_ts=datetime(2026, 10, 2, 7, 0, tzinfo=timezone.utc),
+        open=24530.0,
+        high=24535.0,
+        low=24500.0,
+        close=24502.0,  # firm close near low, below VWAP
+        volume_units=40000,
+        volume_lots=615.0,
+        buy_vol_est=10000.0,
+        sell_vol_est=30000.0,
+        delta=-20000.0,
+        delta_ratio=-0.50,
+        delta_quality=1.0,
+        cvd=-20000.0,
+        vwap=24525.0,
+        vwap_sigma_1=24540.0,
+        vwap_sigma_2=24555.0,
+        vwap_lower_1=24510.0,
+        vwap_lower_2=24495.0,
+        oi_fresh=True,
+    )
+
+
+def test_continuation_bear_is_demoted_below_every_consumer_floor():
+    """CONT_BEAR 3-day tape: 91 signals, 18 targets, -6,425 pts @15m — log, do not act."""
+    from analytics.go_desk import SCOUT_MIN
+    from analytics.wall_chase import CHASE_TAPE_MIN_SCORE
+    from sentinel.engine.classifier import DEMOTED_SCORE_CAP, DEMOTED_TAG
+
+    engine = SignalClassifierEngine()
+    context = MarketContext()
+    bar = _bear_continuation_bar()
+    context.update_bar(bar)
+    sig = engine.evaluate_bar(bar, context)
+
+    assert sig is not None
+    assert sig.type == "CONTINUATION_BEAR"
+    assert DEMOTED_SCORE_CAP == 64
+    assert sig.score <= DEMOTED_SCORE_CAP
+    assert sig.score < SCOUT_MIN and sig.score < CHASE_TAPE_MIN_SCORE and sig.score < 70
+    assert sig.confidence != "HIGH"
+    assert DEMOTED_TAG in sig.context_tags
+    assert "not actionable" in sig.insight_text
+
+
+def test_continuation_bull_is_not_demoted():
+    from sentinel.engine.classifier import DEMOTED_TAG
+
+    engine = SignalClassifierEngine()
+    context = MarketContext()
+    bar = Bar(
+        instrument_id="NIFTY-FUT",
+        timeframe="1m",
+        start_ts=datetime(2026, 10, 2, 7, 0, tzinfo=timezone.utc),
+        open=24500.0, high=24530.0, low=24495.0, close=24528.0,
+        volume_units=40000, volume_lots=615.0,
+        buy_vol_est=30000.0, sell_vol_est=10000.0,
+        delta=20000.0, delta_ratio=0.50, delta_quality=1.0, cvd=20000.0,
+        vwap=24505.0, vwap_sigma_1=24520.0, vwap_sigma_2=24535.0,
+        vwap_lower_1=24490.0, vwap_lower_2=24475.0, oi_fresh=True,
+    )
+    context.update_bar(bar)
+    sig = engine.evaluate_bar(bar, context)
+    assert sig is not None and sig.type == "CONTINUATION_BULL"
+    assert DEMOTED_TAG not in sig.context_tags
+
+
+def test_micro_continuation_bear_is_demoted():
+    from sentinel.engine.classifier import DEMOTED_TAG
+
+    engine = SignalClassifierEngine()
+    context = MarketContext()
+    context.call_wall = 24600.0
+    context.put_wall = 24400.0
+    burst = {
+        "instrument_id": "NIFTY-FUT",
+        "timestamp": datetime(2026, 11, 5, 8, 0, tzinfo=timezone.utc),
+        "volume_15s": 2000,
+        "delta_15s": -1500,
+        "delta_ratio_15s": -0.55,
+        "latest_price": 24395.0,
+        "depth_imbalance": -0.3,
+    }
+    sig = engine.evaluate_micro_burst(burst, context)
+    assert sig is not None and sig.type == "CONTINUATION_BEAR"
+    assert sig.score == 64  # base 65 capped
+    assert DEMOTED_TAG in sig.context_tags
+    assert "MICRO_BURST" in sig.context_tags
+
+
 def test_micro_burst_never_passes_recommendation_quality():
     """Even a legacy micro @75 must not mint Sentinel paper (hard trigger gate)."""
     from analytics.sentinel_recommendations import _signal_passes_quality
