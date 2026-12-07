@@ -223,8 +223,11 @@ const assumedSl = strikeSrIdeaHtml({ ...base, status: "INVALIDATED", paper_trade
   exit_price: 70, meta: { exit_basis: "assumed_option_sl" } });
 const observed = strikeSrIdeaHtml({ ...base, status: "TARGET_HIT", paper_trade_id: "pt_1",
   exit_price: 167.1, meta: { exit_basis: "observed" } });
-const ended = strikeSrIdeaHtml({ ...base, status: "SESSION_END", exit_price: 90 });
-print(JSON.stringify({ assumed, assumedSl, observed, ended }));
+const ended = strikeSrIdeaHtml({ ...base, status: "SESSION_END", exit_price: 90,
+  meta: { exit_basis: "last_mark" } });
+const lastMark = strikeSrIdeaHtml({ ...base, status: "INVALIDATED", paper_trade_id: "pt_1",
+  exit_price: 88, meta: { exit_basis: "last_mark" } });
+print(JSON.stringify({ assumed, assumedSl, observed, ended, lastMark }));
 """)
     # an assumed exit shows no P&L figure and says the fill was not observed
     assert "Booked at target ₹150.0 · assumed, fill not observed" in res["assumed"]
@@ -232,8 +235,10 @@ print(JSON.stringify({ assumed, assumedSl, observed, ended }));
     assert "Booked at stop ₹70.0 · assumed" in res["assumedSl"]
     # an observed fill keeps its P&L
     assert "Exit ₹167.1 (+67.1pts · +₹4,362/lot)" in res["observed"]
-    # session end is its own status and the price is a last mark, not an exit
+    # session end / last_mark are never labelled Exit (stale mark ≠ observed fill)
     assert "SESSION END" in res["ended"] and "Last mark ₹90.0 (−10.0pts" in res["ended"]
+    assert "Exit ₹" not in res["ended"]
+    assert "Last mark ₹88.0 (−12.0pts" in res["lastMark"] and "Exit ₹" not in res["lastMark"]
 
 
 # ── session-end settlement of ideas with no paper trade ─────────────────────
@@ -257,8 +262,10 @@ def test_settle_unfilled_ideas_closes_only_what_is_over(store, monkeypatch):
     assert {e["idea_id"] for e in done} == {"sri_nopaper", "sri_nomark"}
     a = store.get_idea("sri_nopaper")
     assert a["status"] == "SESSION_END" and a["exit_price"] == 88.0 and a["outcome_ts"]
-    # no real mark -> no exit price is invented
+    assert a["meta"]["exit_basis"] == "last_mark"
+    # no real mark -> no exit price / basis is invented
     assert store.get_idea("sri_nomark")["exit_price"] is None
+    assert "exit_basis" not in (store.get_idea("sri_nomark")["meta"] or {})
     # an idea with a paper trade is left to paper settlement
     assert store.get_idea("sri_paper")["status"] == "ACTIVE"
     assert ideas.settle_unfilled_ideas(now=datetime(2026, 12, 7, 15, 45, tzinfo=IST)) == []  # idempotent
@@ -386,6 +393,36 @@ def test_repair_reopens_pre_open_poc_and_rescans_from_session_bars(tmp_path, sto
     now = {r["level_type"]: r for r in store.list_pocs("NIFTY")}
     assert now["VPOC"]["status"] == "active" and now["VPOC"]["mitigated_ts"] is None
     assert now["TPO_POC"]["status"] == "swept"
+
+
+def test_repair_reopens_pre_open_level_and_rescans_from_session_bars(tmp_path, store, monkeypatch):
+    import scripts.repair_strike_sr as repair
+
+    monkeypatch.setattr("config.strike_step_for", lambda s: 50)
+    root = _mk_root(tmp_path, store)
+    store.upsert_level({
+        "symbol": "NIFTY", "strike": 25800.0, "kind": "upper", "side": "R", "tier": "PROMOTE",
+        "reject_count": 2, "session_date": "2026-12-04", "status": "active",
+        "meta": {"reject_ts_iso": ["2026-12-04T10:00:00+05:30", "2026-12-04T10:15:00+05:30"]},
+    })
+    store.mark_status("NIFTY", 25800.0, "upper", "2026-12-04", "swept",
+                      invalidate_ts="2026-12-07T09:00:00+05:30")
+    sc = sqlite3.connect(str(root / "data" / "sentinel.db"))
+    for ts, o, h, l, c in (
+        ("2026-12-07T09:00:00+05:30", 25790, 25815, 25785, 25795),
+        ("2026-12-07T09:15:00+05:30", 25780, 25795, 25770, 25785),
+    ):
+        sc.execute("INSERT INTO sentinel_bars VALUES ('NIFTY','15m',?,?,?,?,?)", (ts, o, h, l, c))
+    sc.commit()
+    sc.close()
+
+    sdb = root / "data/journal/strike_sr.db"
+    plans = repair.plan_level_heals(sdb)
+    assert [(p["symbol"], p["strike"]) for p in plans] == [("NIFTY", 25800.0)]
+    repair.apply_level_heals(sdb, root / "data" / "sentinel.db", plans)
+    active = store.list_active_levels("NIFTY", include_broken_today=False, session_date=None)
+    assert len(active) == 1 and active[0]["status"] == "active" and active[0]["invalidate_ts"] is None
+    assert repair.plan_level_heals(sdb) == []
 
 
 def test_repair_marks_legacy_target_exits_as_assumed(tmp_path, store, monkeypatch):

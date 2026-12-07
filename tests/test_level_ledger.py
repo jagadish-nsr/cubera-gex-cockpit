@@ -668,3 +668,48 @@ def test_heal_reopens_out_of_session_mitigation_and_rescans(store, monkeypatch):
              _bar(_ts(9, 15, "2026-12-04"), 25800, 25830, 25790, 25820)]
     assert ll.apply_poc_mitigation("NIFTY", quiet) == []
     assert {r["level_type"]: r["status"] for r in store.list_pocs("NIFTY")}["VPOC"] == "active"
+
+
+def test_heal_reopens_out_of_session_level_mitigation(store, monkeypatch):
+    import analytics.level_ledger as ll
+    import analytics.strike_sr_live as live
+
+    monkeypatch.setattr("config.strike_step_for", lambda s: 50)
+    prior, today = "2026-12-03", "2026-12-04"
+    _seed_level(store, 25800, prior, ["10:00", "10:15"])
+    store.mark_status("NIFTY", 25800, "upper", prior, "swept",
+                      invalidate_ts=f"{today}T09:00:00+05:30")  # pre-open bucket
+    # a second level properly swept at 09:30 stays terminal
+    _seed_level(store, 25750, prior, ["11:00", "11:15"])
+    store.mark_status("NIFTY", 25750, "upper", prior, "swept",
+                      invalidate_ts=f"{today}T09:30:00+05:30")
+
+    healed = ll.heal_out_of_session_level_mitigations("NIFTY")
+    assert [(h["strike"], h["was"]) for h in healed] == [(25800.0, "swept")]
+    by_strike = {float(lv["strike"]): lv for lv in store.list_mitigated_levels("NIFTY")
+                 + store.list_active_levels("NIFTY", include_broken_today=False, session_date=None)}
+    assert by_strike[25800.0]["status"] == "active" and by_strike[25800.0]["invalidate_ts"] is None
+    assert by_strike[25750.0]["status"] == "swept"
+    assert ll.heal_out_of_session_level_mitigations("NIFTY") == []  # idempotent
+
+    # quiet session bars: _apply_breaks heals then leaves the reopened level ACTIVE
+    quiet = [_bar(_ts(9, 0, today), 25790, 25815, 25785, 25795),
+             _bar(_ts(9, 15, today), 25780, 25795, 25770, 25785)]
+    assert live._apply_breaks("NIFTY", quiet) == 0
+    assert store.list_active_levels("NIFTY", session_date=prior)[0]["strike"] == 25800.0
+
+
+def test_pre_open_bar_excluded_from_detector_and_fvg_inputs():
+    """evaluate_symbol_cash_sr filters 09:00 before detect_strike_sr / detect_fvgs."""
+    from analytics.level_ledger import session_bars
+
+    day = "2026-12-04"
+    raw = [
+        _bar(_ts(9, 0, day), 25790, 25815, 25785, 25795),
+        _bar(_ts(9, 15, day), 25780, 25795, 25770, 25785),
+        _bar(_ts(9, 30, day), 25785, 25800, 25775, 25790),
+    ]
+    kept = session_bars(raw)
+    assert [b.start_ts for b in kept] == [_ts(9, 15, day), _ts(9, 30, day)]
+    # the same helper the live path uses: a lone 09:00 bar must not reach the detector
+    assert session_bars([_bar(_ts(9, 0, day), 1, 1, 1, 1)]) == []

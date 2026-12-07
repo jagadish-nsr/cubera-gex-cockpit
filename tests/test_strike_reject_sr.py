@@ -557,3 +557,30 @@ def test_late_paper_attach_fills_at_the_current_premium(tmp_path, monkeypatch):
 def test_late_paper_attach_refused_inside_mint_cutoff(tmp_path, monkeypatch):
     idea, trades = _late_attach_idea(tmp_path, monkeypatch, hh=15)
     assert trades == []
+
+
+def test_spot_inval_prefers_last_mark_over_assumed_sl(tmp_path, monkeypatch):
+    """No live LTP at invalidation: book the prior mark, not the stop level."""
+    ideas, sr_store, prices = _ideas_env(tmp_path, monkeypatch, ltp=100.0)
+    monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
+    idea = ideas.mint_idea_for_level(_bn_level(64000.0, "upper"), spot=63990.0)
+    assert idea["opt_type"] == "PE" and idea["spot_invalidation"] == 64100.0
+    prices["ltp"] = 88.0
+    assert ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=63950.0) == []
+    assert sr_store.get_idea(idea["idea_id"])["current_ltp"] == 88.0
+    prices["ltp"] = None
+    # 5m close above the 1-strike-against level after mint (same calendar day as the idea)
+    day = idea["session_date"]
+    bars = [_bar(_ts(13, 5, day), 64050, 64120, 64040, 64110)]
+    monkeypatch.setattr("sentinel.storage.db.list_recent_bars", lambda *a, **k: bars)
+    events = ideas.evaluate_ideas_lifecycle("BANKNIFTY", spot=64120.0)
+    assert events == [{
+        "idea_id": idea["idea_id"],
+        "status": "INVALIDATED",
+        "exit_price": 88.0,
+        "exit_basis": "last_mark",
+    }]
+    closed = sr_store.get_idea(idea["idea_id"])
+    assert closed["exit_price"] == 88.0
+    assert closed["meta"]["exit_basis"] == "last_mark"
+    assert closed["exit_price"] != closed["option_sl"]

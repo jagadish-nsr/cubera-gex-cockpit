@@ -11,8 +11,9 @@
    target)``. An exit equal to the target premium is therefore a level, not a fill. Those
    rows get ``meta.exit_basis = assumed_option_target`` so the card says so.
 
-3. **POCs.** Before the session filter, the 09:00 pre-open 15m bucket could sweep or run a
-   prior-session POC. Those rows are reopened and re-scanned from session bars (09:15 on) only.
+3. **Levels / POCs.** Before the session filter, the 09:00 pre-open 15m bucket could sweep or
+   run a prior-session strike level or POC. Those rows are reopened and re-scanned from
+   session bars (09:15 on) only.
 
 Dry run by default. ``--apply`` writes a timestamped backup of ``strike_sr.db`` first.
 
@@ -176,6 +177,23 @@ def plan_poc_heals(strike_db: Path) -> list[dict]:
     return out
 
 
+def plan_level_heals(strike_db: Path) -> list[dict]:
+    """Swept/run strike levels whose invalidate stamp lies outside the cash session."""
+    from analytics.level_ledger import in_session
+
+    out: list[dict] = []
+    with _ro(strike_db) as con:
+        for r in con.execute(
+            "SELECT symbol, strike, kind, session_date, status, invalidate_ts FROM strike_sr_levels "
+            "WHERE status IN ('swept','run') AND invalidate_ts IS NOT NULL "
+            "ORDER BY symbol, strike"
+        ):
+            ts = datetime.fromisoformat(str(r["invalidate_ts"]))
+            if not in_session(ts):
+                out.append(dict(r))
+    return out
+
+
 def _session_bars_from_sentinel(sentinel_db: Path, sym: str, since: str):
     from analytics.strike_reject_sr import OhlcBar
 
@@ -217,6 +235,30 @@ def apply_poc_heals(strike_db: Path, sentinel_db: Path, plans: list[dict]) -> li
     return events
 
 
+def apply_level_heals(strike_db: Path, sentinel_db: Path, plans: list[dict]) -> list[dict]:
+    """Reopen the planned levels, then re-scan ACTIVE levels of those symbols from session bars."""
+    from analytics.level_ledger import heal_out_of_session_level_mitigations
+    from analytics.strike_sr_live import _apply_breaks
+    from data.journal import strike_sr_store as store
+
+    store._DB_PATH = strike_db  # type: ignore[attr-defined]
+    store._SCHEMA_READY = False  # type: ignore[attr-defined]
+    events: list[dict] = []
+    for sym in sorted({p["symbol"] for p in plans}):
+        heal_out_of_session_level_mitigations(sym)
+        sessions = [
+            str(lv.get("session_date") or "")
+            for lv in store.list_active_levels(sym, include_broken_today=False, session_date=None)
+            if lv.get("session_date")
+        ]
+        if not sessions:
+            continue
+        bars = _session_bars_from_sentinel(sentinel_db, sym, min(sessions))
+        n = _apply_breaks(sym, bars)
+        events.append({"symbol": sym, "rescanned": n})
+    return events
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=Path, default=ROOT, help="worktree whose DBs to repair")
@@ -240,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
 
     idea_plans = plan_idea_repairs(strike_db, paper_db)
     poc_plans = [] if args.skip_pocs else plan_poc_heals(strike_db)
+    level_plans = [] if args.skip_pocs else plan_level_heals(strike_db)
     exit_plans = plan_assumed_exits(strike_db)
     print(f"[exits] {len(exit_plans)} TARGET_HIT exits booked at the target premium (not observed)")
     for p in exit_plans:
@@ -250,6 +293,11 @@ def main(argv: list[str] | None = None) -> int:
             f"  {p['idea_id']}: tier {p['old_tier']} -> {p['new_tier']}, "
             f"reject_count {p['old_reject_count']} -> {p['new_reject_count']}"
         )
+    print(f"[levels] {len(level_plans)} mitigated outside the session")
+    for p in level_plans:
+        print(
+            f"  {p['symbol']} {p['strike']} {p['kind']}: {p['status']} at {p['invalidate_ts']}"
+        )
     print(f"[pocs] {len(poc_plans)} mitigated outside the session")
     for p in poc_plans:
         print(f"  {p['symbol']} {p['level_type']} {p['price']}: {p['status']} at {p['mitigated_ts']}")
@@ -257,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.apply:
         print("dry run: nothing written (add --apply)")
         return 0
-    if not (idea_plans or poc_plans or exit_plans):
+    if not (idea_plans or poc_plans or level_plans or exit_plans):
         print("nothing to repair")
         return 0
 
@@ -273,6 +321,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[ideas] repaired {apply_idea_repairs(strike_db, idea_plans)}")
     print(f"[exits] marked {apply_assumed_exits(strike_db, exit_plans)}")
+    if level_plans:
+        for ev in apply_level_heals(strike_db, sentinel_db, level_plans):
+            print(f"[levels] rescan: {ev}")
+        print("[levels] reopened and re-scanned from session bars")
     if poc_plans:
         for ev in apply_poc_heals(strike_db, sentinel_db, poc_plans):
             print(f"[pocs] rescan: {ev}")

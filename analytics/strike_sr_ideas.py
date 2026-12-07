@@ -520,8 +520,13 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
                     break
 
         if inval_hit:
+            # Prefer a live premium; then the last real mark on the idea; only then the
+            # stop level (which is assumed, not a fill).
+            last_mark = float(idea.get("current_ltp") or 0)
             if has_ltp:
                 exit_px, basis = float(curr), "observed"
+            elif last_mark > 0:
+                exit_px, basis = last_mark, "last_mark"
             else:
                 exit_px, basis = float(idea.get("option_sl") or entry), "assumed_option_sl"
             _close_idea(idea_id, pt_id, exit_px, "SPOT_INVAL", exit_basis=basis)
@@ -557,17 +562,25 @@ def settle_unfilled_ideas(now: datetime | None = None) -> list[dict[str, Any]]:
         if day > today or (day == today and not after_close):
             continue
         mark = float(idea.get("current_ltp") or 0)
+        meta = dict(idea.get("meta") or {}) if isinstance(idea.get("meta"), dict) else {}
+        if mark > 0:
+            meta["exit_basis"] = "last_mark"
         store.update_idea_outcome(
             idea["idea_id"],
             status="SESSION_END",
             exit_price=mark if mark > 0 else None,
             exit_reason="SESSION_END",
+            meta=meta if mark > 0 else None,
         )
         log.info(
             "Strike S/R idea %s settled SESSION_END without a paper trade (last mark %s)",
             idea["idea_id"], f"{mark:.2f}" if mark > 0 else "none",
         )
-        out.append({"idea_id": idea["idea_id"], "status": "SESSION_END", "exit_price": mark or None})
+        out.append({
+            "idea_id": idea["idea_id"], "status": "SESSION_END",
+            "exit_price": mark or None,
+            "exit_basis": "last_mark" if mark > 0 else None,
+        })
     return out
 
 

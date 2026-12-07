@@ -4395,10 +4395,14 @@
         // The exit is a level the engine booked, not a premium it saw: no P&L figure.
         const what = basis === "assumed_option_sl" ? "stop" : "target";
         times.push(`<span title="No live premium at the close; the ${what} premium was booked. Real fill unknown.">Booked at ${what} ${fmtPx(exitPx)} · assumed, fill not observed</span>`);
-      } else if (hasExit) {
-        const label = String(idea.status || "").toUpperCase() === "SESSION_END" ? "Last mark" : "Exit";
+      } else if (hasExit && (basis === "last_mark" || String(idea.status || "").toUpperCase() === "SESSION_END")) {
+        // A prior mark kept on the idea, not a fill seen at the close. Still show P&L vs entry,
+        // but never label it as Exit.
         const inr = lot ? ` · ${fmtSigned(pts * lot)}/lot` : "";
-        times.push(`<span class="${cls}">${label} ${fmtPx(exitPx)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts${inr})</span>`);
+        times.push(`<span class="${cls}" title="Last premium mark kept on the idea; not an observed fill at the close.">Last mark ${fmtPx(exitPx)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts${inr})</span>`);
+      } else if (hasExit) {
+        const inr = lot ? ` · ${fmtSigned(pts * lot)}/lot` : "";
+        times.push(`<span class="${cls}">Exit ${fmtPx(exitPx)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts${inr})</span>`);
       } else {
         times.push(`<span>Exit price not recorded</span>`);
       }

@@ -436,6 +436,34 @@ def heal_out_of_session_poc_mitigations(sym: str) -> list[dict[str, Any]]:
     return healed
 
 
+def heal_out_of_session_level_mitigations(sym: str) -> list[dict[str, Any]]:
+    """Reopen strike levels whose swept/run stamp came from a bar outside the cash session.
+
+    Same heal as for POCs: a legacy 09:00 pre-open mitigation must not leave a level terminal
+    forever. The next ``_apply_breaks`` pass re-decides it from session bars only.
+    """
+    from data.journal import strike_sr_store as store
+
+    healed: list[dict[str, Any]] = []
+    for lv in store.list_mitigated_levels(sym, statuses=("swept", "run")):
+        ts = _parse_iso(lv.get("invalidate_ts"))
+        if ts is None or in_session(ts):
+            continue
+        store.reopen_level(
+            str(lv["symbol"]), float(lv["strike"]), str(lv["kind"]), str(lv["session_date"]),
+        )
+        healed.append(
+            {"symbol": lv["symbol"], "strike": lv["strike"], "kind": lv["kind"],
+             "session_date": lv["session_date"], "was": lv["status"],
+             "invalidate_ts": lv.get("invalidate_ts")}
+        )
+        log.warning(
+            "strike_sr level healed: %s %.0f %s was %s at %s (outside cash session) -> active",
+            lv["symbol"], float(lv["strike"]), lv["kind"], lv["status"], lv.get("invalidate_ts"),
+        )
+    return healed
+
+
 def apply_poc_mitigation(sym: str, bars_15m: Sequence[Any]) -> list[dict[str, Any]]:
     """Sweep/run check on every ACTIVE POC using completed 15m bars (session bars only)."""
     from data.journal import strike_sr_store as store
