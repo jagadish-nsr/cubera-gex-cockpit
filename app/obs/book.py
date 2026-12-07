@@ -65,6 +65,10 @@ def book_fields(data) -> dict:
             "put_wall": _num(getattr(levels, "put_wall", None)),
             "flip": _num(getattr(levels, "flip", None)),
             "sign": _sign_word(net),
+            # oi_stale is the 30h end-of-day test; a frozen intraday (LKGS) book shows here.
+            "degraded": bool(getattr(data, "is_degraded", False)),
+            "degraded_reason": getattr(data, "degraded_reason", None) or None,
+            "circuit_state": getattr(data, "circuit_state", None),
         }
     except Exception:
         return {"symbol": symbol}
