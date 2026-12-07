@@ -905,7 +905,7 @@ def test_silence_watchdog_schedules_resync_on_stale_ticks(monkeypatch):
     monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
     monkeypatch.setattr(
         mgr, "_schedule_gap_resync",
-        lambda iid, sym: called.append((iid, sym)),
+        lambda iid, sym, **k: called.append((iid, sym)),
     )
     monkeypatch.setattr(
         "sentinel.feed.live.list_recent_bars",
@@ -916,7 +916,7 @@ def test_silence_watchdog_schedules_resync_on_stale_ticks(monkeypatch):
 
 
 def test_silence_watchdog_ignores_historical_hole_when_tip_fresh(monkeypatch):
-    """11 Nov Sensex: mid-window hole + fresh ticks must not spam resync."""
+    """11 Nov / 4 Dec Sensex: mid-window hole + fresh ticks must not spam resync."""
     import time as _time
     from types import SimpleNamespace
     from sentinel.feed.live import LiveSentinelManager
@@ -929,7 +929,7 @@ def test_silence_watchdog_ignores_historical_hole_when_tip_fresh(monkeypatch):
     monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
     monkeypatch.setattr(
         mgr, "_schedule_gap_resync",
-        lambda iid, sym: called.append((iid, sym)),
+        lambda iid, sym, **k: called.append((iid, sym)),
     )
     # Non-empty bars so poll evaluates trailing gap; force trailing=0.
     monkeypatch.setattr(
@@ -939,7 +939,34 @@ def test_silence_watchdog_ignores_historical_hole_when_tip_fresh(monkeypatch):
     monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 0)
     monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 5)
     mgr._poll_silent_instruments()
-    assert called == []
+    # Other watch-list symbols may still heal (no live tip). Sensex tip must not.
+    assert ("SENSEX-FUT", "SENSEX") not in called
+
+
+def test_silence_watchdog_heals_stuck_internal_hole_even_with_live_tip(monkeypatch):
+    """Tip-alive still resyncs when the mid-window hole itself is stuck-sized (≥8m)."""
+    import time as _time
+    from types import SimpleNamespace
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    mgr._aggregators["SENSEX-FUT"] = object()
+    mgr._instrument_symbol["SENSEX-FUT"] = "SENSEX"
+    mgr._last_tick_time["SENSEX-FUT"] = _time.time()
+    called = []
+    monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
+    monkeypatch.setattr(
+        mgr, "_schedule_gap_resync",
+        lambda iid, sym, **k: called.append((iid, sym)),
+    )
+    monkeypatch.setattr(
+        "sentinel.feed.live.list_recent_bars",
+        lambda *a, **k: [SimpleNamespace(start_ts=datetime.now(timezone.utc))],
+    )
+    monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 0)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 8)
+    mgr._poll_silent_instruments()
+    assert ("SENSEX-FUT", "SENSEX") in called
 
 
 def test_trailing_1m_gap_minutes_ignores_mid_window_hole():
@@ -971,7 +998,7 @@ def test_silence_watchdog_heals_when_latest_bar_lags(monkeypatch):
     monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
     monkeypatch.setattr(
         mgr, "_schedule_gap_resync",
-        lambda iid, sym: called.append((iid, sym)),
+        lambda iid, sym, **k: called.append((iid, sym)),
     )
     monkeypatch.setattr(
         "sentinel.feed.live.list_recent_bars",
@@ -1000,9 +1027,10 @@ def test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag(monke
     mgr._last_tick_time["SENSEX-FUT"] = _time.time()
     called = []
     monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
-    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym: called.append((iid, sym)))
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym, **k: called.append((iid, sym)))
     monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
     monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 3)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 0)
     mgr._poll_silent_instruments()
     assert ("SENSEX-FUT", "SENSEX") not in called
 
@@ -1018,9 +1046,10 @@ def test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck(monkeypa
     mgr._last_tick_time["NIFTY-FUT"] = _time.time()
     called = []
     monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
-    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym: called.append((iid, sym)))
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym, **k: called.append((iid, sym)))
     monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
     monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 10)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 0)
     mgr._poll_silent_instruments()
     assert ("NIFTY-FUT", "NIFTY") in called
 

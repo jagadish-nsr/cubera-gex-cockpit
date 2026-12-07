@@ -91,7 +91,13 @@ _STATUS: dict = {
     "ws_symbol_ticks": {},     # symbol → int tick count
     "last_tick_epoch": None,
     "started_at": None,
+    "silent_reconnects": 0,    # sockets dropped by the frame-silence watchdog this process
+    "last_silent_reconnect_epoch": None,
 }
+# A socket that stays open but stops delivering frames (half-open TCP, upstream stall) never
+# raises, so the read loop would sit on its 1 s timeout forever. In the continuous session the
+# three index spots alone tick many times a second, so a minute of silence is a dead feed.
+FRAME_SILENCE_RECONNECT_S = 60.0
 _STOP = threading.Event()
 _RECONNECT = threading.Event()
 _THREAD: threading.Thread | None = None
@@ -422,6 +428,20 @@ def _handle_opt_tick(pkt: dict, info: dict) -> None:
     _STATUS["last_tick_epoch"] = int(time.time())
 
 
+def frame_silence_exceeded(
+    last_frame_mono: float,
+    now_mono: float,
+    *,
+    session_open: bool,
+    limit_s: float = FRAME_SILENCE_RECONNECT_S,
+) -> bool:
+    """True when the continuous session is open and no data frame arrived for ``limit_s``.
+
+    Off-session silence is normal (the exchange sends nothing), so it never trips.
+    """
+    return bool(session_open) and (now_mono - last_frame_mono) >= float(limit_s)
+
+
 # ── Main WS run loop ─────────────────────────────────────────────────────────────────────────────
 
 def _run(symbols: tuple[str, ...]) -> None:
@@ -541,6 +561,8 @@ def _run(symbols: tuple[str, ...]) -> None:
             None if continuous_open else "Pre-open: index spot/VIX only (futures from 09:15)"
         )
         conn_started = time.monotonic()
+        last_frame_mono = conn_started
+        open_since_mono: float | None = None  # first moment this connection saw the session open
         ws.settimeout(1.0)
 
         spot_sec_set = set(spot_ids.values()) | {_VIX_SCRIP}
@@ -552,6 +574,25 @@ def _run(symbols: tuple[str, ...]) -> None:
                     break
                 if not config.is_spot_ingest_open():
                     _STATUS["ws_error"] = "Spot ingest asleep (pre-open 09:00 – FNO close)"
+                    break
+
+                # Silence counts only from when the session opened on this connection, so a
+                # quiet pre-open auction cannot trip the watchdog at 09:15.
+                session_open = config.is_market_open()
+                if session_open and open_since_mono is None:
+                    open_since_mono = time.monotonic()
+                silence_from = max(last_frame_mono, open_since_mono or 0.0)
+                if frame_silence_exceeded(
+                    silence_from, time.monotonic(), session_open=session_open,
+                ):
+                    quiet_s = time.monotonic() - silence_from
+                    _STATUS["silent_reconnects"] = int(_STATUS.get("silent_reconnects") or 0) + 1
+                    _STATUS["last_silent_reconnect_epoch"] = int(time.time())
+                    _STATUS["ws_error"] = f"Silent socket: no frames for {quiet_s:.0f}s, reconnecting"
+                    log.warning(
+                        "Dhan feed silent for %.0fs in the continuous session (reconnect #%d)",
+                        quiet_s, _STATUS["silent_reconnects"],
+                    )
                     break
 
                 # Connected in the auction: add futures/options once continuous open hits.
@@ -609,6 +650,8 @@ def _run(symbols: tuple[str, ...]) -> None:
 
                 if opcode == websocket.ABNF.OPCODE_CLOSE:
                     break
+
+                last_frame_mono = time.monotonic()
 
                 if not isinstance(frame, (bytes, bytearray)) or len(frame) < _HEADER_LEN:
                     continue
@@ -724,4 +767,6 @@ def get_status() -> dict:
         "ws_symbol_ticks": dict(_STATUS.get("ws_symbol_ticks", {})),
         "last_tick_age_s": round(time.time() - last, 1) if last else None,
         "is_live": is_ws_live(),
+        "silent_reconnects": int(_STATUS.get("silent_reconnects") or 0),
+        "last_silent_reconnect_epoch": _STATUS.get("last_silent_reconnect_epoch"),
     }

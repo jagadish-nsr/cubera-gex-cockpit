@@ -869,19 +869,24 @@ class LiveSentinelManager:
             need_trail = (
                 silent_sec >= _TICK_SILENCE_SEC or trail_gap >= _GAP_RESYNC_MINUTES
             )
-            need_internal = internal_gap >= _INTERNAL_GAP_RESYNC_MINUTES
             # Boot with today's bars already on disk but no tick yet this process:
             # trailing_gap heals the prod-style hard stop. Cold start (no bars)
             # waits for the normal session sync — do not spam.
             # A live aggregator with fresh ticks owns the tip. Resetting it
-            # because history lags a few minutes loops (Sensex 1 Dec). Still
-            # allow an internal-hole fill when the tip is live (3-Dec Sensex).
-            if (
+            # because history lags a few minutes loops (Sensex 1 Dec / 4 Dec:
+            # 27 resyncs on internal_gap=2m with tick_age 0–2s while bars
+            # still finished 376/376). Heal mid-window holes only when the tip
+            # is dead, or when the internal hole itself is stuck-sized.
+            tip_owns = (
                 ticks_fresh
                 and aggregator_live
                 and trail_gap < _GAP_RESYNC_STUCK_MINUTES
-                and not need_internal
-            ):
+            )
+            if tip_owns:
+                need_internal = internal_gap >= _GAP_RESYNC_STUCK_MINUTES
+            else:
+                need_internal = internal_gap >= _INTERNAL_GAP_RESYNC_MINUTES
+            if tip_owns and not need_internal:
                 continue
             if need_trail or need_internal:
                 log.warning(
