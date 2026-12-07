@@ -470,17 +470,20 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
             # Book the premium actually seen. A spot-leg target with the option still
             # below its premium target must not be filled at the premium target.
             if has_ltp:
-                exit_px = float(curr)
+                exit_px, basis = float(curr), "observed"
             elif target_leg == "option":
-                exit_px = opt_tgt
+                exit_px, basis = opt_tgt, "assumed_option_target"
             else:
-                exit_px = float(idea.get("current_ltp") or entry)
-            _close_idea(idea_id, pt_id, exit_px, "TARGET", target_leg=target_leg)
+                exit_px, basis = float(idea.get("current_ltp") or entry), "last_mark"
+            _close_idea(
+                idea_id, pt_id, exit_px, "TARGET", target_leg=target_leg, exit_basis=basis
+            )
             events.append({
                 "idea_id": idea_id,
                 "status": "TARGET_HIT",
                 "exit_price": exit_px,
                 "target_leg": target_leg,
+                "exit_basis": basis,
             })
             continue
 
@@ -517,11 +520,55 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
                     break
 
         if inval_hit:
-            exit_px = float(curr) if has_ltp else float(idea.get("option_sl") or entry)
-            _close_idea(idea_id, pt_id, exit_px, "SPOT_INVAL")
-            events.append({"idea_id": idea_id, "status": "INVALIDATED", "exit_price": exit_px})
+            if has_ltp:
+                exit_px, basis = float(curr), "observed"
+            else:
+                exit_px, basis = float(idea.get("option_sl") or entry), "assumed_option_sl"
+            _close_idea(idea_id, pt_id, exit_px, "SPOT_INVAL", exit_basis=basis)
+            events.append({
+                "idea_id": idea_id, "status": "INVALIDATED", "exit_price": exit_px,
+                "exit_basis": basis,
+            })
 
     return events
+
+
+def settle_unfilled_ideas(now: datetime | None = None) -> list[dict[str, Any]]:
+    """Close ACTIVE ideas that have no paper trade once their session is over.
+
+    Paper settlement only closes an idea through its paper trade, and the live lifecycle
+    stops at the cash close. An idea with no paper trade (auto paper off, or minted too
+    late to fill) would otherwise stay ACTIVE forever. It closes as ``SESSION_END`` at the
+    last real premium mark it had; it never invents an exit price.
+    Idempotent. An idea of the current session is left alone until the cash close.
+    """
+    from data.session_calendar import clock_for
+
+    when = now or datetime.now(IST)
+    when = when.replace(tzinfo=IST) if when.tzinfo is None else when.astimezone(IST)
+    today = when.date().isoformat()
+    minute = when.hour * 60 + when.minute
+    after_close = minute >= int(clock_for(when.date()).cash_close_min)
+    out: list[dict[str, Any]] = []
+    for idea in store.list_ideas(None, session_date=None, status="ACTIVE", limit=500):
+        if idea.get("paper_trade_id"):
+            continue  # settled with its paper trade (data/journal/paper_settlement.py)
+        day = str(idea.get("session_date") or "")
+        if day > today or (day == today and not after_close):
+            continue
+        mark = float(idea.get("current_ltp") or 0)
+        store.update_idea_outcome(
+            idea["idea_id"],
+            status="SESSION_END",
+            exit_price=mark if mark > 0 else None,
+            exit_reason="SESSION_END",
+        )
+        log.info(
+            "Strike S/R idea %s settled SESSION_END without a paper trade (last mark %s)",
+            idea["idea_id"], f"{mark:.2f}" if mark > 0 else "none",
+        )
+        out.append({"idea_id": idea["idea_id"], "status": "SESSION_END", "exit_price": mark or None})
+    return out
 
 
 def _close_idea(
@@ -531,12 +578,19 @@ def _close_idea(
     reason: str,
     *,
     target_leg: str | None = None,
+    exit_basis: str | None = None,
 ) -> None:
+    """Close the idea (and its paper leg). ``exit_basis`` says where ``exit_px`` came from:
+    ``observed`` (a live premium), ``last_mark`` (the last real mark) or ``assumed_*`` (no
+    premium was available, a level was booked). The card shows assumed exits as such."""
     meta = None
-    if target_leg:
+    if target_leg or exit_basis:
         existing = store.get_idea(idea_id) or {}
         meta = dict(existing.get("meta") or {}) if isinstance(existing.get("meta"), dict) else {}
-        meta["target_leg"] = target_leg
+        if target_leg:
+            meta["target_leg"] = target_leg
+        if exit_basis:
+            meta["exit_basis"] = exit_basis
     store.update_idea_outcome(
         idea_id,
         status="TARGET_HIT" if reason == "TARGET" else "INVALIDATED",

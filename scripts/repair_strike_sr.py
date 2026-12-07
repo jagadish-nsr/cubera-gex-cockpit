@@ -7,7 +7,11 @@
    ``meta.reject_count`` from it and keeps the overwritten values as ``meta.tier_now`` /
    ``meta.reject_count_now``. Only ideas with a paper trade can be repaired; the rest are left.
 
-2. **POCs.** Before the session filter, the 09:00 pre-open 15m bucket could sweep or run a
+2. **Exits.** Before commit 74f4944 a target hit was booked at ``max(premium seen, premium
+   target)``. An exit equal to the target premium is therefore a level, not a fill. Those
+   rows get ``meta.exit_basis = assumed_option_target`` so the card says so.
+
+3. **POCs.** Before the session filter, the 09:00 pre-open 15m bucket could sweep or run a
    prior-session POC. Those rows are reopened and re-scanned from session bars (09:15 on) only.
 
 Dry run by default. ``--apply`` writes a timestamped backup of ``strike_sr.db`` first.
@@ -111,6 +115,51 @@ def apply_idea_repairs(strike_db: Path, plans: list[dict]) -> int:
     return n
 
 
+def plan_assumed_exits(strike_db: Path) -> list[dict]:
+    """TARGET_HIT ideas closed by the code before 74f4944 at exactly the premium target.
+
+    That code booked a spot-leg target at ``max(premium seen, premium target)``, so an exit
+    equal to the target premium was a level, not a fill (the premium seen was at or below
+    it). Rows with no ``meta.target_leg`` / ``meta.exit_basis`` predate the fix. An exit
+    above the target premium was an observed fill and is left alone.
+    """
+    out: list[dict] = []
+    with _ro(strike_db) as con:
+        for r in con.execute(
+            "SELECT idea_id, option_target, exit_price, meta_json FROM strike_sr_ideas "
+            "WHERE status='TARGET_HIT' AND exit_price IS NOT NULL ORDER BY created_ts"
+        ):
+            meta = json.loads(r["meta_json"] or "{}")
+            if meta.get("exit_basis") or meta.get("target_leg"):
+                continue
+            if abs(float(r["exit_price"]) - float(r["option_target"])) < 0.011:
+                out.append({"idea_id": r["idea_id"], "exit_price": r["exit_price"]})
+    return out
+
+
+def apply_assumed_exits(strike_db: Path, plans: list[dict]) -> int:
+    n = 0
+    con = sqlite3.connect(str(strike_db), timeout=30)
+    try:
+        for p in plans:
+            row = con.execute(
+                "SELECT meta_json FROM strike_sr_ideas WHERE idea_id=?", (p["idea_id"],)
+            ).fetchone()
+            if row is None:
+                continue
+            meta = json.loads(row[0] or "{}")
+            meta["exit_basis"] = "assumed_option_target"
+            con.execute(
+                "UPDATE strike_sr_ideas SET meta_json=? WHERE idea_id=?",
+                (json.dumps(meta), p["idea_id"]),
+            )
+            n += 1
+        con.commit()
+    finally:
+        con.close()
+    return n
+
+
 def plan_poc_heals(strike_db: Path) -> list[dict]:
     """Swept/run POCs whose mitigation stamp lies outside the cash session."""
     from analytics.level_ledger import in_session
@@ -191,6 +240,10 @@ def main(argv: list[str] | None = None) -> int:
 
     idea_plans = plan_idea_repairs(strike_db, paper_db)
     poc_plans = [] if args.skip_pocs else plan_poc_heals(strike_db)
+    exit_plans = plan_assumed_exits(strike_db)
+    print(f"[exits] {len(exit_plans)} TARGET_HIT exits booked at the target premium (not observed)")
+    for p in exit_plans:
+        print(f"  {p['idea_id']}: exit {p['exit_price']} -> meta.exit_basis=assumed_option_target")
     print(f"[ideas] {len(idea_plans)} to repair")
     for p in idea_plans:
         print(
@@ -204,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.apply:
         print("dry run: nothing written (add --apply)")
         return 0
-    if not (idea_plans or poc_plans):
+    if not (idea_plans or poc_plans or exit_plans):
         print("nothing to repair")
         return 0
 
@@ -219,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"backup: {backup}")
 
     print(f"[ideas] repaired {apply_idea_repairs(strike_db, idea_plans)}")
+    print(f"[exits] marked {apply_assumed_exits(strike_db, exit_plans)}")
     if poc_plans:
         for ev in apply_poc_heals(strike_db, sentinel_db, poc_plans):
             print(f"[pocs] rescan: {ev}")
