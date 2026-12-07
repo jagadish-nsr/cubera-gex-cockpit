@@ -463,6 +463,39 @@ def reopen_poc(poc_id: int) -> None:
             conn.commit()
 
 
+def reopen_level(symbol: str, strike: float, kind: str, session_date: str) -> None:
+    """Put a swept/run level back to ACTIVE (clears the mitigation stamp). Same heal as reopen_poc."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                """
+                UPDATE strike_sr_levels
+                SET status='active', invalidate_ts=NULL, pending_run_ts=NULL, last_seen_ts=?
+                WHERE symbol=? AND strike=? AND kind=? AND session_date=?
+                  AND status IN ('swept', 'run')
+                """,
+                (_now_ist().isoformat(), symbol, float(strike), kind, session_date),
+            )
+            conn.commit()
+
+
+def list_mitigated_levels(symbol: str, *, statuses: tuple[str, ...] = ("swept", "run")) -> list[dict[str, Any]]:
+    """Swept/run levels for the heal that reopens out-of-session mitigations."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    if not statuses:
+        return []
+    q = ",".join("?" * len(statuses))
+    with _conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM strike_sr_levels WHERE symbol=? AND status IN ({q}) "
+            "ORDER BY session_date DESC, strike DESC",
+            (sym, *statuses),
+        ).fetchall()
+    return [_row_to_level(r) for r in rows]
+
+
 def set_level_pending(
     symbol: str, strike: float, kind: str, session_date: str, pending_ts: str | None
 ) -> None:

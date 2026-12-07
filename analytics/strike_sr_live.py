@@ -168,6 +168,12 @@ def _apply_breaks(
     counted = counted or {}
     step = float(config.strike_step_for(sym))
     n = 0
+    try:
+        from analytics.level_ledger import heal_out_of_session_level_mitigations
+
+        heal_out_of_session_level_mitigations(sym)
+    except Exception:
+        log.debug("strike_sr level heal failed", exc_info=True)
     for prev in store.list_active_levels(sym, include_broken_today=False, session_date=None):
         session_date = prev.get("session_date") or ""
         last = _last_reject_ts(prev)
@@ -228,8 +234,12 @@ def evaluate_symbol_cash_sr(
             bars_5 = [b for b in aggregate_bars(list(bars_1m), target_minutes=5) if not getattr(b, "incomplete", False)]
             bars_15 = [b for b in aggregate_bars(list(bars_1m), target_minutes=15) if not getattr(b, "incomplete", False)]
 
-    b5 = _bars_to_ohlc(list(bars_5 or []))
-    b15 = _bars_to_ohlc(list(bars_15 or []))
+    from analytics.level_ledger import session_bars
+
+    # session_only on the store is date-only: a stored/synthesized 09:00 pre-open bucket can
+    # still arrive. Rejects, FVGs and mitigation must all ignore it.
+    b5 = session_bars(_bars_to_ohlc(list(bars_5 or [])))
+    b15 = session_bars(_bars_to_ohlc(list(bars_15 or [])))
     if len(b5) < 6:
         return {"symbol": sym, "levels": [], "alerts": [], "reason": "insufficient_cash_bars"}
 
