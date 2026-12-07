@@ -6,6 +6,7 @@ Every FIRE/SCOUT carries an evidence pack the trader can double-check.
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -303,6 +304,113 @@ def state_from_score(score: float, hard_blocks: list[str]) -> GoState:
     if score >= SCOUT_MIN:
         return "SCOUT"
     return "HOLD"
+
+
+def apply_book_conflict_cap(
+    *,
+    levels: Any,
+    state: GoState,
+    size: SizeTier,
+    soft: list[str],
+    thesis: str,
+) -> tuple[GoState, SizeTier, str]:
+    """Book/flip or GEX↔DEX conflict means no new risk at full size (CLAUDE.md).
+
+    Always records the soft flag so the trader sees the conflict. Only FIRE is
+    capped: a conflicted book may still be SCOUT (small, human-confirmed) but never
+    FIRE, and a non-HOLD size drops to SCOUT. This is a de-size, not a direction
+    call, and it never promotes a state.
+    """
+    from regime.classify import conflict_flags
+
+    book_conflict, dex_conflict = conflict_flags(levels)
+    if not (book_conflict or dex_conflict):
+        return state, size, thesis
+    reasons: list[str] = []
+    if book_conflict:
+        if "book_flip_conflict" not in soft:
+            soft.append("book_flip_conflict")
+        reasons.append("book/flip conflict")
+    if dex_conflict:
+        if "gex_dex_conflict" not in soft:
+            soft.append("gex_dex_conflict")
+        reasons.append("GEX/DEX conflict")
+    if state == "HOLD":
+        return state, size, thesis
+    new_size: SizeTier = "SCOUT"
+    if state == "FIRE":
+        thesis = f"SCOUT — {' + '.join(reasons)}, de-size and wait for confirmation. " + thesis
+        return "SCOUT", new_size, thesis
+    return state, new_size, thesis
+
+
+def apply_spot_gap_cap(
+    *,
+    spot_gap: dict | None,
+    state: GoState,
+    size: SizeTier,
+    soft: list[str],
+    thesis: str,
+) -> tuple[GoState, SizeTier, str]:
+    """Quote and chain disagree (or chain spot is missing): the wall/flip distances are
+    measured from the wrong spot, so no FIRE.
+
+    Same shape as ``apply_book_conflict_cap``: the soft flag is always recorded, only
+    FIRE is capped to SCOUT, a non-HOLD size drops to SCOUT, HOLD stays HOLD and nothing
+    is ever promoted. ``spot_gap`` None means the caller did not check, so no change.
+    """
+    import config
+
+    if not spot_gap or spot_gap.get("ok", True):
+        return state, size, thesis
+    flag = "chain_spot_missing" if spot_gap.get("status") == "chain_missing" else "quote_chain_gap"
+    if flag not in soft:
+        soft.append(flag)
+    if state == "HOLD":
+        return state, size, thesis
+    new_size: SizeTier = "SCOUT"
+    if state == "FIRE":
+        thesis = f"SCOUT — {config.spot_gap_note(spot_gap)}, wait for the chain to catch up. " + thesis
+        return "SCOUT", new_size, thesis
+    return state, new_size, thesis
+
+
+def apply_playbook_health_cap(
+    *,
+    health: dict | None,
+    mode: str,
+    strategy_key: str,
+    state: GoState,
+    size: SizeTier,
+    soft: list[str],
+    thesis: str,
+) -> tuple[GoState, SizeTier, str]:
+    """A playbook with enough closed trades and a losing record is de-sized, visibly.
+
+    ``health`` is ``go_efficiency.playbook_health()``: ``mode|strategy_key`` to a verdict.
+    Only ``suspend`` acts, and only as the other caps do: FIRE becomes SCOUT, a non-HOLD size
+    drops to SCOUT, HOLD stays HOLD, nothing is promoted. It never refuses (a human can still
+    confirm a SCOUT) and it is a de-size on the record, not a forecast. None or an unknown
+    playbook means no history, so no change.
+    """
+    if not health:
+        return state, size, thesis
+    row = health.get(f"{mode}|{strategy_key}")
+    if not row or row.get("verdict") != "suspend":
+        return state, size, thesis
+    if "playbook_underperforming" not in soft:
+        soft.append("playbook_underperforming")
+    if state == "HOLD":
+        return state, size, thesis
+    new_size: SizeTier = "SCOUT"
+    if state == "FIRE":
+        note = (
+            f"{strategy_key} is {row['wins']}/{row['n']} winners, net "
+            f"₹{row['net_pnl_inr']:,.0f} over the last {int(row.get('window_days') or 0)} days (live-priced exits), "
+            "de-size and wait for confirmation"
+        )
+        return "SCOUT", new_size, f"SCOUT — {note}. " + thesis
+    return state, new_size, thesis
 
 
 def _inside_corridor(spot: float, put_wall: float, call_wall: float, step: float) -> bool:
@@ -736,6 +844,98 @@ def is_continuation_key(strategy_key: str | None) -> bool:
     return "CONTINUATION" in str(strategy_key or "").upper()
 
 
+# Desk fade / book structures that underperformed on a same-day MAP_OK buyer tape
+# (4-Dec: STRUCTURE / VOL_DISPERSION / ICEBERG_FADE went 0/5 while BN CVD was +301k).
+_DESK_FADE_STRATEGY_KEYS = frozenset({
+    "STRUCTURE",
+    "VOL_DISPERSION",
+    "ICEBERG_FADE",
+})
+# Session CVD floors for "strongly positive" net buyers (futures closing_cvd scale).
+_STRONG_BUYER_CVD = {
+    "NIFTY": 40_000.0,
+    "BANKNIFTY": 100_000.0,
+    "SENSEX": 500.0,
+}
+
+
+def _path_thesis_is_map_ok(rec: dict | None) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if str(rec.get("thesis_outcome") or "").upper() == "MAP_OK":
+        return True
+    raw = rec.get("path_json")
+    try:
+        path = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        path = None
+    if not isinstance(path, list) or not path:
+        return False
+    last = path[-1] if isinstance(path[-1], dict) else {}
+    return str(last.get("thesis_state") or "").upper() == "MAP_OK"
+
+
+def _session_cvd_strong_buyer(symbol: str, rec: dict | None) -> bool:
+    sym = str(symbol or "").upper()
+    floor = float(_STRONG_BUYER_CVD.get(sym, 40_000.0))
+    cvd = None
+    if isinstance(rec, dict) and rec.get("closing_cvd") is not None:
+        try:
+            cvd = float(rec.get("closing_cvd"))
+        except (TypeError, ValueError):
+            cvd = None
+    if cvd is None:
+        try:
+            from pathlib import Path
+            import sqlite3
+
+            root = Path(__file__).resolve().parents[1]
+            db = root / "data" / "sentinel.db"
+            if db.exists():
+                with sqlite3.connect(str(db)) as con:
+                    con.row_factory = sqlite3.Row
+                    day = _ist_now().strftime("%Y-%m-%d")
+                    row = con.execute(
+                        "SELECT closing_cvd FROM sentinel_daily_cvd "
+                        "WHERE trade_date = ? AND (instrument_id = ? OR symbol = ?) "
+                        "ORDER BY updated_at DESC LIMIT 1",
+                        (day, f"{sym}-FUT", sym),
+                    ).fetchone()
+                    if row is not None and row["closing_cvd"] is not None:
+                        cvd = float(row["closing_cvd"])
+        except Exception:
+            cvd = None
+    if cvd is None:
+        bias = str((rec or {}).get("orderflow_bias") or "").upper()
+        return "BUYER" in bias
+    return cvd >= floor
+
+
+def trend_day_desk_fade_veto(symbol: str, strategy_key: str | None) -> str | None:
+    """Soft-veto desk fade structures when the same-day path is MAP_OK and CVD is a strong buyer.
+
+    Paper study only — blocks auto-stage, never auto-executes the opposite side.
+    Returns a skip detail string when the veto fires, else None.
+    """
+    sk = str(strategy_key or "").upper().replace(" ", "_")
+    if sk not in _DESK_FADE_STRATEGY_KEYS:
+        return None
+    sym = str(symbol or "").upper()
+    if sym not in _STRONG_BUYER_CVD:
+        return None
+    try:
+        from data.pre_post_market import get_persisted_auction_record
+
+        rec = get_persisted_auction_record(sym)
+    except Exception:
+        rec = None
+    if not _path_thesis_is_map_ok(rec):
+        return None
+    if not _session_cvd_strong_buyer(sym, rec):
+        return None
+    return "trend_day_map_ok_buyer"
+
+
 def sentinel_side_from_bias(
     *,
     bias: str | None = None,
@@ -883,8 +1083,11 @@ def build_directional_decision(
     sentinel_invalidation: float | None = None,
     sentinel_bias: str | None = None,
     sentinel_category: str | None = None,
+    spot_gap: dict | None = None,
 ) -> GoDecision:
     """Build directional GO from idea/sentinel confluence inputs.
+
+    ``spot_gap`` is ``config.spot_gap_check(...)``; a failing check caps FIRE to SCOUT.
 
     ``chain_ltp`` fills the ATM (or idea) premium when the latch has no LTP —
     required for sentinel-led FIRE (risk + auto-stage).
@@ -1330,6 +1533,12 @@ def build_directional_decision(
         thesis = (
             "SCOUT — touch probability is about 1% and expected value is negative. "
         ) + thesis
+    state, size, thesis = apply_book_conflict_cap(
+        levels=levels, state=state, size=size, soft=soft, thesis=thesis,
+    )
+    state, size, thesis = apply_spot_gap_cap(
+        spot_gap=spot_gap, state=state, size=size, soft=soft, thesis=thesis,
+    )
 
     if state == "HOLD":
         size = "SCOUT"
@@ -1391,6 +1600,7 @@ def build_structure_decision(
     opening_watch: dict | None = None,
     catalyst_risk_level: str | None = None,
     market_open: bool = True,
+    spot_gap: dict | None = None,
 ) -> GoDecision:
     weights = dict(STRUCTURE_WEIGHTS)
     evidence: list[EvidenceItem] = []
@@ -1605,6 +1815,12 @@ def build_structure_decision(
         enter=enter,
     )
     state = state_from_score(score, hard)
+    state, size, thesis = apply_book_conflict_cap(
+        levels=levels, state=state, size=size, soft=soft, thesis=thesis,
+    )
+    state, size, thesis = apply_spot_gap_cap(
+        spot_gap=spot_gap, state=state, size=size, soft=soft, thesis=thesis,
+    )
     if state == "HOLD" and hard:
         thesis = f"HOLD — {', '.join(hard)}. " + thesis
 
@@ -1663,6 +1879,7 @@ def build_writer_decision(
     opening_watch: dict | None = None,
     catalyst_risk_level: str | None = None,
     market_open: bool = True,
+    spot_gap: dict | None = None,
 ) -> GoDecision:
     weights = dict(WRITER_WEIGHTS)
     evidence: list[EvidenceItem] = []
@@ -1810,6 +2027,12 @@ def build_writer_decision(
         enter=enter,
     )
     state = state_from_score(score, hard)
+    state, size, thesis = apply_book_conflict_cap(
+        levels=levels, state=state, size=size, soft=soft, thesis=thesis,
+    )
+    state, size, thesis = apply_spot_gap_cap(
+        spot_gap=spot_gap, state=state, size=size, soft=soft, thesis=thesis,
+    )
     if state == "HOLD" and hard:
         thesis = f"HOLD — {', '.join(hard)}. " + thesis
     if state != "FIRE":

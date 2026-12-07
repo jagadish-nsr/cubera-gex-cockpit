@@ -36,6 +36,14 @@ from analytics.directional_bias import BIAS_MILD, BIAS_QUIET, BIAS_RATIO_LO, BIA
 
 log = logging.getLogger(__name__)
 
+# De-size multiplier on idea risk when the book conflicts (CLAUDE.md: de-size when
+# the aggregate book and the spot side of the flip disagree, or GEX and DEX conflict).
+# One conflict halves risk; both together quarter it. A de-size, not a direction call.
+BOOK_CONFLICT_SIZE_MULT = 0.5
+# Quote and chain prints disagree beyond ``config.SPOT_GAP_STEPS``: wall/flip distances are
+# measured from the wrong spot. De-size, same half-size as a book conflict.
+SPOT_GAP_SIZE_MULT = 0.5
+
 # Deduplication cache for WebSocket option strike subscriptions: (symbol, strike)
 _SUBSCRIBED_REC_STRIKES: set[tuple[str, float]] = set()
 
@@ -175,6 +183,9 @@ class RecommendationBatch:
     ce_tactical_active: bool = False
     pe_tactical_active: bool = False
     bookmarked_recommendations: list[TradeIdea] = field(default_factory=list)
+    book_conflict: bool = False   # aggregate call−put sign vs spot-side-of-flip (de-size)
+    dex_conflict: bool = False    # GEX regime vs net DEX sign (de-size)
+    spot_gap_status: str = "ok"   # quote vs chain print: ok | gap | chain_missing | no_quote
 
     @property
     def all_recommendations(self) -> list[TradeIdea]:
@@ -3165,6 +3176,7 @@ def generate_trade_recommendations(
     sentinel_bars: Sequence[Any] | None = None,
     spot_override: float | None = None,
     min_score: int = 75,
+    spot_gap: dict | None = None,
     **kwargs: Any,
 ) -> RecommendationBatch:
     if latest_bar is None and data is not None:
@@ -3554,8 +3566,27 @@ def generate_trade_recommendations(
     except Exception as exc:
         log.debug("blast risk adjust skipped: %s", exc)
 
+    # Book conflict de-size. Same levels and the same spot the ideas price off.
+    from regime.classify import conflict_flags
+    book_conflict, dex_conflict = conflict_flags(levels, spot=spot)
+    conflict_mult = 1.0
+    conflict_tags: list[str] = []
+    if book_conflict:
+        conflict_mult *= BOOK_CONFLICT_SIZE_MULT
+        conflict_tags.append("BOOK/FLIP CONFLICT")
+    if dex_conflict:
+        conflict_mult *= BOOK_CONFLICT_SIZE_MULT
+        conflict_tags.append("GEX/DEX CONFLICT")
+    # Quote-vs-chain gap (None = caller did not check). Shares the conflict de-size path.
+    spot_gap_status = str((spot_gap or {}).get("status") or "ok")
+    if spot_gap and not spot_gap.get("ok", True):
+        conflict_mult *= SPOT_GAP_SIZE_MULT
+        conflict_tags.append(
+            "CHAIN SPOT MISSING" if spot_gap_status == "chain_missing" else "QUOTE/CHAIN GAP"
+        )
+
     base_risk_pct = 1.5
-    blast_risk_pct = base_risk_pct * float(blast_adj.get("size_mult") or 1.0)
+    blast_risk_pct = base_risk_pct * float(blast_adj.get("size_mult") or 1.0) * conflict_mult
 
     persist_items: list[tuple[dict, dict, dict]] = []
     for t in ce_recs + pe_recs:
@@ -3577,6 +3608,19 @@ def generate_trade_recommendations(
             if t.position_size and blast_adj["size_mult"] < 1.0:
                 t.position_size.sizing_rationale = (
                     f"{t.position_size.sizing_rationale} · {tag} risk×{blast_adj['size_mult']:.2f}"
+                ).strip(" ·")
+        if conflict_tags:
+            label = " + ".join(conflict_tags)
+            for ctag in conflict_tags:
+                if ctag not in (t.catalyst_tags or []):
+                    t.catalyst_tags = list(t.catalyst_tags or []) + [ctag]
+            if f"[{label}:" not in (t.rationale or ""):
+                t.rationale = (
+                    f"{t.rationale} [{label}: size×{conflict_mult:.2f}, de-size and wait for confirmation]"
+                ).strip()
+            if t.position_size:
+                t.position_size.sizing_rationale = (
+                    f"{t.position_size.sizing_rationale} · {label} risk×{conflict_mult:.2f}"
                 ).strip(" ·")
         t.rec_id = f"{symbol}_{t.side}_{int(t.strike)}_{t.play_badge}"
         rec_row = None
@@ -3940,6 +3984,11 @@ def generate_trade_recommendations(
             f"{blast_adj['tag']} · size×{float(blast_adj.get('size_mult') or 1.0):.2f} "
             "(location map, not a direction call)"
         )
+    if conflict_tags:
+        regime_notes.append(
+            f"{' + '.join(conflict_tags)} · size×{conflict_mult:.2f} "
+            "(de-size and wait for confirmation, not a direction call)"
+        )
     reg_suffix = f" [{' · '.join(regime_notes)}]" if regime_notes else ""
 
     if ce_watch or pe_watch:
@@ -4013,5 +4062,8 @@ def generate_trade_recommendations(
         ce_tactical_active=bool(ce_watch or (not higher_ce and not lower_ce and tactical_ce) or any(t.is_bookmarked for t in tactical_ce)),
         pe_tactical_active=bool(pe_watch or (not higher_pe and not lower_pe and tactical_pe) or any(t.is_bookmarked for t in tactical_pe)),
         bookmarked_recommendations=bookmarked,
+        book_conflict=book_conflict,
+        dex_conflict=dex_conflict,
+        spot_gap_status=spot_gap_status,
     )
 

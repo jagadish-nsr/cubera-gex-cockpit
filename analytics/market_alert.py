@@ -384,6 +384,51 @@ _FORBIDDEN_ALERT_PHRASES = (
 )
 
 
+_CONF_RANK = {"LOW": 0, "MED": 1, "HIGH": 2}
+# A WATCH on a conflicted book is a de-size, never a high-conviction read (CLAUDE.md).
+CONFLICT_CONF_CAP = "MED"
+
+
+def book_conflict_state(kpis: dict | None) -> tuple[bool, bool]:
+    """(book/flip conflict, GEX/DEX conflict) from the cockpit regime KPI. Missing = False.
+
+    ``kpis.regime`` carries the flags ``web_server._book_conflict_kpi`` stamps from the same
+    RegimeView the GO desk and Ideas de-size on, so the tape and the lanes agree.
+    """
+    reg = (kpis or {}).get("regime") or {}
+    if not isinstance(reg, dict):
+        return False, False
+    return bool(reg.get("conflict")), bool(reg.get("dex_conflict"))
+
+
+def apply_conflict_to_watch(
+    *,
+    stance: str,
+    confidence: str,
+    drivers: str,
+    book_conflict: bool,
+    dex_conflict: bool,
+) -> tuple[str, str]:
+    """Return (confidence, drivers) for a stance on a conflicted book.
+
+    Only a WATCH stance changes: confidence is capped at ``CONFLICT_CONF_CAP`` and the
+    de-size line leads the drivers. STAY OUT already means no new risk, and the stance
+    itself is never rewritten, so a hover at the flip cannot flicker the tape.
+    """
+    if stance not in ("CALL WATCH", "PUT WATCH") or not (book_conflict or dex_conflict):
+        return confidence, drivers
+    if _CONF_RANK.get(confidence, 0) > _CONF_RANK[CONFLICT_CONF_CAP]:
+        confidence = CONFLICT_CONF_CAP
+    parts = []
+    if book_conflict:
+        parts.append("book/flip conflict")
+    if dex_conflict:
+        parts.append("GEX/DEX conflict")
+    joined = " + ".join(parts)
+    note = f"{joined[0].upper()}{joined[1:]}: de-size and wait for confirmation."
+    return confidence, _say(note, drivers)
+
+
 def _alert_rewrite_ok(alert: dict, headline: str, drivers: str) -> bool:
     """Reject rewrites that drop stance/kill or invent execution language."""
     if not headline or not drivers or len(drivers) < 20:
@@ -551,8 +596,12 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
         dash.get("orderflow_alerts"), now_ts, zone=zone,
     )
 
+    book_conflict, dex_conflict = book_conflict_state(kpis)
+
     def pack(**kwargs) -> dict:
         out = {
+            "book_conflict": book_conflict,
+            "gex_dex_conflict": dex_conflict,
             "timestamp": time_str,
             "zone": zone,
             "through_pts": round(float(geo.get("through_pts") or 0.0), 1),
@@ -1012,6 +1061,14 @@ def evaluate_market_alert(dash: dict, *, now_ts: float | None = None) -> dict | 
             f"Expiry pin/compress {blast_score} — concentration, not an expansion blast.",
             str(base.get("drivers") or ""),
         )
+
+    conf, base["drivers"] = apply_conflict_to_watch(
+        stance=stance,
+        confidence=conf,
+        drivers=str(base.get("drivers") or ""),
+        book_conflict=book_conflict,
+        dex_conflict=dex_conflict,
+    )
 
     return _voice(
         base["scenario"],
