@@ -30,6 +30,9 @@ NEAR_STEPS = 1.5  # enter only when spot is within this many steps of the level
 TARGET_STEPS = 2.0
 OPT_TARGET_MULT = 1.5
 OPT_SL_MULT = 0.5
+# No new fade this close to the cash close: it cannot reach a 2-strike target in session.
+MINT_CUTOFF_BEFORE_CLOSE_MIN = 5
+TIER_RANK = {"PROMOTE": 1, "GOLD": 2, "GOLD+": 3}
 
 _AUTO_LOCK = threading.Lock()
 _PAPER_LOCK = threading.Lock()
@@ -70,6 +73,32 @@ def set_auto_paper_enabled(enabled: bool) -> bool:
         _AUTO_PAPER_CACHE = val
         _AUTO_PAPER_CACHE_AT = time.monotonic()
     return val
+
+
+def _now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def mint_block_reason(symbol: str, strike: float, opt_type: str) -> str | None:
+    """Why a NEW fade idea must not be minted now, else None.
+
+    - ``after_mint_cutoff``: within ``MINT_CUTOFF_BEFORE_CLOSE_MIN`` of the cash close.
+    - ``opposite_idea_in_box``: an ACTIVE opposite-side idea sits within one strike.
+      An R-PE and an S-CE inside one box are a long strangle, not two fades.
+    """
+    from data.session_calendar import clock_for
+
+    now = _now_ist()
+    t_min = now.hour * 60 + now.minute
+    if t_min >= int(clock_for(now.date()).cash_close_min) - MINT_CUTOFF_BEFORE_CLOSE_MIN:
+        return "after_mint_cutoff"
+    step = _step(symbol)
+    for other in store.list_ideas(symbol, session_date="today", status="ACTIVE", limit=50):
+        if str(other.get("opt_type") or "").upper() == opt_type.upper():
+            continue
+        if abs(float(other.get("sr_strike") or 0) - float(strike)) <= step:
+            return "opposite_idea_in_box"
+    return None
 
 
 def _step(symbol: str) -> int:
@@ -320,6 +349,11 @@ def mint_idea_for_level(
             refreshed["paper_trade_id"] = pt_id
         return refreshed
 
+    blocked = mint_block_reason(sym, float(level["strike"]), opt_side_for_level(level))
+    if blocked:
+        log.info("Strike S/R idea not minted %s %d: %s", sym, int(float(level["strike"])), blocked)
+        return None
+
     idea = build_idea_from_level(level, spot=spot)
     if idea is None:
         return None
@@ -400,18 +434,30 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
             pnl_pts=pnl,
         )
 
-        target_hit = False
+        target_leg = None
         if has_ltp and opt_tgt > 0 and float(curr) >= opt_tgt:
-            target_hit = True
+            target_leg = "option"
         elif opt_type == "CE" and spot >= spot_tgt > 0:
-            target_hit = True
+            target_leg = "spot"
         elif opt_type == "PE" and 0 < spot <= spot_tgt:
-            target_hit = True
+            target_leg = "spot"
 
-        if target_hit:
-            exit_px = max(float(curr), opt_tgt) if has_ltp else opt_tgt
-            _close_idea(idea_id, pt_id, exit_px, "TARGET")
-            events.append({"idea_id": idea_id, "status": "TARGET_HIT", "exit_price": exit_px})
+        if target_leg:
+            # Book the premium actually seen. A spot-leg target with the option still
+            # below its premium target must not be filled at the premium target.
+            if has_ltp:
+                exit_px = float(curr)
+            elif target_leg == "option":
+                exit_px = opt_tgt
+            else:
+                exit_px = float(idea.get("current_ltp") or entry)
+            _close_idea(idea_id, pt_id, exit_px, "TARGET", target_leg=target_leg)
+            events.append({
+                "idea_id": idea_id,
+                "status": "TARGET_HIT",
+                "exit_price": exit_px,
+                "target_leg": target_leg,
+            })
             continue
 
         # 1-strike-against: completed 5m close through invalidation
@@ -454,7 +500,19 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
     return events
 
 
-def _close_idea(idea_id: str, pt_id: str | None, exit_px: float, reason: str) -> None:
+def _close_idea(
+    idea_id: str,
+    pt_id: str | None,
+    exit_px: float,
+    reason: str,
+    *,
+    target_leg: str | None = None,
+) -> None:
+    meta = None
+    if target_leg:
+        existing = store.get_idea(idea_id) or {}
+        meta = dict(existing.get("meta") or {}) if isinstance(existing.get("meta"), dict) else {}
+        meta["target_leg"] = target_leg
     store.update_idea_outcome(
         idea_id,
         status="TARGET_HIT" if reason == "TARGET" else "INVALIDATED",
@@ -462,6 +520,7 @@ def _close_idea(idea_id: str, pt_id: str | None, exit_px: float, reason: str) ->
         exit_reason=reason,
         current_ltp=exit_px,
         pnl_pts=None,
+        meta=meta,
     )
     if pt_id:
         try:

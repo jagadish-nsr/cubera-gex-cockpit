@@ -309,7 +309,10 @@ def evaluate_symbol_cash_sr(
         for x in store.list_active_levels(sym, session_date="today")
     }
 
-    for lv in levels:
+    from analytics.strike_sr_ideas import TIER_RANK
+
+    # Highest tier first: when two opposite fades share one strike box, the stronger mints.
+    for lv in sorted(levels, key=lambda x: -TIER_RANK.get(str(x.tier), 0)):
         # A swept/run level stays mitigated: the stateless detector must not resurrect it.
         prev_row = existing.get((lv.strike, lv.kind, lv.session_date))
         if prev_row and (prev_row.get("status") or "active") in store.TERMINAL_STATUSES:
