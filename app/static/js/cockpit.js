@@ -11968,17 +11968,63 @@
         const pm = data.pre_market;
 
         let shocksTableHtml = "";
-        if (pm.shocks && pm.shocks.projected_strikes && pm.shocks.projected_strikes.length > 0) {
-          const shockRows = pm.shocks.projected_strikes.map((s) => `
-            <tr style="border-bottom:1px solid rgba(255,255,255,0.06);font-family:var(--mono)">
-              <td style="padding:4px 6px;font-weight:700">${s.strike}</td>
-              <td style="padding:4px 6px;color:var(--go)">₹${s.ce_price ? Number(s.ce_price).toFixed(1) : "-"}</td>
-              <td style="padding:4px 6px;color:${(s.ce_shock_pct || 0) >= 0 ? "var(--go)" : "var(--stop)"}">${(s.ce_shock_pct || 0) >= 0 ? "+" : ""}${(s.ce_shock_pct || 0).toFixed(1)}%</td>
-              <td style="padding:4px 6px;color:var(--stop)">₹${s.pe_price ? Number(s.pe_price).toFixed(1) : "-"}</td>
-              <td style="padding:4px 6px;color:${(s.pe_shock_pct || 0) >= 0 ? "var(--go)" : "var(--stop)"}">${(s.pe_shock_pct || 0) >= 0 ? "+" : ""}${(s.pe_shock_pct || 0).toFixed(1)}%</td>
-              <td style="padding:4px 6px;color:var(--spark)">₹${s.straddle_price ? Number(s.straddle_price).toFixed(1) : "-"}</td>
+        // Rows are one per side (CE|PE) with prev_ltp / projected_open_ltp / shock_pct.
+        // The old renderer read flat ce_price / pe_price / straddle_price fields that the
+        // engine never writes, so every cell showed 0 or "-". Prefer the sealed top-level
+        // fields, fall back to pm.shocks.
+        const shk = pm.shocks || {};
+        const shkRows = (Array.isArray(pm.projected_strikes) && pm.projected_strikes.length
+          ? pm.projected_strikes
+          : (Array.isArray(shk.projected_strikes) ? shk.projected_strikes : []));
+        const stPrev = Number(pm.atm_straddle_prev ?? shk.atm_straddle_prev);
+        const stProj = Number(pm.atm_straddle_projected ?? shk.atm_straddle_projected);
+        const stPct = Number(pm.straddle_shock_pct ?? shk.straddle_shock_pct);
+        const shocksOk = Number.isFinite(stPrev) && stPrev > 0 && shkRows.length > 0;
+        if (shocksOk) {
+          const fx = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? `₹${Number(v).toFixed(1)}` : "—");
+          const pctTxt = (v) => {
+            const n = Number(v);
+            if (!Number.isFinite(n)) return "—";
+            return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+          };
+          const pctClr = (v) => (Number(v) >= 0 ? "var(--go)" : "var(--stop)");
+          const byStrike = {};
+          shkRows.forEach((s) => {
+            const k = String(s.strike);
+            byStrike[k] = byStrike[k] || { strike: Number(s.strike), atm: false };
+            const side = String(s.side || "").toUpperCase();
+            if (side === "CE" || side === "PE") {
+              byStrike[k][side] = s;
+              if (s.is_atm) byStrike[k].atm = true;
+            }
+          });
+          const shockRows = Object.values(byStrike)
+            .sort((a, b) => a.strike - b.strike)
+            .map((r) => {
+              const ce = r.CE || {};
+              const pe = r.PE || {};
+              const ceProj = Number(ce.projected_open_ltp);
+              const peProj = Number(pe.projected_open_ltp);
+              const cePrev = Number(ce.prev_ltp);
+              const pePrev = Number(pe.prev_ltp);
+              const bothProj = Number.isFinite(ceProj) && Number.isFinite(peProj) ? ceProj + peProj : NaN;
+              const bothPrev = Number.isFinite(cePrev) && Number.isFinite(pePrev) ? cePrev + pePrev : NaN;
+              const rowPct = Number.isFinite(bothProj) && Number.isFinite(bothPrev) && bothPrev > 0
+                ? ((bothProj - bothPrev) / bothPrev) * 100 : NaN;
+              const atmTag = r.atm ? ' <span class="atm-star">ATM</span>' : "";
+              return `
+            <tr style="border-bottom:1px solid rgba(255,255,255,0.06);font-family:var(--mono)${r.atm ? ";background:rgba(56,189,248,0.07)" : ""}">
+              <td style="padding:4px 6px;font-weight:700">${Number(r.strike).toLocaleString("en-IN")}${atmTag}</td>
+              <td style="padding:4px 6px;color:var(--ink-mute)">${fx(ce.prev_ltp)} ➔ <span style="color:var(--go)">${fx(ce.projected_open_ltp)}</span></td>
+              <td style="padding:4px 6px;color:${pctClr(ce.shock_pct)}">${pctTxt(ce.shock_pct)}</td>
+              <td style="padding:4px 6px;color:var(--ink-mute)">${fx(pe.prev_ltp)} ➔ <span style="color:var(--stop)">${fx(pe.projected_open_ltp)}</span></td>
+              <td style="padding:4px 6px;color:${pctClr(pe.shock_pct)}">${pctTxt(pe.shock_pct)}</td>
+              <td style="padding:4px 6px;color:var(--spark)">${fx(bothPrev)} ➔ ${fx(bothProj)} <span style="color:${pctClr(rowPct)}">(${pctTxt(rowPct)})</span></td>
             </tr>
-          `).join("");
+          `;
+            }).join("");
+          const sealedTag = (pm.shocks_sealed || shk.shocks_sealed)
+            ? ' <span style="color:var(--ink-faint);font-size:0.62rem">sealed</span>' : "";
 
           const isShockOpen = (window._commShockMatrixOpen !== undefined) ? window._commShockMatrixOpen : false;
           shocksTableHtml = `
@@ -11989,7 +12035,7 @@
                   <span style="font-size:0.74rem;font-weight:800;color:var(--spark)">⚡ ATM Straddle &amp; 5-Strike Pre-Market Shock Matrix</span>
                   <span style="font-size:0.65rem;color:var(--ink-faint);background:var(--surface-2);padding:1px 6px;border-radius:4px;border:1px solid var(--line)">Collapse / Expand</span>
                 </div>
-                <span style="font-size:0.7rem;color:var(--ink-mute);font-family:var(--mono)">ATM Straddle: <b style="color:var(--ink)">₹${pm.shocks.atm_straddle_projected || 0}</b> (<span style="color:${(pm.shocks.straddle_shock_pct || 0) >= 0 ? "var(--go)" : "var(--stop)"}">${(pm.shocks.straddle_shock_pct || 0) >= 0 ? "+" : ""}${(pm.shocks.straddle_shock_pct || 0).toFixed(1)}%</span>)</span>
+                <span style="font-size:0.7rem;color:var(--ink-mute);font-family:var(--mono)">ATM Straddle: ₹${stPrev.toFixed(1)} ➔ <b style="color:var(--ink)">₹${(Number.isFinite(stProj) ? stProj : 0).toFixed(1)}</b> (<span style="color:${(Number.isFinite(stPct) ? stPct : 0) >= 0 ? "var(--go)" : "var(--stop)"}">${(Number.isFinite(stPct) ? stPct : 0) >= 0 ? "+" : ""}${(Number.isFinite(stPct) ? stPct : 0).toFixed(1)}%</span>)${sealedTag}</span>
               </summary>
               <div style="margin-top:8px;overflow-x:auto">
                 <table style="width:100%;font-size:0.70rem;border-collapse:collapse;text-align:left">
