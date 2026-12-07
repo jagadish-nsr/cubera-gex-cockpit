@@ -38,6 +38,9 @@ _GO_OPEN_EXTRA_COLS = (
     ("slippage_cost", "REAL"),
     ("net_pnl_inr", "REAL"),
     ("closed_at", "TEXT"),
+    # Minutes the last mark trailed the close when a settlement fell back to it. NULL means
+    # the exit was priced live (or the row predates this column: unknown, not "fresh").
+    ("stale_mark_min", "REAL"),
 )
 
 
@@ -100,6 +103,27 @@ def _open_age_minutes(opened_at: Any, now: datetime | None = None) -> float | No
     ist = timezone(timedelta(hours=5, minutes=30))
     when = (now or datetime.now(ist)).astimezone(ist)
     return max(0.0, (when - opened).total_seconds() / 60.0)
+
+
+# A close that falls back to the last stored mark is only a live exit if that mark is fresh.
+STALE_MARK_MIN = 10
+UNKNOWN_MARK_AGE_MIN = 9999.0
+
+
+def _stale_mark_minutes(row: Any, closed_at: Any = None) -> float | None:
+    """Minutes the stored mark trails the close, when over ``STALE_MARK_MIN``, else None.
+
+    4-Dec BANKNIFTY STRUCTURE settled at SESSION_END on a mark from 09:21 (6h earlier).
+    An unreadable stamp cannot be proven fresh, so it reports ``UNKNOWN_MARK_AGE_MIN``
+    (None only when the mark is known to be fresh). Finite so it serializes to JSON.
+    """
+    mark_at = _parse_ist(row["updated_at"] if "updated_at" in row.keys() else None)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    ref = _parse_ist(closed_at) if closed_at else datetime.now(ist)
+    if mark_at is None or ref is None:
+        return UNKNOWN_MARK_AGE_MIN
+    age = (ref - mark_at).total_seconds() / 60.0
+    return age if age > STALE_MARK_MIN else None
 
 
 def _mark_refusal(opened_at: Any, now: datetime | None = None) -> str:
@@ -329,6 +353,7 @@ def _write_settlement(
     lot_size: int,
     n_legs: int,
     closed_at: str | None = None,
+    stale_mark_min: float | None = None,
 ) -> dict[str, Any]:
     settled = settle_pnl(
         entry_premium=entry_premium,
@@ -352,7 +377,8 @@ def _write_settlement(
             net_pnl_inr = ?,
             status = ?,
             closed_at = ?,
-            updated_at = ?
+            updated_at = ?,
+            stale_mark_min = ?
         WHERE decision_id = ?
         """,
         (
@@ -369,6 +395,7 @@ def _write_settlement(
             status,
             now,
             now,
+            None if stale_mark_min is None else float(stale_mark_min),
             decision_id,
         ),
     )
@@ -898,12 +925,19 @@ def close_open(
                     "already_closed": True,
                 }
             entry = float(row["entry_premium"] or 0)
+            stale_mark_min: float | None = None
             if exit_premium is None:
                 exit_premium = float(
                     row["mark_premium"]
                     if row["mark_premium"] is not None
                     else entry
                 )
+                stale_mark_min = _stale_mark_minutes(row, closed_at)
+                if stale_mark_min is not None:
+                    log.warning(
+                        "go close %s (%s) settled at a %.0f-min-old mark %s: not a live exit",
+                        decision_id, exit_reason, stale_mark_min, exit_premium,
+                    )
             if exit_spot is None and row["mark_spot"] is not None:
                 exit_spot = float(row["mark_spot"])
             lot, n_legs = _row_lot_legs(row)
@@ -919,6 +953,7 @@ def close_open(
                 lot_size=lot,
                 n_legs=n_legs,
                 closed_at=closed_at,
+                stale_mark_min=stale_mark_min,
             )
             trade_id = row["trade_id"]
             conn.commit()
@@ -928,6 +963,8 @@ def close_open(
                 exit_reason=reason,
                 exit_ts=closed_at,
             )
+            if stale_mark_min is not None and isinstance(settled, dict):
+                settled["stale_mark_min"] = round(stale_mark_min, 1)
             return settled
         finally:
             conn.close()
@@ -1278,6 +1315,183 @@ def _ts_date(ts_raw: str | None) -> str | None:
         return s[:10] if len(s) >= 10 and s[4] == "-" else None
 
 
+# A loss that first showed at least this share of the entry premium as open profit was a
+# capture failure (a winner given back). One that never got there was a wrong entry.
+ROUND_TRIP_MFE_PCT = 0.10
+
+
+def capture_stats(rows: Any) -> dict[str, Any]:
+    """MFE capture on closed positions. Premium points, same sign as ``mark_open``.
+
+    Realised points = ``entry_premium − exit_premium`` (long debit negative, short credit
+    positive), the same convention ``mark_open`` uses for ``mfe``. Only closed rows with a
+    recorded exit are counted; an open row has no realised exit to compare.
+
+    - ``capture_ratio`` per winner = realised pts / MFE. 1.0 is a perfect exit at the peak.
+      Not clamped: a manual exit better than any mark would show above 1.0.
+    - ``round_trips``: lost money after an MFE of at least ``ROUND_TRIP_MFE_PCT`` of entry.
+    - ``never_green``: lost money with no MFE at all (a wrong entry, not a capture problem).
+    - ``avg_given_back_pts``: mean of (MFE − realised) over closed rows with MFE > 0.
+    """
+    import statistics
+
+    ratios: list[float] = []
+    given_back: list[float] = []
+    round_trips = never_green = counted = 0
+    for r in rows or []:
+        try:
+            entry = r["entry_premium"]
+            exit_px = r["exit_premium"]
+            mfe = float(r["mfe"] or 0)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if entry is None or exit_px is None:
+            continue
+        entry_f, exit_f = float(entry), float(exit_px)
+        realised = entry_f - exit_f
+        counted += 1
+        if mfe > 0:
+            given_back.append(mfe - realised)
+            if realised > 0:
+                ratios.append(realised / mfe)
+        if realised < 0:
+            if mfe <= 0:
+                never_green += 1
+            elif entry_f != 0 and mfe >= abs(entry_f) * ROUND_TRIP_MFE_PCT:
+                round_trips += 1
+    return {
+        "closed_with_exit": counted,
+        "winners_with_mfe": len(ratios),
+        "median_capture_ratio": round(statistics.median(ratios), 3) if ratios else None,
+        "avg_capture_ratio": round(sum(ratios) / len(ratios), 3) if ratios else None,
+        "round_trips": round_trips,
+        "never_green": never_green,
+        "avg_given_back_pts": (
+            round(sum(given_back) / len(given_back), 2) if given_back else None
+        ),
+        "round_trip_mfe_pct": ROUND_TRIP_MFE_PCT,
+    }
+
+
+def stale_settlement_stats(rows: Any) -> dict[str, Any]:
+    """Closed P&L split by whether the exit was priced live or off an old stored mark.
+
+    A settlement that fell back to a mark more than ``STALE_MARK_MIN`` behind the close is
+    not a live exit (4-Dec Bank Nifty settled on a 09:21 mark at 15:40). Its P&L stays in
+    the book but is reported apart, with ``net_pnl_ex_stale_inr`` as the live-priced figure.
+    Rows with no recorded flag (older than the column) count as live: the flag was never
+    measured for them, so this is a floor, not a clean bill.
+    """
+    net_all = net_stale = 0.0
+    stale_n = counted = 0
+    for r in rows or []:
+        try:
+            net = r["net_pnl_inr"]
+            flag = r["stale_mark_min"]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if net is None:
+            continue
+        counted += 1
+        net_all += float(net)
+        if flag is not None:
+            stale_n += 1
+            net_stale += float(net)
+    return {
+        "stale_settled": stale_n,
+        "stale_settled_net_inr": round(net_stale, 2) if counted else None,
+        "net_pnl_ex_stale_inr": round(net_all - net_stale, 2) if counted else None,
+        "stale_mark_threshold_min": STALE_MARK_MIN,
+    }
+
+
+# --- playbook health (plan 2.2): a playbook that keeps losing is de-sized, visibly ------------
+# Prod, 30 Nov to 4 Dec: n per playbook ranged from 2 to 36, so a verdict below
+# ``PLAYBOOK_HEALTH_MIN_N`` closed trades is noise and is never acted on.
+PLAYBOOK_HEALTH_WINDOW_DAYS = 14
+PLAYBOOK_HEALTH_MIN_N = 20
+PLAYBOOK_HEALTH_MAX_WIN_RATE = 0.40
+# Exits that say nothing about the playbook: the row was voided, not traded.
+_HEALTH_EXCLUDED_EXITS = frozenset({"VOID_CROSS_DAY"})
+
+
+def playbook_health_from_rows(
+    rows: Any,
+    *,
+    min_n: int = PLAYBOOK_HEALTH_MIN_N,
+    max_win_rate: float = PLAYBOOK_HEALTH_MAX_WIN_RATE,
+    window_days: int = PLAYBOOK_HEALTH_WINDOW_DAYS,
+) -> dict[str, dict[str, Any]]:
+    """Per ``mode|strategy_key`` verdict from closed rows (``net_pnl_inr`` in rupees).
+
+    ``suspend`` needs ALL of: at least ``min_n`` closed trades, net P&L below zero, and a
+    win rate below ``max_win_rate``. Settlements priced off a stale mark and voided rows are
+    excluded: neither measures the playbook. Everything else is ``ok`` or ``thin_sample``.
+    """
+    book: dict[str, list[float]] = {}
+    for r in rows or []:
+        try:
+            net = r["net_pnl_inr"]
+            if net is None or r["stale_mark_min"] is not None:
+                continue
+            if str(r["exit_reason"] or "") in _HEALTH_EXCLUDED_EXITS:
+                continue
+            key = f"{r['mode']}|{r['strategy_key']}"
+        except (KeyError, IndexError, TypeError):
+            continue
+        book.setdefault(key, []).append(float(net))
+    out: dict[str, dict[str, Any]] = {}
+    for key, nets in book.items():
+        n = len(nets)
+        wins = sum(1 for x in nets if x > 0)
+        win_rate = wins / n
+        net_total = sum(nets)
+        if n < min_n:
+            verdict = "thin_sample"
+        elif net_total < 0 and win_rate < max_win_rate:
+            verdict = "suspend"
+        else:
+            verdict = "ok"
+        out[key] = {
+            "verdict": verdict,
+            "n": n,
+            "wins": wins,
+            "win_rate": round(win_rate, 3),
+            "net_pnl_inr": round(net_total, 2),
+            "min_n": min_n,
+            "max_win_rate": max_win_rate,
+            "window_days": int(window_days),
+        }
+    return out
+
+
+def playbook_health(
+    *,
+    now: datetime | None = None,
+    window_days: int = PLAYBOOK_HEALTH_WINDOW_DAYS,
+) -> dict[str, dict[str, Any]]:
+    """Rolling-window playbook verdicts from the ledger. Empty dict when nothing closed."""
+    _ensure_schema_once()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    when = (now or datetime.now(ist)).astimezone(ist)
+    cutoff = (when - timedelta(days=int(window_days))).date().isoformat()
+    conn = _conn()
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT mode, strategy_key, net_pnl_inr, exit_reason, stale_mark_min
+            FROM go_open
+            WHERE status != 'OPEN' AND net_pnl_inr IS NOT NULL
+              AND closed_at IS NOT NULL AND closed_at >= ?
+            """,
+            (cutoff,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return playbook_health_from_rows(rows, window_days=int(window_days))
+
+
 def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
     """Descriptive counts for Scorecard / Efficiency tab."""
     _ensure_schema_once()
@@ -1304,7 +1518,7 @@ def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
                 SELECT mfe, mae, trail_armed, status,
                        gross_pnl_inr, net_pnl_inr, brokerage_cost, slippage_cost,
                        mode, strategy_key, closed_at, opened_at,
-                       entry_premium, mark_premium, lot_size
+                       entry_premium, mark_premium, exit_premium, stale_mark_min, lot_size
                 FROM go_open WHERE symbol = ?
                 """,
                 (symbol.upper(),),
@@ -1327,7 +1541,7 @@ def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
                 SELECT mfe, mae, trail_armed, status,
                        gross_pnl_inr, net_pnl_inr, brokerage_cost, slippage_cost,
                        mode, strategy_key, closed_at, opened_at,
-                       entry_premium, mark_premium, lot_size
+                       entry_premium, mark_premium, exit_premium, stale_mark_min, lot_size
                 FROM go_open
                 """
             ).fetchall()
@@ -1384,6 +1598,7 @@ def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
         "slippage_cost_sum": round(
             sum(float(r["slippage_cost"] or 0) for r in closed), 2
         ) if closed else None,
+        **stale_settlement_stats(closed),
         "cost_model": {
             "brokerage_per_order_inr": DEFAULT_BROKERAGE_PER_ORDER_INR,
             "slippage_pts_per_leg": DEFAULT_SLIPPAGE_PTS_PER_LEG,
@@ -1497,9 +1712,11 @@ def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
                 if sess_closed else None
             ),
             "profit_factor": sess_pf,
+            **stale_settlement_stats(sess_closed),
         },
         "verdict": sess_verdict,
         "line": sess_line,
+        "capture": capture_stats(sess_closed),
     }
 
     # H3 / H5 slices: by mode × state, hour-of-day, DOW, lunch cohort
@@ -1617,6 +1834,7 @@ def summarize(symbol: str | None = None, limit: int = 200) -> dict[str, Any]:
         "avg_mfe": avg_mfe,
         "avg_mae": avg_mae,
         "edge_ratio": edge,
+        "capture": capture_stats(closed),
         "pnl": pnl,
         "session": session,
         "by_mode": by_mode,
