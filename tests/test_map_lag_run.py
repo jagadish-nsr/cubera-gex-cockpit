@@ -199,7 +199,7 @@ def test_alert_tape_map_lag_stays_stay_out_no_scenario_hijack():
     assert alert["map_lag"] is True
     assert alert["stance"] == "STAY OUT"
     assert "MAP LAG" in alert["badge"]
-    assert "Informational only" in alert["drivers"]
+    assert "Info only — not a watch" in alert["drivers"]
     # Must not invent a MAP_LAG scenario (would ring brass bell on flap)
     assert alert["scenario"] != "MAP_LAG_RUN"
     assert alert.get("wall_chase") is True  # put-side chase active in feed
