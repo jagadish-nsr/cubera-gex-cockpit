@@ -234,9 +234,18 @@ def build_idea_from_level(
     }
 
 
-def _open_paper(idea: dict[str, Any], *, force: bool = False) -> str | None:
+def _open_paper(
+    idea: dict[str, Any],
+    *,
+    force: bool = False,
+    fill_ltp: float | None = None,
+    fill_spot: float | None = None,
+) -> str | None:
+    """Open the paper leg. ``fill_*`` override the frozen mint fill for a late attach."""
     if not force and not is_auto_paper_enabled():
         return None
+    fill_px = float(fill_ltp) if fill_ltp and fill_ltp > 0 else float(idea["option_entry"])
+    fill_sp = float(fill_spot) if fill_spot and fill_spot > 0 else float(idea["spot_entry"])
     with _PAPER_LOCK:
         sym = idea["symbol"]
         strike = float(idea["opt_strike"])
@@ -259,12 +268,12 @@ def _open_paper(idea: dict[str, Any], *, force: bool = False) -> str | None:
                     "action": "BUY",
                     "type": opt_type,
                     "strike": strike,
-                    "ltp": float(idea["option_entry"]),
+                    "ltp": fill_px,
                     "expiry": idea.get("expiry") or "",
                 }],
-                entry_spot=float(idea["spot_entry"]),
+                entry_spot=fill_sp,
                 entry_levels={
-                    "spot": float(idea["spot_entry"]),
+                    "spot": fill_sp,
                     "spot_target": float(idea["spot_target"]),
                     "spot_invalidation": float(idea["spot_invalidation"]),
                     "option_target": float(idea["option_target"]),
@@ -279,7 +288,7 @@ def _open_paper(idea: dict[str, Any], *, force: bool = False) -> str | None:
                     "tier": idea.get("tier"),
                     "reject_count": (idea.get("meta") or {}).get("reject_count"),
                 },
-                entry_net_premium=-float(idea["option_entry"]),
+                entry_net_premium=-fill_px,
                 lot_size=int(idea.get("lot_size") or _lot(sym)),
                 notes=(
                     f"Strike S/R fade {idea['idea_id']}. "
@@ -328,8 +337,15 @@ def mint_idea_for_level(
         disp = float(curr) if curr and curr > 0 else float(existing.get("current_ltp") or entry)
         pnl = round(disp - entry, 2) if entry > 0 else 0.0
         pt_id = existing.get("paper_trade_id")
-        if want_paper and not pt_id:
-            pt_id = _open_paper(existing, force=False)
+        if want_paper and not pt_id and mint_block_reason(
+            sym, float(existing["sr_strike"]), str(existing["opt_type"]),
+        ) != "after_mint_cutoff" and curr and curr > 0:
+            # Late attach fills at the premium and spot seen now, never the frozen
+            # mint fill from earlier in the session.
+            pt_id = _open_paper(
+                existing, force=False, fill_ltp=float(curr),
+                fill_spot=float(spot) if spot > 0 else None,
+            )
         meta = dict(existing.get("meta") or {}) if isinstance(existing.get("meta"), dict) else {}
         if level.get("reject_count") is not None:
             meta["reject_count_now"] = int(level.get("reject_count") or 0)
@@ -382,7 +398,13 @@ def confirm_paper_for_idea(idea_id: str) -> dict[str, Any] | None:
         return None
     if idea.get("paper_trade_id"):
         return idea
-    pt_id = _open_paper(idea, force=True)
+    curr = _resolve_option_ltp(
+        str(idea["symbol"]), float(idea["opt_strike"]), str(idea["opt_type"]),
+    )
+    pt_id = _open_paper(
+        idea, force=True, fill_ltp=float(curr) if curr and curr > 0 else None,
+        fill_spot=float(idea.get("current_spot") or 0) or None,
+    )
     if not pt_id:
         return None
     store.update_idea_outcome(idea_id, status="ACTIVE", paper_trade_id=pt_id)
@@ -424,15 +446,17 @@ def evaluate_ideas_lifecycle(symbol: str, *, spot: float) -> list[dict[str, Any]
 
         curr = _resolve_option_ltp(sym, strike, opt_type)
         has_ltp = curr is not None and curr > 0
-        disp = float(curr if has_ltp else entry)
-        pnl = round(disp - entry, 2)
-        store.update_idea_outcome(
-            idea_id,
-            status="ACTIVE",
-            current_ltp=disp,
-            current_spot=spot,
-            pnl_pts=pnl,
-        )
+        if has_ltp:
+            store.update_idea_outcome(
+                idea_id,
+                status="ACTIVE",
+                current_ltp=float(curr),
+                current_spot=spot,
+                pnl_pts=round(float(curr) - entry, 2),
+            )
+        else:
+            # No premium this pass: keep the last real mark, move only the spot.
+            store.update_idea_outcome(idea_id, status="ACTIVE", current_spot=spot)
 
         target_leg = None
         if has_ltp and opt_tgt > 0 and float(curr) >= opt_tgt:
