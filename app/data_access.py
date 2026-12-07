@@ -426,6 +426,7 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
     fetched_at = datetime.now(timezone.utc)
     day_ohlc = None
     source_note = None
+    chain_spot_origin = None
     proxy_vanna = None
 
     cb = get_circuit_breaker(idx.symbol)

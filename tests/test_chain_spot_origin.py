@@ -38,3 +38,8 @@ def test_vendor_chain_spot_has_no_substitution_note(monkeypatch):
     bundle = _load(monkeypatch, "dhan_chain")
     assert bundle.chain_spot_origin == "dhan_chain"
     assert "substituted" not in (bundle.source_note or "")
+
+
+def test_demo_bundle_has_no_chain_spot_origin():
+    bundle = da.load_dashboard(window="weekly", use_demo=True, symbol="NIFTY")
+    assert bundle.chain_spot_origin is None
