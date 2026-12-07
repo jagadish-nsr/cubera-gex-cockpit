@@ -4297,6 +4297,7 @@
         <span class="sr-ladder-price">${priceTxt}</span>
         <span class="sr-ladder-label">${esc(it.label)}${!isPoc(it) && it.session_date ? ` · ${esc(String(it.session_date).slice(5))}` : ""}</span>
         ${badge ? `<span class="sr-ladder-badge b-${pending ? "pending" : esc(st)}"${pending ? ` title="Possible RUN since ${esc(String(it.pending_run_ts).slice(11, 16))} — wick through, close inside one strike. Confirmed by a 15m close one strike beyond; a close back = SWEPT."` : ""}>${badge}</span>` : ""}
+        ${it.unverified ? `<span class="sr-ladder-badge b-unchecked" title="${esc(`No stored cash 15m bars for ${(it.unchecked_days || []).join(", ")}. This level may have been swept, run or filled while unwatched; still shown ACTIVE.`)}">UNCHECKED</span>` : ""}
         ${isChase ? `<span class="sr-ladder-badge b-chase">CHASE ${esc(ladder.chase.direction)}</span>` : (isNext ? `<span class="sr-ladder-badge b-next">NEXT</span>` : "")}
         <span class="sr-ladder-dist">${steps}</span>
       </div>`;

@@ -2422,6 +2422,7 @@ body {
 .sr-ladder-badge.b-next { color: var(--accent, #38bdf8); border-color: var(--accent, #38bdf8); }
 .sr-ladder-badge.b-pending { color: var(--warn); border-style: dashed; border-color: var(--warn); }
 .sr-ladder-badge.b-filled { color: var(--ink-mute); border-style: dotted; }
+.sr-ladder-badge.b-unchecked { color: var(--warn); border-style: dotted; border-color: var(--warn); }
 .sr-ladder-row.is-fvg .sr-ladder-glyph { color: var(--ink-mute); }
 .sr-ladder-row.is-fvg { border-top-style: dashed; }
 .sr-ladder-badge.b-chase { color: var(--go); border-color: var(--go); }

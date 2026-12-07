@@ -75,10 +75,42 @@ def _reject_time_sources(prev: dict[str, Any]) -> list[Any]:
     return list(prev.get("reject_times") or [])
 
 
-def _apply_fvgs(sym: str, b15: list[OhlcBar]) -> int:
-    """Record new 15m FVGs and mark ACTIVE ones FILLED when a later 15m bar trades into them."""
+HIST_15M_LIMIT = 400  # ~16 sessions of 25 completed 15m bars (retention is 10 sessions)
+
+
+def _mitigation_bars(sym: str, today_15m: list[OhlcBar]) -> list[OhlcBar]:
+    """Completed cash 15m bars across stored sessions, today's (maybe synthesized) bars on top.
+
+    Carried levels / FVGs / POCs must be checked against every stored bar since they were
+    formed, not just today's session: a run or fill during downtime is caught as soon as
+    its bars are in the store. Days with no stored bars are surfaced as UNCHECKED by the
+    ladder (see ``level_ledger.unchecked_days``), never assumed quiet.
+    """
+    from sentinel.storage.db import list_recent_bars
+
+    merged: dict[datetime, OhlcBar] = {}
+    try:
+        hist = list_recent_bars(
+            sym, timeframe="15m", limit=HIST_15M_LIMIT, session_only=False, _auto_populate=False
+        )
+        for b in _bars_to_ohlc(list(hist or [])):
+            merged[b.start_ts] = b
+    except Exception:
+        log.debug("strike_sr history bars failed", exc_info=True)
+    for b in today_15m:
+        merged[b.start_ts] = b
+    return sorted(merged.values(), key=lambda x: x.start_ts)
+
+
+def _apply_fvgs(sym: str, b15: list[OhlcBar], fill_bars: list[OhlcBar] | None = None) -> int:
+    """Record new 15m FVGs (from ``b15``) and mark ACTIVE ones FILLED.
+
+    ``fill_bars`` (default ``b15``) may span several sessions so a carried FVG that traded
+    filled while unwatched is closed as soon as its bars are stored.
+    """
     from analytics.fvg import detect_fvgs, fill_ts
 
+    fill_bars = b15 if fill_bars is None else fill_bars
     step = float(config.strike_step_for(sym))
     for z in detect_fvgs(b15, step):
         store.upsert_fvg(
@@ -94,7 +126,9 @@ def _apply_fvgs(sym: str, b15: list[OhlcBar]) -> int:
         formed = _parse_reject_ts(row.get("formed_ts"), row.get("session_date") or "")
         if formed is None:
             continue
-        ft = fill_ts(row["direction"], float(row["zone_low"]), float(row["zone_high"]), formed, b15)
+        ft = fill_ts(
+            row["direction"], float(row["zone_low"]), float(row["zone_high"]), formed, fill_bars
+        )
         if ft:
             store.mark_fvg_filled(int(row["id"]), ft)
             filled += 1
@@ -110,13 +144,24 @@ def _last_reject_ts(prev: dict[str, Any]) -> datetime | None:
     return max(stamps) if stamps else None
 
 
-def _apply_breaks(sym: str, b15: list[OhlcBar]) -> int:
+def _apply_breaks(
+    sym: str,
+    b15: list[OhlcBar],
+    counted: dict[tuple[float, str, str], datetime] | None = None,
+) -> int:
     """Sweep/run mitigation on every ACTIVE level (all sessions) from completed 15m bars.
 
     Levels stay ACTIVE across sessions until swept or run (see level_ledger).
+
+    ``counted`` maps (strike, kind, session_date) -> timestamp of the latest reject the
+    detector currently counts for that level. A wick bar the detector counts as a reject
+    extends the level (tier up); it must not also mitigate it, so the mitigation scan starts
+    after the later of the stored and the detector's last counted reject. Only a wick-through
+    bar that is NOT a counted reject sweeps the level.
     """
     from analytics.level_ledger import classify_mitigation, origin_for_kind
 
+    counted = counted or {}
     step = float(config.strike_step_for(sym))
     n = 0
     for prev in store.list_active_levels(sym, include_broken_today=False, session_date=None):
@@ -129,6 +174,9 @@ def _apply_breaks(sym: str, b15: list[OhlcBar]) -> int:
                 float(prev.get("strike") or 0),
             )
             continue
+        det_last = counted.get((float(prev["strike"]), str(prev["kind"]), session_date))
+        if det_last is not None and det_last > last:
+            last = det_last
         res = classify_mitigation(
             float(prev["strike"]), origin_for_kind(prev["kind"]), b15, step, after_ts=last
         )
@@ -191,19 +239,31 @@ def evaluate_symbol_cash_sr(
     except Exception:
         log.debug("strike_sr poc capture failed", exc_info=True)
 
-    # Mitigation (sweep/run on completed 15m) every call — levels + POCs, all sessions.
+    # Detector output for today's session, computed once: the counted rejects tell the
+    # mitigation scan which wick bars extend a level instead of sweeping it.
+    levels: list[StrikeSrLevel] = []
+    counted: dict[tuple[float, str, str], datetime] = {}
+    if len(b15) >= 4:
+        levels = detect_strike_sr(sym, b5, b15, spot=ref_spot)
+        counted = {
+            (lv.strike, lv.kind, lv.session_date): max(r.ts for r in lv.rejects) for lv in levels
+        }
+
+    # Mitigation (sweep/run on completed 15m) every call — levels + POCs + FVG fills, over
+    # every stored session so carried items are checked against all bars since formation.
+    mit_bars = _mitigation_bars(sym, b15)
     try:
-        _apply_breaks(sym, b15)
+        _apply_breaks(sym, mit_bars, counted)
     except Exception:
         log.debug("strike_sr mitigation apply failed", exc_info=True)
     try:
         from analytics.level_ledger import apply_poc_mitigation
 
-        apply_poc_mitigation(sym, b15)
+        apply_poc_mitigation(sym, mit_bars)
     except Exception:
         log.debug("strike_sr poc mitigation failed", exc_info=True)
     try:
-        _apply_fvgs(sym, b15)
+        _apply_fvgs(sym, b15, mit_bars)
     except Exception:
         log.debug("strike_sr fvg apply failed", exc_info=True)
 
@@ -241,7 +301,6 @@ def evaluate_symbol_cash_sr(
             "spot": ref_spot,
         }
 
-    levels = detect_strike_sr(sym, b5, b15, spot=ref_spot)
     alerts: list[dict] = []
     minted: list[dict] = []
 
