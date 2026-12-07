@@ -5675,9 +5675,11 @@
         document.getElementById("kpi-regime").textContent = data.kpis.regime.val;
         const regimeMode = document.getElementById("kpi-regime-mode");
         const hp = data.kpis.hedge_pressure && data.kpis.hedge_pressure.val;
-        const regimeSub = hp
+        const conflictNote = data.kpis.regime.conflict_note || "";
+        const baseSub = hp
           ? `Hedge pressure: ${hp}`
           : (data.kpis.regime.sub || "");
+        const regimeSub = conflictNote ? `CONFLICT: ${conflictNote} · ${baseSub}` : baseSub;
         regimeMode.textContent = regimeSub;
         regimeMode.title = regimeSub;
       }
@@ -8588,6 +8590,12 @@
             parts.push(`net ${n < 0 ? "−" : n > 0 ? "+" : ""}${s}`);
           }
           if (sp.win_rate != null) parts.push(`WR ${Math.round(sp.win_rate * 100)}%`);
+          if (sp.stale_settled) {
+            // Closed off a mark that trailed the close: not a live exit. Show the live-priced net.
+            const x = Number(sp.net_pnl_ex_stale_inr);
+            const xs = `₹${Math.abs(x).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+            parts.push(`${sp.stale_settled} on stale marks · live-priced net ${x < 0 ? "−" : x > 0 ? "+" : ""}${xs}`);
+          }
           if (sess.unrealized_pnl_inr != null) {
             const u = Number(sess.unrealized_pnl_inr);
             const s = `₹${Math.abs(u).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
@@ -8596,6 +8604,11 @@
           if (sess.verdict) parts.push(sess.verdict.replace(/_/g, " "));
           parts.push(`open ${openN}`);
           if (eff.edge_ratio != null) parts.push(`all-time edge ${eff.edge_ratio}`);
+          // Capture: realised / peak on winners; losses split into given-back vs never-green.
+          const cap = sess.capture || {};
+          if (cap.median_capture_ratio != null) parts.push(`capture ${cap.median_capture_ratio}`);
+          if (cap.round_trips) parts.push(`given back ${cap.round_trips}`);
+          if (cap.never_green) parts.push(`never green ${cap.never_green}`);
           if (proc.evidence_complete_pct != null) parts.push(`evidence ${proc.evidence_complete_pct}%`);
           const trailed = (openPayload.open || []).filter((o) => o.trail_armed).length;
           if (trailed) parts.push(`trail armed ${trailed}`);

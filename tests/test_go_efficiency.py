@@ -826,3 +826,78 @@ def test_evidence_complete_pct_requires_actual_pass():
     record_event("EMIT", bad)
     summary = summarize("NIFTY")
     assert summary["process"]["evidence_complete_pct"] == 0.0
+
+
+# --- MFE capture (plan 1.1): did we keep what the position showed? -----------------------
+
+
+def _crow(entry, exit_, mfe):
+    return {"entry_premium": entry, "exit_premium": exit_, "mfe": mfe}
+
+
+def test_capture_stats_hand_checked_table():
+    """Entry -100 is a long debit paying 100. realised = entry - exit, same as mark_open.
+
+    A mfe 40, exit -124: realised 24, capture 0.6.      B mfe 20, exit -110: 10, 0.5.
+    G short credit entry +50, mfe 20, exit +35: realised 15, capture 0.75.
+    C mfe 30, exit -80: realised -20 after a 30% peak -> round trip, given back 50.
+    D mfe 0, exit -70: realised -30 with no green mark -> never green (wrong entry).
+    E mfe 5, exit -90: realised -10 after a 5% blip -> neither (below the 10% bar).
+    F still open (no exit) is not counted.
+    """
+    from data.journal.go_efficiency import ROUND_TRIP_MFE_PCT, capture_stats
+
+    assert ROUND_TRIP_MFE_PCT == 0.10
+    out = capture_stats([
+        _crow(-100, -124, 40), _crow(-100, -110, 20), _crow(50, 35, 20),
+        _crow(-100, -80, 30), _crow(-100, -70, 0), _crow(-100, -90, 5),
+        _crow(-100, None, 12),
+    ])
+    assert out["closed_with_exit"] == 6
+    assert out["winners_with_mfe"] == 3
+    assert out["median_capture_ratio"] == 0.6                 # ratios 0.5, 0.6, 0.75
+    assert out["avg_capture_ratio"] == pytest.approx(0.617, abs=1e-3)
+    assert out["round_trips"] == 1
+    assert out["never_green"] == 1
+    # (16 + 10 + 5 + 50 + 15) / 5 over the five rows with MFE > 0
+    assert out["avg_given_back_pts"] == 19.2
+
+
+def test_capture_stats_empty_and_unreadable_rows_are_none_not_zero():
+    from data.journal.go_efficiency import capture_stats
+
+    for rows in (None, [], [{"entry_premium": None, "exit_premium": None, "mfe": 3}], [{}]):
+        out = capture_stats(rows)
+        assert out["closed_with_exit"] == 0
+        assert out["median_capture_ratio"] is None
+        assert out["avg_given_back_pts"] is None
+        assert out["round_trips"] == 0 and out["never_green"] == 0
+
+
+def test_capture_ratio_above_one_is_reported_not_clamped():
+    """A manual exit better than any mark would otherwise look like a perfect 1.0."""
+    from data.journal.go_efficiency import capture_stats
+
+    assert capture_stats([_crow(-100, -130, 20)])["median_capture_ratio"] == 1.5
+
+
+def test_scorecard_reports_capture_from_the_real_ledger():
+    """Stage -> mark to a +25 peak -> close at +20: capture 0.8, shown overall and for today."""
+    from data.journal.go_efficiency import close_open, mark_open, record_event, summarize
+
+    decision = {
+        "id": "d_cap", "symbol": "NIFTY", "mode": "structure", "state": "FIRE", "score": 80,
+        "strategy_key": "STRUCTURE",
+        "contracts": [{"action": "BUY", "opt_type": "CE", "strike": 25500, "ltp": 100}],
+        "risk": {"credit_or_debit": -100}, "context": {"spot": 25480, "lot_size": 65},
+    }
+    record_event("STAGE", decision, trade_id="pt_cap")
+    assert mark_open("d_cap", mark_premium=-125.0)["mfe"] == 25.0
+    close_open("d_cap", exit_premium=-120.0, exit_reason="MANUAL")
+
+    summary = summarize("NIFTY")
+    for cap in (summary["capture"], summary["session"]["capture"]):
+        assert cap["closed_with_exit"] == 1
+        assert cap["median_capture_ratio"] == 0.8      # realised 20 / peak 25
+        assert cap["avg_given_back_pts"] == 5.0        # 25 - 20
+        assert cap["round_trips"] == 0 and cap["never_green"] == 0
