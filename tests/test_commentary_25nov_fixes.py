@@ -358,3 +358,37 @@ def test_tape_alert_card_has_one_ledger_kill_and_no_wall_chase_chip(monkeypatch,
     assert "Risk:" not in entry.body
     assert "Triggered at 11:06:20 IST" in entry.body, entry.body
     assert "Breadth is 11 up and 3 down." in entry.body  # short playbook note kept whole
+
+
+def test_wall_chase_on_a_degraded_book_is_not_marked_seen(monkeypatch, tmp_path):
+    """A skipped chase must stay armable when the book recovers, and keep no cooldown."""
+    import web_server as ws
+    import analytics.watch_episode as we
+    import commentary.storage.db as cdb
+
+    monkeypatch.setattr(we, "_journal_path", lambda: tmp_path)
+    seen: dict = {}
+    at: dict = {}
+    monkeypatch.setattr(ws, "_WALL_CHASE_COMMENTARY_SEEN", seen)
+    monkeypatch.setattr(ws, "_WALL_CHASE_COMMENTARY_AT", at)
+    saved: list = []
+    monkeypatch.setattr(cdb, "save_commentary_entry", lambda entry, symbol="NIFTY": saved.append(entry) or True)
+    monkeypatch.setattr(ws, "_get_ist_now", lambda: datetime(2026, 11, 25, 10, 40, 44, tzinfo=IST))
+    state = {"degraded": True}
+    monkeypatch.setattr(ws, "_watch_book_degraded", lambda sym: state["degraded"])
+    row = {
+        "symbol": "SENSEX", "notify": True, "side": "CALL", "stance": "CALL WATCH",
+        "n_events": 2, "badge": "🏃 WALL CHASE ×2", "scenario": "WALL_CHASE",
+        "trigger": "Hold above ₹84,000.", "kill": "Back through ₹84,075.",
+        "signal_type": "CONTINUATION_BULL", "signal_score": 69, "confidence": "HIGH",
+        "spot": 84147.0, "call_wall": 84000.0, "put_wall": 83800.0, "zone": "ABOVE_CALL_WALL",
+        "stretch": {"event_headlines": ["Call Wall Broken at ₹84,000"],
+                    "next_map_strike": 84600.0, "strike_step": 100.0, "note": "ladder"},
+    }
+    out = ws._log_wall_chase_to_commentary(row)
+    assert out["status"] == "skipped_book_degraded"
+    assert seen == {} and at == {} and saved == []
+
+    state["degraded"] = False
+    out = ws._log_wall_chase_to_commentary(row)
+    assert out["status"] == "ok" and out.get("episode_id")

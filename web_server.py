@@ -4385,6 +4385,12 @@ def _log_wall_chase_to_commentary(row: dict) -> dict | None:
         return None
     now_ts = _get_ist_now().timestamp()
     _WALL_CHASE_COMMENTARY_OFF_SINCE.pop(sym, None)
+    book_degraded = _watch_book_degraded(sym)
+    if book_degraded:
+        # Checked before the dedupe/cooldown marks: a skipped move must stay armable
+        # once the book recovers, and must not hold the alert-tape card's cooldown.
+        log.info("wall-chase watch not armed %s: book degraded (LKGS / breaker)", sym)
+        return {"status": "skipped_book_degraded", "symbol": sym}
     fp = _wall_chase_commentary_fingerprint(row)
     if _WALL_CHASE_COMMENTARY_SEEN.get(sym) == fp:
         return {"status": "deduped", "symbol": sym}
@@ -4452,7 +4458,7 @@ def _log_wall_chase_to_commentary(row: dict) -> dict | None:
             zone=str(row.get("zone") or ""),
             source="WALL_CHASE",
             map_side=map_side or None,
-            book_degraded=_watch_book_degraded(sym),
+            book_degraded=book_degraded,
             extra_facts={
                 "n_events": len(walls_moved),
                 "signal_type": str(row.get("signal_type") or ""),
