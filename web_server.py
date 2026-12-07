@@ -5948,6 +5948,10 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
 
     # CONT alone: size-off already applied; do not paper-stage until ABS/CVD confirms.
     soft = decision.get("soft_flags") or []
+    # The opening plan said NO BOOK TRADE and the window has not passed: a human may
+    # still confirm, but the desk does not stage into it.
+    if "opening_no_book" in soft:
+        return {"status": "skipped", "detail": "opening_no_book"}
     if "continuation_unconfirmed" in soft:
         return {
             "status": "skipped",

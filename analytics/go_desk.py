@@ -661,6 +661,10 @@ def assess_structural_context(
     }
 
 
+# End of the opening window a NO BOOK TRADE plan covers (09:30 IST). VERIFY.
+OPENING_NO_BOOK_UNTIL_MIN = 9 * 60 + 30
+
+
 def assess_opening_context(
     opening_watch: dict | None,
     *,
@@ -668,12 +672,15 @@ def assess_opening_context(
     side: str | None = None,
     market_open: bool = True,
     mode: str = "directional",
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Premarket / opening watch → catalyst_clear + optional OPEN_AUCTION_PLAN.
 
     HIGH_SHOCK and NO BOOK TRADE clear the catalyst flag. Writers hard-block on
     that; directional sizes HALF (spec 4.2) unless a break template is already
     carrying the tape. STAGED watches aligned with the GO side set enter_rule.
+    NO BOOK TRADE is an opening plan: it holds pre-open and until
+    ``OPENING_NO_BOOK_UNTIL_MIN``, then clears (the watch keeps its favored play all day).
     """
     soft: list[str] = []
     hard: list[str] = []
@@ -688,6 +695,9 @@ def assess_opening_context(
     mode_u = str(mode or "directional").lower()
 
     no_book = any(tok in fav_u for tok in ("NO BOOK", "MAP ONLY — NO FADE", "MAP ONLY — NO BOUNCE"))
+    if no_book and market_open:
+        t = now or _ist_now()
+        no_book = (t.hour * 60 + t.minute) < OPENING_NO_BOOK_UNTIL_MIN
     high_shock = risk == "HIGH_SHOCK"
     catalyst_clear = not (high_shock or no_book)
 

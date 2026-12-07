@@ -1128,6 +1128,14 @@ def test_auto_stage_fails_closed_when_evidence_check_throws(monkeypatch):
     assert go_eff.list_open("NIFTY") == []
 
 
+def test_auto_stage_skips_fire_inside_opening_no_book_window():
+    d = _fire_decision().to_dict()
+    d["soft_flags"] = list(d.get("soft_flags") or []) + ["opening_no_book"]
+    out = web_server._go_auto_stage_fire_decide(d)
+    assert out == {"status": "skipped", "detail": "opening_no_book"}
+    assert go_eff.list_open("NIFTY") == []
+
+
 def test_wall_threat_requires_short_near_wall(tmp_path, monkeypatch):
     """Spot through a wall without a short there is not a wall_threat."""
     credit_d = _fire_decision("structure").to_dict()

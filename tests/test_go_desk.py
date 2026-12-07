@@ -1027,6 +1027,26 @@ def test_assess_opening_auction_plan_and_no_book():
     assert "high_shock_catalyst" in blocked["hard"]
 
 
+def test_opening_no_book_clears_after_opening_window():
+    """7-Dec: NO BOOK TRADE (status SUPERSEDED) rode every GO stage, 09:15 to 13:41."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    watch = {"status": "SUPERSEDED", "favored_play": "NO BOOK TRADE", "side_hint": "NONE"}
+    at_open = assess_opening_context(
+        watch, side="CE", market_open=True, now=datetime(2026, 12, 7, 9, 15, 44, tzinfo=ist),
+    )
+    assert "opening_no_book" in at_open["soft"]
+    assert at_open["catalyst_clear"] is False
+    later = assess_opening_context(
+        watch, side="PE", market_open=True, mode="writer",
+        now=datetime(2026, 12, 7, 12, 26, 11, tzinfo=ist),
+    )
+    assert "opening_no_book" not in later["soft"]
+    assert later["catalyst_clear"] is True
+    assert "high_shock_catalyst" not in later["hard"]
+
+
 def test_directional_open_auction_enter_rule():
     d = build_directional_decision(
         symbol="NIFTY",
