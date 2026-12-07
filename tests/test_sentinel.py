@@ -1128,6 +1128,25 @@ def test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag(monke
     assert ("SENSEX-FUT", "SENSEX") not in called
 
 
+def test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole(monkeypatch):
+    """7 Dec: tick_age=0, trailing_gap=1, internal_gap=2 resynced Sensex futures 38 times."""
+    import time as _time
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    mgr._aggregators["SENSEX-FUT"] = object()
+    mgr._instrument_symbol["SENSEX-FUT"] = "SENSEX"
+    mgr._last_tick_time["SENSEX-FUT"] = _time.time()
+    called = []
+    monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym, **k: called.append((iid, sym)))
+    monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
+    monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 1)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 2)
+    mgr._poll_silent_instruments()
+    assert ("SENSEX-FUT", "SENSEX") not in called
+
+
 def test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck(monkeypatch):
     """Fresh ticks that have not moved the tape for many minutes still resync."""
     import time as _time
