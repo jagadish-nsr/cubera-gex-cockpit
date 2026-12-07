@@ -1609,7 +1609,7 @@ def session_housekeeping_tick(now: datetime | None = None) -> dict:
     no post-market window at all (13-Nov rows were still OPEN at Monday's pre-open).
     """
     now = now or datetime.now(IST)
-    out = {"go": 0, "recs": 0, "paper": 0}
+    out = {"go": 0, "recs": 0, "paper": 0, "sr_ideas": 0}
     try:
         from data.journal import go_efficiency as go_eff
         out["go"] = len(go_eff.close_stale_open(now=now))
@@ -1625,6 +1625,11 @@ def session_housekeeping_tick(now: datetime | None = None) -> dict:
         out["paper"] = len(paper_settlement.settle_open_paper(now=now))
     except Exception as exc:
         log.warning("housekeeping: paper settlement failed: %s", exc)
+    try:
+        from analytics.strike_sr_ideas import settle_unfilled_ideas
+        out["sr_ideas"] = len(settle_unfilled_ideas(now=now))
+    except Exception as exc:
+        log.warning("housekeeping: Strike S/R unfilled-idea settlement failed: %s", exc)
     return out
 
 

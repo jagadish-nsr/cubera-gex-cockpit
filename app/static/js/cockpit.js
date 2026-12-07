@@ -4339,6 +4339,7 @@
     const st = String((idea && idea.status) || "ACTIVE").toUpperCase();
     if (st === "TARGET_HIT") return { key: "target", label: "TARGET HIT", closed: true };
     if (st === "INVALIDATED") return { key: "inval", label: "INVALIDATED", closed: true };
+    if (st === "SESSION_END") return { key: "end", label: "SESSION END", closed: true };
     if (st === "ACTIVE") {
       return idea && idea.paper_trade_id
         ? { key: "active", label: "ACTIVE · PAPER OPEN", closed: false }
@@ -4389,9 +4390,15 @@
       const cls = pts == null ? "" : (pts >= 0 ? "is-win" : "is-loss");
       const closedHm = strikeSrHm(idea.outcome_ts);
       times.push(`<span>Closed ${esc(closedHm || "—")}</span>`);
-      if (hasExit) {
+      const basis = String((idea.meta && idea.meta.exit_basis) || "");
+      if (hasExit && basis.indexOf("assumed") === 0) {
+        // The exit is a level the engine booked, not a premium it saw: no P&L figure.
+        const what = basis === "assumed_option_sl" ? "stop" : "target";
+        times.push(`<span title="No live premium at the close; the ${what} premium was booked. Real fill unknown.">Booked at ${what} ${fmtPx(exitPx)} · assumed, fill not observed</span>`);
+      } else if (hasExit) {
+        const label = String(idea.status || "").toUpperCase() === "SESSION_END" ? "Last mark" : "Exit";
         const inr = lot ? ` · ${fmtSigned(pts * lot)}/lot` : "";
-        times.push(`<span class="${cls}">Exit ${fmtPx(exitPx)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts${inr})</span>`);
+        times.push(`<span class="${cls}">${label} ${fmtPx(exitPx)} (${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)}pts${inr})</span>`);
       } else {
         times.push(`<span>Exit price not recorded</span>`);
       }

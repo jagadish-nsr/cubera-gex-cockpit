@@ -508,9 +508,11 @@ def test_spot_leg_target_books_seen_premium_not_option_target(tmp_path, monkeypa
         "status": "TARGET_HIT",
         "exit_price": 132.0,
         "target_leg": "spot",
+        "exit_basis": "observed",
     }]
     closed = sr_store.get_idea(idea["idea_id"])
     assert closed["exit_price"] == 132.0
+    assert closed["meta"]["exit_basis"] == "observed"
     assert closed["meta"]["target_leg"] == "spot"
 
 

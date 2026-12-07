@@ -115,6 +115,8 @@ def test_housekeeping_tick_runs_go_then_recs_then_paper(monkeypatch):
                         lambda now=None: calls.append("recs") or 2)
     monkeypatch.setattr("data.journal.paper_settlement.settle_open_paper",
                         lambda now=None: calls.append("paper") or [])
+    monkeypatch.setattr("analytics.strike_sr_ideas.settle_unfilled_ideas",
+                        lambda now=None: calls.append("sr_ideas") or [])
     out = ppm.session_housekeeping_tick(datetime(2026, 11, 22, 10, 0, tzinfo=IST))   # a Sunday
-    assert calls == ["go", "recs", "paper"]
-    assert out == {"go": 1, "recs": 2, "paper": 0}
+    assert calls == ["go", "recs", "paper", "sr_ideas"]
+    assert out == {"go": 1, "recs": 2, "paper": 0, "sr_ideas": 0}

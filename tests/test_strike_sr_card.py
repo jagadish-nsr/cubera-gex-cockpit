@@ -210,6 +210,72 @@ print(JSON.stringify({ open_paper, open_nopaper, won, lost, noexit }));
     assert "Exit price not recorded" in noexit
 
 
+@needs_jsc
+def test_card_labels_assumed_exits_and_session_end(tmp_path):
+    res = _run_js(tmp_path, """
+const base = { idea_id: "i1", sr_strike: 25750, sr_side: "R", tier: "PROMOTE", opt_type: "PE",
+  opt_strike: 25750, lot_size: 65, option_entry: 100, option_target: 150, option_sl: 70,
+  spot_entry: 25745, spot_target: 25650, spot_invalidation: 25800, max_loss_inr: 1950,
+  created_ts: "2026-12-07T10:15:00+05:30", outcome_ts: "2026-12-07T15:00:00+05:30" };
+const assumed = strikeSrIdeaHtml({ ...base, status: "TARGET_HIT", paper_trade_id: "pt_1",
+  exit_price: 150, meta: { exit_basis: "assumed_option_target" } });
+const assumedSl = strikeSrIdeaHtml({ ...base, status: "INVALIDATED", paper_trade_id: "pt_1",
+  exit_price: 70, meta: { exit_basis: "assumed_option_sl" } });
+const observed = strikeSrIdeaHtml({ ...base, status: "TARGET_HIT", paper_trade_id: "pt_1",
+  exit_price: 167.1, meta: { exit_basis: "observed" } });
+const ended = strikeSrIdeaHtml({ ...base, status: "SESSION_END", exit_price: 90 });
+print(JSON.stringify({ assumed, assumedSl, observed, ended }));
+""")
+    # an assumed exit shows no P&L figure and says the fill was not observed
+    assert "Booked at target ₹150.0 · assumed, fill not observed" in res["assumed"]
+    assert "/lot)" not in res["assumed"].split("sr-rec-times")[1].split("</div>")[0]
+    assert "Booked at stop ₹70.0 · assumed" in res["assumedSl"]
+    # an observed fill keeps its P&L
+    assert "Exit ₹167.1 (+67.1pts · +₹4,362/lot)" in res["observed"]
+    # session end is its own status and the price is a last mark, not an exit
+    assert "SESSION END" in res["ended"] and "Last mark ₹90.0 (−10.0pts" in res["ended"]
+
+
+# ── session-end settlement of ideas with no paper trade ─────────────────────
+
+def test_settle_unfilled_ideas_closes_only_what_is_over(store, monkeypatch):
+    import analytics.strike_sr_ideas as ideas
+
+    monkeypatch.setattr(store, "_now_ist", lambda: datetime(2026, 12, 7, 15, 31, tzinfo=IST))
+    store.upsert_idea(_idea("sri_nopaper", current_ltp=88.0))
+    store.upsert_idea(_idea("sri_paper", paper_trade_id="pt_1", sr_strike=25800.0, opt_strike=25800.0))
+    store.upsert_idea(_idea("sri_nomark", sr_strike=25850.0, opt_strike=25850.0, current_ltp=0.0))
+    store.upsert_idea(_idea("sri_prior", session_date="2026-12-04", sr_strike=25900.0,
+                            opt_strike=25900.0, current_ltp=95.0))
+
+    mid = datetime(2026, 12, 7, 15, 29, tzinfo=IST)
+    # before the cash close only the prior session's idea is settled
+    assert [e["idea_id"] for e in ideas.settle_unfilled_ideas(now=mid)] == ["sri_prior"]
+    assert store.get_idea("sri_nopaper")["status"] == "ACTIVE"
+
+    done = ideas.settle_unfilled_ideas(now=datetime(2026, 12, 7, 15, 31, tzinfo=IST))
+    assert {e["idea_id"] for e in done} == {"sri_nopaper", "sri_nomark"}
+    a = store.get_idea("sri_nopaper")
+    assert a["status"] == "SESSION_END" and a["exit_price"] == 88.0 and a["outcome_ts"]
+    # no real mark -> no exit price is invented
+    assert store.get_idea("sri_nomark")["exit_price"] is None
+    # an idea with a paper trade is left to paper settlement
+    assert store.get_idea("sri_paper")["status"] == "ACTIVE"
+    assert ideas.settle_unfilled_ideas(now=datetime(2026, 12, 7, 15, 45, tzinfo=IST)) == []  # idempotent
+
+
+def test_close_idea_records_how_the_exit_was_priced(store, monkeypatch):
+    import analytics.strike_sr_ideas as ideas
+
+    monkeypatch.setattr(store, "_now_ist", lambda: datetime(2026, 12, 7, 12, 0, tzinfo=IST))
+    store.upsert_idea(_idea("sri_a"))
+    ideas._close_idea("sri_a", None, 150.0, "TARGET", target_leg="spot", exit_basis="last_mark")
+    got = store.get_idea("sri_a")
+    assert got["status"] == "TARGET_HIT"
+    assert got["meta"]["exit_basis"] == "last_mark" and got["meta"]["target_leg"] == "spot"
+    assert got["meta"]["reject_count"] == 2  # existing meta survives
+
+
 # ── repair script ───────────────────────────────────────────────────────────
 
 def _mk_root(tmp_path, store):
@@ -320,3 +386,28 @@ def test_repair_reopens_pre_open_poc_and_rescans_from_session_bars(tmp_path, sto
     now = {r["level_type"]: r for r in store.list_pocs("NIFTY")}
     assert now["VPOC"]["status"] == "active" and now["VPOC"]["mitigated_ts"] is None
     assert now["TPO_POC"]["status"] == "swept"
+
+
+def test_repair_marks_legacy_target_exits_as_assumed(tmp_path, store, monkeypatch):
+    import scripts.repair_strike_sr as repair
+
+    monkeypatch.setattr(store, "_now_ist", lambda: datetime(2026, 12, 7, 15, 10, tzinfo=IST))
+    root = _mk_root(tmp_path, store)
+    for iid, exit_px, meta in (
+        ("sri_level", 150.0, {"reject_count": 2}),                         # booked at the level
+        ("sri_seen", 167.1, {"reject_count": 2}),                          # fill above the level
+        ("sri_new", 150.0, {"reject_count": 2, "target_leg": "spot", "exit_basis": "last_mark"}),
+    ):
+        store.upsert_idea(_idea(iid, sr_strike=25000.0 + len(iid), opt_strike=25000.0 + len(iid), meta=meta))
+        store.update_idea_outcome(iid, status="TARGET_HIT", exit_price=exit_px, exit_reason="TARGET")
+    store.upsert_idea(_idea("sri_inval", sr_strike=25999.0, opt_strike=25999.0))
+    store.update_idea_outcome("sri_inval", status="INVALIDATED", exit_price=70.0, exit_reason="SPOT_INVAL")
+
+    sdb = root / "data/journal/strike_sr.db"
+    plans = repair.plan_assumed_exits(sdb)
+    assert [p["idea_id"] for p in plans] == ["sri_level"]   # only the exit equal to the target premium
+    assert repair.apply_assumed_exits(sdb, plans) == 1
+    assert store.get_idea("sri_level")["meta"]["exit_basis"] == "assumed_option_target"
+    assert store.get_idea("sri_level")["meta"]["reject_count"] == 2
+    assert "exit_basis" not in store.get_idea("sri_seen")["meta"]
+    assert repair.plan_assumed_exits(sdb) == []              # idempotent
