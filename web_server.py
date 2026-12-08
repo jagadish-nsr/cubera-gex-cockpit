@@ -6017,10 +6017,29 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
 
     # CONT alone: size-off already applied; do not paper-stage until ABS/CVD confirms.
     soft = decision.get("soft_flags") or []
+    # Hard opening clock: no auto FIRE before 09:30 regardless of plan wording
+    # (8-Dec Nifty staged at 09:15 on WATCH THE CALL STRIKE with tape_incomplete).
+    try:
+        from analytics.go_desk import opening_auto_fire_blocked
+
+        if opening_auto_fire_blocked():
+            return {"status": "skipped", "detail": "opening_auto_fire_window"}
+    except Exception as exc:
+        log.warning("go opening auto-fire window check failed closed: %s", exc)
+        return {"status": "skipped", "detail": "opening_auto_fire_window"}
     # The opening plan said NO BOOK TRADE and the window has not passed: a human may
     # still confirm, but the desk does not stage into it.
     if "opening_no_book" in soft:
         return {"status": "skipped", "detail": "opening_no_book"}
+    # NSE scrape book: usable map, not the primary feed — do not auto-paper on it.
+    sym_early = str(decision.get("symbol") or "").upper()
+    try:
+        from analytics.go_desk import chain_book_is_nse_scrape
+
+        if chain_book_is_nse_scrape(sym_early):
+            return {"status": "skipped", "detail": "book_nse_scrape"}
+    except Exception as exc:
+        log.warning("go NSE-scrape book check failed open: %s", exc)
     if "continuation_unconfirmed" in soft:
         return {
             "status": "skipped",

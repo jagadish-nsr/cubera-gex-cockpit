@@ -25,6 +25,10 @@ def test_reliability_controller_modes_present():
         assert f"{mode}:" in js or f'"{mode}"' in js
     assert "stale_while_revalidate" in js
     assert "rememberBook" in js
+    # 8-Dec: BOOK_NSE_SCRAPE must paint DEGRADED, not collapse to OK while ready=true.
+    assert "BOOK_NSE_SCRAPE" in js
+    assert "return MODES.OK;\n      }\n      if (dm === \"FEED_DOWN\"" not in js
+    assert 'dm === "BOOK_NSE_SCRAPE"' in js and "MODES.DEGRADED" in js.split("BOOK_NSE_SCRAPE", 1)[1][:200]
     assert "scheduleWsReconnect" in js
     assert "TELEMETRY_WARN_S" in js
     assert "TELEMETRY_CRIT_S" in js

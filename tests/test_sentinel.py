@@ -1231,3 +1231,37 @@ def test_sync_backfill_marks_oi_stale_after_five_flat(monkeypatch):
     agg = mgr._aggregators["TESTOI-FUT"]
     assert agg._oi_flat_bars >= 5
     clear_sentinel_data("TESTOI-FUT")
+
+
+def test_silence_watchdog_never_ticked_tip_ignores_short_trail_gap(monkeypatch):
+    """8-Dec Sensex: last_tick=0 + trail_gap=3 after a sync re-tripped every cooldown."""
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    # Watch list includes SENSEX-FUT; no tick ever armed last_tick.
+    called = []
+    monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym, **k: called.append((iid, sym, k)))
+    monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
+    monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 3)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 0)
+    mgr._poll_silent_instruments()
+    sensex = [c for c in called if c[0] == "SENSEX-FUT"]
+    assert sensex == []
+
+
+def test_silence_watchdog_never_ticked_tip_heals_when_stuck(monkeypatch):
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    called = []
+    monkeypatch.setattr(mgr, "_session_active_for_silence", lambda: True)
+    monkeypatch.setattr(mgr, "_schedule_gap_resync", lambda iid, sym, **k: called.append((iid, sym, k)))
+    monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
+    monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 8)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 0)
+    mgr._poll_silent_instruments()
+    sensex = [c for c in called if c[0] == "SENSEX-FUT"]
+    assert len(sensex) == 1
+    assert sensex[0][2].get("trailing_gap_min") == 8
+    assert sensex[0][2].get("last_tick_seen") is False
