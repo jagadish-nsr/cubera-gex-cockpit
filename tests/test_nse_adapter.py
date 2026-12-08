@@ -55,6 +55,23 @@ def test_end_to_end_levels():
     assert fit.q == _close(q)
     assert levels.call_wall in {24300, 24400, 24500, 24600, 24700, 24800}
     assert levels.regime in {"POSITIVE", "NEGATIVE", "FLAT"}
+    assert levels.atm_iv == _close(0.12)
+
+
+def test_atm_iv_uses_the_iv_backed_out_of_the_mid():
+    """Vendor IV omitted, live mids present. Walls stay named and ATM IV is the
+    inverted mid, not a 14% default and not None."""
+    rows, spot, *_ = _parity_consistent_nifty(iv=0.12)
+    for row in rows:
+        row["iv"] = None
+    snap = from_nse_results(
+        rows, spot=spot, expiry_window="0dte_to_next_monthly",
+        dealer_sign_model="short_call_short_put", fetched_at=FETCHED, oi_timestamp=FETCHED,
+        underlying="NIFTY",
+    )
+    levels = compute_levels(snap, contract_size=65, oi_stale_hours=72.0)
+    assert levels.call_wall in {24300, 24400, 24500, 24600, 24700, 24800}
+    assert levels.atm_iv is not None and abs(levels.atm_iv - 0.12) < 0.01
 
 
 def _close(x, tol=1e-3):

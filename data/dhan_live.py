@@ -134,6 +134,10 @@ class DhanChainYield(RuntimeError):
     """This process must not spend the shared /optionchain budget right now."""
 
 
+class DhanRateLimit(RuntimeError):
+    """``/optionchain`` returned HTTP 429. The quota is busy; the chain is not empty."""
+
+
 def is_chain_owner() -> bool:
     return os.environ.get("CUBERA_DHAN_CHAIN_OWNER", "").strip() == "1"
 
@@ -828,7 +832,10 @@ def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
     the shared rate gate ahead of the window fetcher's back-to-back expiry calls, which would
     otherwise starve a 10s beat to ~20s.
 
-    RAISES on no usable data so ``data_access`` falls back to NSE.
+    RAISES on no usable data so ``data_access`` falls back to NSE. A pull whose
+    every expiry is HTTP 429 is retried once, after the gate has backed off.
+    A second 429 raises ``DhanRateLimit`` and must not be served as an NSE book
+    (8 Dec: 152 Nifty 429s were scraped and readiness stayed ready).
 
     Off-market, a chain file already on disk is returned and Dhan is not called.
     ``force_live`` skips that file. Only the explicit sync sets it: the sidebar
@@ -854,22 +861,39 @@ def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
 
     merged: list[dict] = []
     spot = None
-    errors = []
-    for e in exps:
-        try:
-            r = _post("/optionchain", {"UnderlyingScrip": scrip, "UnderlyingSeg": seg, "Expiry": e},
-                      timeout, hi=hi)
-            if not r.ok:
-                errors.append(f"{e}: HTTP {r.status_code}")
-                continue
-            lot = int(config.get_index(symbol).lot_size)
-            rows, sp = _to_nse_rows(r.json(), e, lot_size=lot)
-            merged.extend(rows)
-            spot = spot or sp
-        except DhanChainYield:
-            raise
-        except Exception as ex:  # noqa: BLE001
-            errors.append(f"{e}: {type(ex).__name__} {str(ex)[:120]}")
+    errors: list[str] = []
+
+    def _take(expiry: str) -> None:
+        nonlocal spot
+        r = _post("/optionchain", {"UnderlyingScrip": scrip, "UnderlyingSeg": seg, "Expiry": expiry},
+                  timeout, hi=hi)
+        if not r.ok:
+            errors.append(f"{expiry}: HTTP {r.status_code}")
+            return
+        lot = int(config.get_index(symbol).lot_size)
+        rows, sp = _to_nse_rows(r.json(), expiry, lot_size=lot)
+        merged.extend(rows)
+        spot = spot or sp
+
+    def _pull(expiries: list[str]) -> None:
+        for expiry in expiries:
+            try:
+                _take(expiry)
+            except DhanChainYield:
+                raise
+            except Exception as ex:  # noqa: BLE001
+                errors.append(f"{expiry}: {type(ex).__name__} {str(ex)[:120]}")
+
+    _pull(exps)
+    # The gate already pushed the next slot out. Spend that slot on the same
+    # expiries once. Do this only when every miss was a 429, so a real outage
+    # still fails on the first pass.
+    if not merged and errors and all(err.endswith("HTTP 429") for err in errors):
+        again = [err.split(":", 1)[0] for err in errors]
+        errors = []
+        _pull(again)
+        if not merged and errors and all(err.endswith("HTTP 429") for err in errors):
+            raise DhanRateLimit(f"Dhan chain rate-limited (HTTP 429). errors: {errors}")
     if not merged:
         raise RuntimeError(f"Dhan chain produced no data. errors: {errors or 'empty'}")
     spot_source = "dhan_chain"

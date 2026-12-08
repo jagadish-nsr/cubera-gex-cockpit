@@ -1609,3 +1609,36 @@ def test_cockpit_unavailable_still_reports_the_load_stage(monkeypatch):
     assert status == 503 and body["error"] == "dashboard_unavailable"
     timing = _server_timing(headers)
     assert timing["load"] >= 30 and "build" not in timing
+
+
+def test_liquidation_polls_share_one_build(monkeypatch):
+    """8 Dec: every cockpit poll rebuilt the SPAN map on the event loop."""
+    import time
+
+    calls = {"n": 0}
+
+    def _load(sym):
+        calls["n"] += 1
+        time.sleep(0.05)
+        return {"symbol": sym, "empty": False, "bins": [1]}
+
+    web_server._reset_liquidation_cache()
+    monkeypatch.setattr(web_server, "_LIQUIDATION_TTL_S", 4.0)
+    monkeypatch.setattr("analytics.liquidation_feed.load_liquidation_map", _load)
+
+    async def _three():
+        return await asyncio.gather(
+            web_server.get_liquidation_map("NIFTY"),
+            web_server.get_liquidation_map("NIFTY"),
+            web_server.get_liquidation_map("NIFTY"),
+        )
+
+    rows = asyncio.run(_three())
+    assert calls["n"] == 1
+    assert [row["symbol"] for row in rows] == ["NIFTY", "NIFTY", "NIFTY"]
+
+    monkeypatch.setattr(web_server, "_LIQUIDATION_TTL_S", 0.0)
+    again = asyncio.run(web_server.get_liquidation_map("NIFTY"))
+    assert calls["n"] == 2
+    assert again["bins"] == [1]
+    web_server._reset_liquidation_cache()

@@ -272,7 +272,12 @@ def compute_levels(
             if band_c > 0:
                 calc_pcr_near = round(band_p / band_c, 4)
 
-            c_valid = c_df.dropna(subset=["iv"])
+            # The book gamma used `usable`, which already holds IVs backed out of
+            # the mid when the vendor omitted them. snapshot.contracts is still
+            # the pre-fill column, so reading it reports no ATM IV while the
+            # walls are named. Do not substitute a default vol.
+            iv_frame = usable
+            c_valid = iv_frame.dropna(subset=["iv"])
             c_valid = c_valid[c_valid["iv"] > 0.01]
             if not c_valid.empty:
                 near_exp_iv = c_valid["expiry"].min()

@@ -288,6 +288,134 @@ def test_sensex_chain_yield_is_not_retried(monkeypatch):
     assert calls["n"] == 1
 
 
+def _chain_response(ok: bool, code: int = 200):
+    raw = _sample_chain()
+
+    class _Resp:
+        def __init__(self):
+            self.ok = ok
+            self.status_code = code
+
+        def json(self):
+            return raw
+
+    return _Resp()
+
+
+def test_fetch_chain_retries_one_http_429(monkeypatch, tmp_path):
+    """8 Dec: one Nifty 429 became an NSE book. The gate has already backed off."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+
+    def _post(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _chain_response(False, 429)
+        return _chain_response(True, 200)
+
+    monkeypatch.setattr(dhan_live, "_post", _post)
+    monkeypatch.setattr(dhan_live, "_window_expiries", lambda *_a, **_k: ["2026-12-08"])
+    res = dhan_live.fetch_chain("NIFTY", force_live=True)
+    assert calls["n"] == 2
+    assert res["records"]["underlyingValue"] == pytest.approx(24360.0)
+    assert res["records"]["spotSource"] == "dhan_chain"
+
+
+def test_fetch_chain_second_429_is_a_rate_limit(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+
+    def _post(*_a, **_k):
+        calls["n"] += 1
+        return _chain_response(False, 429)
+
+    monkeypatch.setattr(dhan_live, "_post", _post)
+    monkeypatch.setattr(dhan_live, "_window_expiries", lambda *_a, **_k: ["2026-12-08"])
+    with pytest.raises(dhan_live.DhanRateLimit, match="HTTP 429"):
+        dhan_live.fetch_chain("NIFTY", force_live=True)
+    assert calls["n"] == 2
+
+
+def test_fetch_chain_does_not_retry_a_non_429(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+
+    def _post(*_a, **_k):
+        calls["n"] += 1
+        return _chain_response(False, 500)
+
+    monkeypatch.setattr(dhan_live, "_post", _post)
+    monkeypatch.setattr(dhan_live, "_window_expiries", lambda *_a, **_k: ["2026-12-08"])
+    with pytest.raises(RuntimeError, match="HTTP 500") as exc:
+        dhan_live.fetch_chain("NIFTY", force_live=True)
+    assert calls["n"] == 1
+    assert type(exc.value) is RuntimeError
+
+
+def test_nifty_rate_limit_does_not_scrape_nse(monkeypatch):
+    import app.data_access as da
+
+    class _Idx:
+        symbol = "NIFTY"
+        has_weekly = True
+
+    monkeypatch.setattr(
+        dhan_live, "fetch_chain",
+        lambda *_a, **_k: (_ for _ in ()).throw(dhan_live.DhanRateLimit("HTTP 429")),
+    )
+    monkeypatch.setattr("data.dhan.token_status", lambda: {"present": True})
+    monkeypatch.setattr(
+        "data.nse.fetch_chain",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("NSE scrape")),
+    )
+    with pytest.raises(dhan_live.DhanRateLimit):
+        da._fetch_live_chain(_Idx(), "auto")
+
+
+def test_nifty_other_dhan_miss_still_uses_nse(monkeypatch):
+    import app.data_access as da
+
+    class _Idx:
+        symbol = "NIFTY"
+        has_weekly = True
+
+    monkeypatch.setattr(
+        dhan_live, "fetch_chain",
+        lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("dhan down")),
+    )
+    monkeypatch.setattr("data.dhan.token_status", lambda: {"present": True})
+    monkeypatch.setattr(
+        "data.nse.fetch_chain",
+        lambda *_a, **_k: {"records": {"data": [], "underlyingValue": 25900.0}},
+    )
+    _payload, source, _ohlc, note = da._fetch_live_chain(_Idx(), "auto")
+    assert source == "nse (Dhan fallback)"
+    assert "using NSE" in (note or "")
+
+
+def test_sensex_rate_limit_is_not_retried_outside_fetch_chain(monkeypatch):
+    import app.data_access as da
+
+    class _Idx:
+        symbol = "SENSEX"
+
+    calls = {"n": 0}
+
+    def _chain(*_a, **_k):
+        calls["n"] += 1
+        raise dhan_live.DhanRateLimit("HTTP 429")
+
+    monkeypatch.setattr(dhan_live, "fetch_chain", _chain)
+    monkeypatch.setattr("data.dhan.token_status", lambda: {"present": True})
+    monkeypatch.setattr(
+        "data.nse.fetch_chain",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("NSE scrape")),
+    )
+    with pytest.raises(dhan_live.DhanRateLimit):
+        da._fetch_live_chain(_Idx(), "dhan")
+    assert calls["n"] == 1
+
+
 def test_jwt_exp_and_token_status(monkeypatch):
     exp = int(datetime.now(timezone.utc).timestamp()) + 3600
     payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).rstrip(b"=").decode()
