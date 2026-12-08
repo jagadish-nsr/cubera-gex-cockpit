@@ -674,10 +674,27 @@ def test_options_analytics_kpi_and_smile():
     assert isinstance(mon["deviations"], list)
     assert isinstance(mon["alerted"], bool)
     assert isinstance(mon["summary"], str)
+    # Premium-bloat research card payload (Options Analytics)
+    pb = data["premium_bloat"]
+    assert pb["research"] is True
+    assert pb["claim_ok"] is False
+    assert "disclaimer" in pb
+    assert "levels" in pb
     text = content.decode()
     assert "23,148" not in text
     assert "Synthetic Spot" not in text
     assert "Box Spread" not in text
+
+
+def test_options_analytics_html_has_premium_bloat_card():
+    from pathlib import Path
+    status, _, content = asyncio.run(asgi_request("GET", "/"))
+    assert status == 200
+    html = content.decode()
+    assert 'id="premium-bloat-card"' in html
+    assert 'id="premium-bloat-body"' in html
+    js = Path(__file__).resolve().parents[1].joinpath("app/static/js/cockpit.js").read_text()
+    assert "renderPremiumBloat" in js
 
 
 def test_journal_and_scorecard():

@@ -1275,3 +1275,142 @@ def outcomes_from_reports(
             "straddle_mid": straddle_mid,
         })
     return collect_outcomes(rows), skipped
+
+
+# ---- Live cockpit helpers (Options Analytics) ------------------------------
+
+
+def wide_from_contracts(
+    contracts: pd.DataFrame,
+) -> tuple[Optional[pd.DataFrame], float, str]:
+    """Pivot long contracts (CE/PE rows) to the wide form price_from_mids expects.
+
+    Uses the nearest expiry. When bid/ask are missing but mid is present,
+    both sides are set to mid and src=mid (zero spread). Returns
+    (wide_df|None, T, expiry_iso).
+    """
+    if contracts is None or getattr(contracts, "empty", True):
+        return None, 0.0, ""
+    need = {"strike", "type"}
+    if not need.issubset(contracts.columns):
+        return None, 0.0, ""
+
+    df = contracts.copy()
+    df["type"] = df["type"].astype(str).str.upper()
+    df["type"] = df["type"].replace({"CALL": "CE", "C": "CE", "PUT": "PE", "P": "PE"})
+    if "expiry" not in df.columns or df["expiry"].dropna().empty:
+        return None, 0.0, ""
+    expiries = sorted(df["expiry"].dropna().unique(), key=lambda x: str(x))
+    near = expiries[0]
+    near_df = df[df["expiry"] == near]
+    if "T" in near_df.columns and near_df["T"].notna().any():
+        T = float(near_df["T"].dropna().iloc[0])
+    else:
+        T = 0.0
+    if hasattr(near, "strftime"):
+        expiry_iso = near.strftime("%Y-%m-%d")
+    else:
+        expiry_iso = str(near)[:10]
+
+    rows = []
+    for strike, g in near_df.groupby("strike"):
+        cell: dict[str, Any] = {"strike": float(strike)}
+        for side, pfx in (("CE", "call"), ("PE", "put")):
+            sub = g[g["type"] == side]
+            if sub.empty:
+                continue
+            r = sub.iloc[0]
+            bid = r["bid"] if "bid" in sub.columns and pd.notna(r.get("bid")) else None
+            ask = r["ask"] if "ask" in sub.columns and pd.notna(r.get("ask")) else None
+            mid = r["mid"] if "mid" in sub.columns and pd.notna(r.get("mid")) else None
+            if (bid is None or ask is None or float(bid) <= 0 or float(ask) <= 0) and mid is not None and float(mid) > 0:
+                bid = float(mid)
+                ask = float(mid)
+            if bid is None or ask is None:
+                continue
+            try:
+                bid_f, ask_f = float(bid), float(ask)
+            except (TypeError, ValueError):
+                continue
+            if not (bid_f > 0 and ask_f > 0):
+                continue
+            cell[f"{pfx}_bid"] = bid_f
+            cell[f"{pfx}_ask"] = ask_f
+            cell[f"{pfx}_src"] = "mid"
+            if "oi" in sub.columns and pd.notna(r.get("oi")):
+                cell[f"{pfx}_oi"] = float(r["oi"])
+            if mid is not None:
+                cell[f"{pfx}_ltp"] = float(mid)
+            elif "price" in sub.columns and pd.notna(r.get("price")):
+                cell[f"{pfx}_ltp"] = float(r["price"])
+        if "call_bid" in cell and "put_bid" in cell:
+            rows.append(cell)
+    if not rows:
+        return None, T, expiry_iso
+    return pd.DataFrame(rows), T, expiry_iso
+
+
+def report_payload(report: BloatReport, *, research: bool = True) -> dict[str, Any]:
+    """JSON-serialisable payload for Options Analytics."""
+    levels = []
+    for lv in report.levels:
+        levels.append({
+            "level": lv.level,
+            "strike": None if lv.strike is None else round(float(lv.strike), 1),
+            "score": None if lv.score is None else round(float(lv.score), 1),
+            "band": lv.band,
+            "gate": lv.gate,
+            "history_depth": int(lv.history_depth),
+            "components": {
+                k: (None if v is None else round(float(v), 1))
+                for k, v in (lv.components or {}).items()
+            },
+        })
+    comps = (report.inputs or {}).get("components") or {}
+    return {
+        "research": bool(research),
+        "disclaimer": (
+            "Research / decision-support only. Band = premium richness vs this "
+            "index's own recent history in the same DTE and session bucket — "
+            "not a direction call, not that a wall holds, not a trade to take."
+        ),
+        "symbol": report.symbol,
+        "timestamp_utc": report.timestamp_utc,
+        "dte_bucket": report.dte_bucket,
+        "tod_bucket": report.tod_bucket,
+        "snapshot_gate": report.snapshot_gate,
+        "score_gate": report.score_gate,
+        "claim_ok": False,  # cockpit stays research until Phase 4 clears in ops
+        "levels": levels,
+        "raw": {
+            "atm_iv": comps.get("atm_iv"),
+            "atm_straddle_mid": comps.get("atm_straddle_mid"),
+            "atm_skew_vp": comps.get("atm_skew_vp"),
+            "vrp": comps.get("vrp"),
+            "vrp_gate": comps.get("vrp_gate"),
+            "forward": (report.inputs or {}).get("forward"),
+            "carry_pts": (report.inputs or {}).get("carry_pts"),
+            "lot_size": (report.inputs or {}).get("lot_size"),
+            "T": (report.inputs or {}).get("T"),
+        },
+    }
+
+
+def empty_bloat_payload(reason: str, symbol: str = "NIFTY") -> dict[str, Any]:
+    return {
+        "research": True,
+        "disclaimer": (
+            "Research / decision-support only. Premium richness vs own history — "
+            "not a direction call and not a trade to take."
+        ),
+        "symbol": symbol,
+        "timestamp_utc": "",
+        "dte_bucket": "",
+        "tod_bucket": "",
+        "snapshot_gate": reason,
+        "score_gate": reason,
+        "claim_ok": False,
+        "levels": [],
+        "raw": {},
+        "error": reason,
+    }

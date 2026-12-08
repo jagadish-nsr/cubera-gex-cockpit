@@ -11686,9 +11686,65 @@
       if (data.iv_skew_curve) {
         renderIVSkewCurve(data.iv_skew_curve);
       }
+
+      renderPremiumBloat(data.premium_bloat);
     } catch (e) {
       setFetchDegraded("Options Analytics", e.message || "network error");
       console.error("Error loading options analytics:", e);
+    }
+  }
+
+  function renderPremiumBloat(pack) {
+    const body = document.getElementById("premium-bloat-body");
+    const badge = document.getElementById("premium-bloat-badge");
+    const bucket = document.getElementById("premium-bloat-bucket");
+    const rawEl = document.getElementById("premium-bloat-raw");
+    const disc = document.getElementById("premium-bloat-disclaimer");
+    if (!body) return;
+    if (!pack) {
+      body.innerHTML = '<tr><td colspan="6" style="color:var(--ink-mute)">Premium richness unavailable on this read.</td></tr>';
+      return;
+    }
+    if (disc && pack.disclaimer) disc.textContent = pack.disclaimer;
+    if (badge) {
+      badge.textContent = pack.research ? "RESEARCH" : "LIVE";
+      badge.style.color = pack.research ? "var(--ink-mute)" : "var(--spark)";
+    }
+    if (bucket) {
+      const dte = pack.dte_bucket || "—";
+      const tod = pack.tod_bucket || "—";
+      const gate = pack.snapshot_gate || pack.score_gate || "";
+      bucket.textContent = `${dte} / ${tod}${gate && gate !== "PASS" ? ` · ${gate}` : ""}`;
+    }
+    const levels = pack.levels || [];
+    if (!levels.length) {
+      body.innerHTML = `<tr><td colspan="6" style="color:var(--ink-mute)">${pack.error || pack.score_gate || "No levels on this read."}</td></tr>`;
+    } else {
+      body.innerHTML = levels.map((lv) => {
+        const strike = lv.strike == null ? "—" : `₹${Number(lv.strike).toLocaleString("en-IN")}`;
+        const score = lv.score == null ? "—" : Number(lv.score).toFixed(0);
+        const band = lv.band || "WITHHELD";
+        let bandColor = "var(--ink-mute)";
+        if (band === "BLOATED" || band === "RICH") bandColor = "var(--stop)";
+        else if (band === "CHEAP" || band === "LEAN_CHEAP") bandColor = "var(--go)";
+        else if (band === "FAIR") bandColor = "var(--ink)";
+        return `<tr>
+          <td style="font-weight:750">${lv.level || "—"}</td>
+          <td style="font-family:var(--mono)">${strike}</td>
+          <td style="font-family:var(--mono)">${score}</td>
+          <td style="font-weight:750;color:${bandColor}">${band}</td>
+          <td style="font-family:var(--mono)">${lv.history_depth == null ? "—" : lv.history_depth}</td>
+          <td style="font-size:0.72rem;color:var(--ink-mute)">${lv.gate || "—"}</td>
+        </tr>`;
+      }).join("");
+    }
+    if (rawEl) {
+      const r = pack.raw || {};
+      const atmIv = r.atm_iv == null ? "—" : `${(Number(r.atm_iv) * 100).toFixed(1)}%`;
+      const straddle = r.atm_straddle_mid == null ? "—" : Number(r.atm_straddle_mid).toFixed(1);
+      const carry = r.carry_pts == null ? "—" : Number(r.carry_pts).toFixed(1);
+      const lot = r.lot_size == null ? "—" : r.lot_size;
+      rawEl.textContent = `ATM IV ${atmIv} · straddle ${straddle} · carry ${carry} · lot ${lot} · VRP ${r.vrp_gate || "—"}`;
     }
   }
 

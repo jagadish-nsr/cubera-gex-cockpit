@@ -420,3 +420,28 @@ def test_report_script_disclaimer_and_main_no_files(tmp_path):
     # Empty journal root → exit 1, no crash
     rc = mod.main(["--root", str(tmp_path), "--symbol", "NIFTY", "--since", "2099-01-01"])
     assert rc == 1
+
+
+def test_wide_from_contracts_and_report_payload():
+    from datetime import date
+    rows = []
+    for k in STRIKES:
+        for typ, side in (("CE", "call"), ("PE", "put")):
+            mid = b76_price(F, k, T, SIGMA, R, side)
+            rows.append({
+                "expiry": date(2099, 1, 6), "strike": k, "type": typ,
+                "mid": mid, "bid": mid - 0.25, "ask": mid + 0.25,
+                "oi": 500.0, "T": T,
+            })
+    wide, t_out, exp = pb.wide_from_contracts(pd.DataFrame(rows))
+    assert wide is not None and not wide.empty
+    assert abs(t_out - T) < 1e-12
+    assert exp == "2099-01-06"
+    snap = pb.price_from_mids(wide, spot=SPOT, T=t_out, r=R, expiry=exp,
+                              timestamp_utc="2026-12-07T07:42:50Z")
+    report = pb.score_levels(snap, pb.BloatHistory(), levels={"ATM": 26100.0})
+    payload = pb.report_payload(report, research=True)
+    assert payload["research"] is True
+    assert payload["claim_ok"] is False
+    assert "disclaimer" in payload
+    assert any(lv["level"] == "ATM" for lv in payload["levels"])
