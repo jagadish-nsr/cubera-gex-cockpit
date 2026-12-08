@@ -283,6 +283,14 @@ thresholds.
 CSV minute scan), not only in-process memory — web + timeseries + blast loop
 must not leave TRIGGERED and NO_TRIGGER in the same minute.
 
+Incomplete TRIGGERED/COMPRESS prints are **refused** (no row). Desk attach
+failure skips the score tape for that poll (`attach_ok`). When `fetched_at`
+lags the write clock by **45s–10m**, the row’s IST minute is the **write
+clock** minute so a slow but journalable capture does not orphan the minute it
+finished in. Larger lag keeps `fetched_at` (replay / skew). A minute with no
+successful chain pull still has no row — that is a cadence/feed gap, not filled
+with placeholders.
+
 **Live card also attaches a secondary sustain grade** (`sustain_score` /
 `sustain_grade`) when cover is known; location score remains primary.
 
@@ -292,7 +300,7 @@ must not leave TRIGGERED and NO_TRIGGER in the same minute.
 
 | Consumer | Behavior |
 |----------|----------|
-| Cockpit UI + audio | IMMINENT → heartbeat; expansion ACTIVE → intensity-linked siren; plain COILING / PIN stay quiet |
+| Cockpit UI + audio | Three sounds, three labels — same predicates as the gates, never badge theme alone: **COIL** (`blast_imminent_coil` / heartbeat), **BLAST** (`blast_expansion_trusted` / engine rev), **IGNITION** (desk `ignition_notice` 6s beat, not expansion). PIN/COMPRESS and WATCH+/FADE stay quiet for the siren. Desk cross hhmm/grade is shown separately — **desk cross ≠ expansion ACTIVE**. Freeze stays **13:45** (ATM/magnet/parity anchors). |
 | `analytics/market_alert.py` | `blast_expansion_trusted` → `⚡ EXPIRY BLAST`; `blast_pin_trusted` → soft `📍 EXPIRY PIN`; stalled / incomplete / FAKE refused for siren; no direction scoring. **Wall-chase** (`🏃 WALL CHASE`) is a separate successive-break + tape watch — see [wall-chase-momentum-guide.md](wall-chase-momentum-guide.md). |
 | `app/blast_risk.py` | Expiry COILING → size × **0.75**; ACTIVE → × **0.50**; PIN/COMPRESS → × **0.40**; ACTIVE+FAKE/WEAK sustain → × **0.45**; tags / risk lines; optional short-near-magnet quality **penalty** only — **never** boosts CE/PE quality for blast |
 | `analytics/trade_ideas.py` / `structures/suggest.py` | Same live eval; de-size + annotate; shorts nudged off magnet / primary strike |

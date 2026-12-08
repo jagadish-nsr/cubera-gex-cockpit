@@ -577,6 +577,97 @@ def test_journal_refuses_incomplete_triggered(tmp_path, monkeypatch):
     assert not (tmp_path / "NIFTY" / "2026-11-17.csv").exists()
 
 
+def test_journal_stale_fetched_at_buckets_write_minute(tmp_path, monkeypatch):
+    """Slow pull: fetched_at in M, write in M+1 → journal M+1 (no orphan)."""
+    from datetime import datetime, timedelta, timezone
+    import csv
+    import app.gammablast as gb
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path)
+    gb._score_written.clear()
+    write_now = datetime(2026, 12, 8, 8, 16, 20, tzinfo=timezone.utc)  # 13:46:20 IST
+    fetched = write_now - timedelta(seconds=70)  # 13:45:10 IST fetch, >45s lag
+    result = {
+        "score": 34,
+        "state": "NO_TRIGGER",
+        "badge": "GAMMA BLAST: INACTIVE",
+        "in_blast_window": True,
+        "primary_strike": 26000,
+        "call_wall": 26000,
+        "put_wall": 26000,
+        "cover_known": True,
+        "cover_frac": 0.02,
+        "cover_side": "call",
+        "ignition_pts": 0.0,
+        "proximity_pts": 20.0,
+        "regime_pts": 10.0,
+    }
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return write_now.replace(tzinfo=None)
+            return write_now.astimezone(tz)
+
+    monkeypatch.setattr(gb, "datetime", _FrozenDateTime)
+    assert gb.journal_blast_read("NIFTY", 26001.0, result, fetched) is True
+    rows = list(csv.DictReader((tmp_path / "NIFTY" / "2026-12-08.csv").open()))
+    assert len(rows) == 1
+    assert rows[0]["time_ist"] == "13:46"
+    # Incomplete TRIGGERED still refuses even with the same lag.
+    gb._score_written.clear()
+    bad = {
+        "score": 90,
+        "state": "TRIGGERED",
+        "badge": "GAMMA BLAST: ACTIVE",
+        "in_blast_window": True,
+        "cover_known": False,
+        "call_wall": 26000,
+        "put_wall": 26000,
+    }
+    assert gb.journal_blast_read("NIFTY", 26001.0, bad, fetched) is False
+    assert len(list(csv.DictReader((tmp_path / "NIFTY" / "2026-12-08.csv").open()))) == 1
+
+
+def test_journal_fresh_fetched_at_keeps_fetch_minute(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import csv
+    import app.gammablast as gb
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path)
+    gb._score_written.clear()
+    fetched = datetime(2026, 12, 8, 8, 15, 20, tzinfo=timezone.utc)  # 13:45:20 IST
+    write_now = datetime(2026, 12, 8, 8, 15, 35, tzinfo=timezone.utc)  # 15s lag
+    result = {
+        "score": 30,
+        "state": "NO_TRIGGER",
+        "badge": "GAMMA BLAST: INACTIVE",
+        "in_blast_window": True,
+        "primary_strike": 26000,
+        "call_wall": 26000,
+        "put_wall": 26000,
+        "cover_known": True,
+        "cover_frac": 0.01,
+        "cover_side": "put",
+        "ignition_pts": 0.0,
+        "proximity_pts": 18.0,
+        "regime_pts": 10.0,
+    }
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return write_now.replace(tzinfo=None)
+            return write_now.astimezone(tz)
+
+    monkeypatch.setattr(gb, "datetime", _FrozenDateTime)
+    assert gb.journal_blast_read("NIFTY", 26001.0, result, fetched) is True
+    rows = list(csv.DictReader((tmp_path / "NIFTY" / "2026-12-08.csv").open()))
+    assert rows[0]["time_ist"] == "13:45"
+
+
 def test_journal_upgrades_incomplete_coiling_to_complete_triggered(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     import csv
