@@ -46,6 +46,7 @@ from analytics.trade_ideas import (
     TradeIdea,
 )
 from analytics.market_alert import evaluate_market_alert
+from analytics import premium_bloat as premium_bloat_mod
 
 @dataclass
 class StrikeCluster:
@@ -215,6 +216,68 @@ _ACTIVE_STATE = _ActiveStateStore(
     account_capital=500000.0,
     risk_pct=1.5,
 )
+
+# Process-local premium-bloat history (resets on serve restart). Research only.
+_BLOAT_HISTORY: dict[str, premium_bloat_mod.BloatHistory] = {}
+_BLOAT_HISTORY_LOCK = threading.Lock()
+
+
+def _premium_bloat_for_dash(dash: DashboardData, sym: str, spot: float) -> dict:
+    """Score live near-ATM premium richness for Options Analytics.
+
+    Research surface: claim_ok stays false in the payload until ops clears
+    Phase 4 validation. History is in-process only.
+    """
+    try:
+        contracts = getattr(dash, "contracts", None)
+        wide, T, expiry = premium_bloat_mod.wide_from_contracts(contracts)
+        if wide is None or not (spot > 0) or not (T > 1e-8):
+            reason = "no_near_expiry_mids" if wide is None else (
+                "T<=0" if T <= 1e-8 else "no_spot"
+            )
+            return premium_bloat_mod.empty_bloat_payload(reason, symbol=sym)
+
+        fetched = getattr(dash, "fetched_at", None)
+        if isinstance(fetched, datetime):
+            if fetched.tzinfo is None:
+                fetched = fetched.replace(tzinfo=timezone.utc)
+            ts = fetched.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        snap = premium_bloat_mod.price_from_mids(
+            wide, spot=float(spot), T=float(T), r=premium_bloat_mod.DEFAULT_R,
+            expiry=expiry, symbol=sym, timestamp_utc=ts,
+            forecast_rv=None,  # never invent RV; VRP stays withheld
+        )
+        levels_map: dict[str, float] = {}
+        lv = getattr(dash, "levels", None)
+        if lv is not None:
+            for name, attr in (
+                ("call_wall", "call_wall"),
+                ("put_wall", "put_wall"),
+                ("magnet", "magnet"),
+                ("max_pain", "max_pain"),
+            ):
+                raw = getattr(lv, attr, None)
+                try:
+                    v = float(raw) if raw is not None else None
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and v > 0:
+                    levels_map[name] = v
+        if snap.components and snap.components.atm_strike is not None:
+            levels_map["ATM"] = float(snap.components.atm_strike)
+
+        with _BLOAT_HISTORY_LOCK:
+            hist = _BLOAT_HISTORY.setdefault(sym, premium_bloat_mod.BloatHistory())
+            report = premium_bloat_mod.score_levels(
+                snap, hist, levels=levels_map, record=True,
+            )
+        return premium_bloat_mod.report_payload(report, research=True)
+    except Exception as exc:  # noqa: BLE001 — analytics tab must not 500
+        log.warning("premium_bloat options-analytics failed: %s", exc)
+        return premium_bloat_mod.empty_bloat_payload(f"error:{exc}", symbol=sym)
 
 # WebSocket Connection Manager
 class ConnectionManager:
@@ -9273,6 +9336,8 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
     if term_diff is not None:
         term_label = "Near expiry IV above the next" if term_diff < 0 else "Next expiry IV above the near"
 
+    premium_bloat = _premium_bloat_for_dash(dash, sym, spot)
+
     return _attach_spot_sot({
         "symbol": sym,
         "kpis": kpis,
@@ -9286,6 +9351,7 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
             "upper_barrier": round(float(dash.levels.call_wall), 1) if getattr(dash.levels, "call_wall", None) else None,
             "lower_barrier": round(float(dash.levels.put_wall), 1) if getattr(dash.levels, "put_wall", None) else None,
         },
+        "premium_bloat": premium_bloat,
         "skew_summary": {
             "skew_25d": skew_pct,
             "skew_label": skew_result.get("skew_label") or "—",
@@ -9301,7 +9367,6 @@ async def get_options_analytics(symbol: Optional[str] = None, window: Optional[s
         "location_alerts": location_alerts,
         "parity_monitor": parity_pack,
     }, dash, sym)
-
 
 @app.get("/api/journal")
 @app.get("/api/journal/positions")

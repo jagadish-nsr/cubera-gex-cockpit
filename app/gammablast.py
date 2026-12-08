@@ -1407,7 +1407,17 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
         fetched_at = datetime.now(timezone.utc)
     elif getattr(fetched_at, "tzinfo", None) is None:
         fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-    ist = fetched_at.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    # Slow pulls: fetched_at can lag the write clock by >1 minute. Stamping the
+    # score tape with the fetch minute then advancing due to "now" orphans the
+    # write minute (Dec-8 class hole). When lag is in (45s, 10m], bucket by
+    # write-clock IST so a successful journalable capture still lands in that
+    # minute. Larger lag keeps fetched_at (replay / clock skew / old stamps).
+    # Incomplete TRIGGERED/COMPRESS still refuse above — this does not invent rows.
+    _IST = timezone(timedelta(hours=5, minutes=30))
+    write_now = datetime.now(timezone.utc)
+    lag_s = (write_now - fetched_at).total_seconds()
+    stamp = write_now if 45.0 < lag_s <= 600.0 else fetched_at
+    ist = stamp.astimezone(_IST)
     minute = ist.strftime("%H:%M")
     day = ist.strftime("%Y-%m-%d")
     key = (day, minute)
@@ -1431,7 +1441,7 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
         return val
 
     row = {
-        "timestamp_utc": fetched_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_utc": stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "time_ist": minute,
         "date_ist": day,
         "symbol": sym,

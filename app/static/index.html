@@ -980,6 +980,7 @@
                       title="How the live blast score and true-vs-fake grade are computed">Scoring ↗</a>
                   </small>
                   <div id="gamma-blast-badge" class="gamma-blast-badge">GAMMA BLAST: INACTIVE</div>
+                  <span id="gamma-blast-audio-chip" class="gamma-blast-audio-chip" hidden></span>
                   <div id="gamma-blast-desc" class="gamma-blast-desc">No gamma-blast trigger. Concentration is a map, not a pin.</div>
                   <span id="gamma-blast-score" class="gamma-blast-score">—</span>
                   <div class="gamma-blast-audio-preview" title="Audition gamma-blast sounds before enabling live playback">
@@ -990,6 +991,7 @@
                     <button type="button" id="gb-preview-stop" class="btn btn-secondary gamma-blast-audio-btn"
                       onclick="window.stopGammaBlastPreview()">Stop</button>
                   </div>
+                  <div id="gamma-blast-desk-strip" class="gamma-blast-desk-strip"></div>
                   <div id="gamma-blast-clocks" class="gamma-blast-clocks"></div>
                 </div>
               </div>
@@ -2760,6 +2762,38 @@
               <div id="exp-move-marker"
                 style="position:absolute;left:50%;top:-3px;width:2px;height:14px;background:var(--ink)"></div>
             </div>
+          </div>
+
+          <!-- Premium bloat (research): richness vs own history — not a trade signal -->
+          <div class="ladder-card" style="margin-top:14px" id="premium-bloat-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:10px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:10px">
+                <h3 style="font-size:1.05rem;font-weight:800;margin:0">Premium richness</h3>
+                <span id="premium-bloat-badge" class="badge-active"
+                  style="background:var(--surface-3);color:var(--ink-mute);font-size:0.72rem">RESEARCH</span>
+              </div>
+              <span id="premium-bloat-bucket" style="font-family:var(--mono);font-size:0.72rem;color:var(--ink-mute)">—</span>
+            </div>
+            <p id="premium-bloat-disclaimer" style="font-size:0.72rem;color:var(--ink-mute);margin:0 0 10px">
+              Band = how rich near-ATM premium looks vs this index’s own recent history.
+              Not a direction call. Not that a wall holds.
+            </p>
+            <table class="ladder-table">
+              <thead>
+                <tr>
+                  <th>Level</th>
+                  <th>Strike</th>
+                  <th>Score</th>
+                  <th>Band</th>
+                  <th>Depth</th>
+                  <th>Gate</th>
+                </tr>
+              </thead>
+              <tbody id="premium-bloat-body">
+                <tr><td colspan="6" style="color:var(--ink-mute)">Loading…</td></tr>
+              </tbody>
+            </table>
+            <div id="premium-bloat-raw" style="font-size:0.72rem;color:var(--ink-mute);margin-top:8px;font-family:var(--mono)">—</div>
           </div>
 
           <div class="ladder-card" style="margin-top:14px">

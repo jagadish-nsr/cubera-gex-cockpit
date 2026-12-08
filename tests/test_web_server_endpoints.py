@@ -674,10 +674,27 @@ def test_options_analytics_kpi_and_smile():
     assert isinstance(mon["deviations"], list)
     assert isinstance(mon["alerted"], bool)
     assert isinstance(mon["summary"], str)
+    # Premium-bloat research card payload (Options Analytics)
+    pb = data["premium_bloat"]
+    assert pb["research"] is True
+    assert pb["claim_ok"] is False
+    assert "disclaimer" in pb
+    assert "levels" in pb
     text = content.decode()
     assert "23,148" not in text
     assert "Synthetic Spot" not in text
     assert "Box Spread" not in text
+
+
+def test_options_analytics_html_has_premium_bloat_card():
+    from pathlib import Path
+    status, _, content = asyncio.run(asgi_request("GET", "/"))
+    assert status == 200
+    html = content.decode()
+    assert 'id="premium-bloat-card"' in html
+    assert 'id="premium-bloat-body"' in html
+    js = Path(__file__).resolve().parents[1].joinpath("app/static/js/cockpit.js").read_text()
+    assert "renderPremiumBloat" in js
 
 
 def test_journal_and_scorecard():
@@ -777,8 +794,24 @@ def test_sentinel_signals_endpoint_and_alert_audio_controls():
     assert "stopGammaBlastAudio" in js
     assert 'blastAudioMode === "coiling"' in js
     assert 'blastAudioMode === "active"' in js
-    assert "syncGammaBlastAudio(data.gamma_blast" in js
+    assert "syncGammaBlastAudio(data.gamma_blast" in js or "syncGammaBlastAudio(gb," in js
     assert "syncGammaBlastAudio(state.lastCockpitDash.gamma_blast" in js
+    # Gate-faithful COIL / BLAST / IGNITION chips (never PIN → BLAST)
+    assert "describeBlastAudioArm" in js
+    assert "blastQuietBlockReason" in js
+    assert "syncGammaBlastAudioChip" in js
+    assert "renderGammaBlastDeskStrip" in js
+    assert 'label: "COIL"' in js
+    assert 'label: "BLAST"' in js
+    assert 'label: "IGNITION"' in js or 'uiMode = "ignition"' in js
+    assert "desk cross ≠ expansion ACTIVE" in js
+    assert "concentration map — not expansion" in js
+    assert "gamma-blast-audio-chip" in html
+    assert "gamma-blast-desk-strip" in html
+    assert "blastSignalTrusted(gb)" in js
+    assert "blastImminentCoil(gb)" in js
+    # PIN/COMPRESS must not map to BLAST label via badge alone
+    assert "quiet · PIN/COMPRESS" in js
     # Car-rev synth (not the retired dual-tone siren)
     assert "Car-revving engine" in js or "engine rev" in js
     assert "idleHz" in js or "const idleHz = 58" in js

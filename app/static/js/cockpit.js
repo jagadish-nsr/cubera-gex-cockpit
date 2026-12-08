@@ -68,6 +68,9 @@
     blastLastSpot: null,
     blastSpotSpikeEma: 0,
     blastLastScore: null,
+    blastUiArmMode: null,       // null | 'coiling' | 'active' | 'ignition' — chip/toast edge
+    blastIgnitionUntil: 0,      // Date.now() deadline for IGNITION chip (6s beat)
+    ignitionHeard: null,
     spot: 0,
     chainSpot: 0,
     spotSource: null,
@@ -1787,15 +1790,213 @@
     return up === "LEAN" || up === "RUN";
   }
 
+  function blastCoverKnown(blast) {
+    const gb = blast || {};
+    return gb.cover_known === true || gb.cover_known === 1 || gb.cover_known === "1";
+  }
+
+  function blastComponentsCompleteUi(blast) {
+    const gb = blast || {};
+    if (gb.ignition_pts == null || gb.proximity_pts == null || gb.regime_pts == null) return false;
+    if (!blastCoverKnown(gb)) return false;
+    if (gb.primary_strike == null || gb.primary_strike === "") return false;
+    return true;
+  }
+
+  /**
+   * Gate-faithful arm description for chip/toast. COIL/BLAST only from the same
+   * predicates as syncGammaBlastAudio — never badge theme or desk cross alone.
+   */
+  function describeBlastAudioArm(blast) {
+    const gb = blast || {};
+    if (blastSignalTrusted(gb)) {
+      const k = gb.primary_strike != null ? Number(gb.primary_strike) : null;
+      const frac = Number(gb.cover_frac);
+      const bits = ["expansion ACTIVE"];
+      if (Number.isFinite(k)) bits.push(`K ${k.toFixed(0)}`);
+      if (Number.isFinite(frac)) bits.push(`cover ${frac >= 0 ? "+" : ""}${(frac * 100).toFixed(0)}%`);
+      return { mode: "active", label: "BLAST", reason: bits.join(" · ") };
+    }
+    if (blastImminentCoil(gb)) {
+      const k = gb.primary_strike != null ? Number(gb.primary_strike) : null;
+      const frac = Number(gb.cover_frac);
+      const bits = ["IMMINENT coil"];
+      if (Number.isFinite(k)) bits.push(`K ${k.toFixed(0)}`);
+      if (Number.isFinite(frac)) bits.push(`cover ${(frac * 100).toFixed(0)}%`);
+      bits.push(`loc ${Number(gb.score) || 0}`);
+      return { mode: "coiling", label: "COIL", reason: bits.join(" · ") };
+    }
+    return { mode: null, label: null, reason: blastQuietBlockReason(gb) };
+  }
+
+  /**
+   * Quiet reason when the card looks loud but audio is off. Never "blocked: WATCH+"
+   * while coil is legal (coil ignores study_state). Siren-path blockers only.
+   */
+  function blastQuietBlockReason(blast) {
+    const gb = blast || {};
+    if (!gb.is_expiry) return "";
+    if (_expiryPreviewOn) return "preview · audio off";
+    const badge = String(gb.badge || "").toUpperCase();
+    const rawState = String(gb.state || "").toUpperCase();
+    const looksLoud = (
+      blastIsPin(gb)
+      || rawState === "TRIGGERED"
+      || badge.includes(": ACTIVE")
+      || badge.includes("IMMINENT")
+      || badge.includes("COMPRESS")
+      || (Number(gb.score) >= 50)
+      || (Number.isFinite(Number(gb.cross_score)) && Number(gb.cross_score) >= 60)
+    );
+    if (!looksLoud) return "";
+    if (gb.spot_stalled) return "quiet · spot stalled";
+    if (blastIsPin(gb)) return "quiet · PIN/COMPRESS (concentration, not expansion)";
+    const primary = blastPrimaryScore(gb);
+    const activeLike = rawState === "TRIGGERED" || badge.includes(": ACTIVE");
+    if (activeLike) {
+      if (!blastComponentsCompleteUi(gb)) return "quiet · incomplete cover components";
+      if (!(primary >= 60)) return `quiet · primary ${primary} < 60 (not location alone)`;
+      const grade = String(gb.sustain_grade || gb.cross_grade || "").toUpperCase();
+      if (grade.includes("FAKE")) return "quiet · FAKE sustain";
+      if (!studyAllowsSiren(gb)) {
+        const st = String(gb.study_state || "").toUpperCase() || "study";
+        return `quiet · siren blocked: ${st}`;
+      }
+      return "quiet · expansion gate not met";
+    }
+    if (badge.includes("IMMINENT") || (Number(gb.score) >= 50 && Number(gb.score) < 60)) {
+      if (!blastCoverKnown(gb)) return "quiet · coil needs cover tape";
+      const frac = Number(gb.cover_frac);
+      if (!Number.isFinite(frac) || frac >= -0.05) return "quiet · coil needs writer cover";
+      return "quiet · coil gate not met";
+    }
+    return "";
+  }
+
+  function syncGammaBlastAudioChip(blast, opts) {
+    const chip = document.getElementById("gamma-blast-audio-chip");
+    const gb = blast || {};
+    const now = Date.now();
+    const ignitionLive = state.blastIgnitionUntil > now;
+    const arm = describeBlastAudioArm(gb);
+    let uiMode = arm.mode;
+    let label = arm.label;
+    let reason = arm.reason || "";
+    if (!uiMode && ignitionLive) {
+      uiMode = "ignition";
+      label = "IGNITION";
+      reason = "desk early ignition · 6s beat (not expansion ACTIVE)";
+    }
+    const muted = !state.soundEnabled;
+    const preview = !!_expiryPreviewOn;
+    if (chip) {
+      if (uiMode === "active") {
+        chip.hidden = false;
+        chip.className = "gamma-blast-audio-chip is-blast";
+        chip.textContent = muted || preview
+          ? `BLAST · would-arm · ${muted ? "muted" : "preview"}`
+          : `BLAST · ${reason}`;
+        chip.title = reason;
+      } else if (uiMode === "coiling") {
+        chip.hidden = false;
+        chip.className = "gamma-blast-audio-chip is-coil";
+        chip.textContent = muted || preview
+          ? `COIL · would-arm · ${muted ? "muted" : "preview"}`
+          : `COIL · ${reason}`;
+        chip.title = reason;
+      } else if (uiMode === "ignition") {
+        chip.hidden = false;
+        chip.className = "gamma-blast-audio-chip is-ignition";
+        chip.textContent = muted || preview
+          ? `IGNITION · would-arm · ${muted ? "muted" : "preview"}`
+          : `IGNITION · ${reason}`;
+        chip.title = reason;
+      } else if (reason) {
+        chip.hidden = false;
+        chip.className = "gamma-blast-audio-chip is-quiet";
+        chip.textContent = reason;
+        chip.title = reason;
+      } else {
+        chip.hidden = true;
+        chip.textContent = "";
+        chip.title = "";
+        chip.className = "gamma-blast-audio-chip";
+      }
+    }
+    // Toast only on null↔coiling↔active↔ignition edges — not intensity ticks.
+    const edgeMode = uiMode || null;
+    if (edgeMode !== state.blastUiArmMode) {
+      const prev = state.blastUiArmMode;
+      state.blastUiArmMode = edgeMode;
+      if (!preview && (edgeMode === "coiling" || edgeMode === "active" || edgeMode === "ignition"
+          || prev === "coiling" || prev === "active" || prev === "ignition")) {
+        if (edgeMode === "active") {
+          showToast(muted ? `BLAST would-arm · muted · ${reason}` : `BLAST · ${reason}`, "🏎️");
+        } else if (edgeMode === "coiling") {
+          showToast(muted ? `COIL would-arm · muted · ${reason}` : `COIL · ${reason}`, "♥");
+        } else if (edgeMode === "ignition") {
+          showToast(muted ? `IGNITION would-arm · muted · ${reason}` : `IGNITION · ${reason}`, "⚡");
+        } else if (prev && reason) {
+          showToast(reason, "·");
+        } else if (prev) {
+          showToast("Blast audio quiet", "·");
+        }
+      }
+    }
+  }
+
+  function renderGammaBlastDeskStrip(blast) {
+    const el = document.getElementById("gamma-blast-desk-strip");
+    if (!el) return;
+    const gb = blast || {};
+    if (!gb.is_expiry) {
+      el.innerHTML = "";
+      return;
+    }
+    const parts = [];
+    const anchors = gb.anchors || {};
+    if (gb.frozen && anchors.atm != null) {
+      const hhmm = anchors.hhmm || "13:45";
+      parts.push(`Frozen ATM ${Number(anchors.atm).toFixed(0)} @ ${hhmm}`);
+    } else if (gb.watching) {
+      parts.push("Anchors not frozen yet (13:45 or Freeze now)");
+    }
+    if (gb.pin_geometry === true || gb.pin_geometry === 1 || gb.pin_geometry === "1"
+        || blastIsPin(gb)) {
+      parts.push("Pin geometry: concentration map — not expansion");
+    }
+    let html = parts.length ? `<span>${parts.map((p) => {
+      // esc via text — parts are numeric/fixed strings
+      return String(p).replace(/[&<>"']/g, (c) => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+      ));
+    }).join(" · ")}</span>` : "";
+    if (gb.cross_hhmm || gb.cross_score != null || gb.cross_grade) {
+      const g = String(gb.cross_grade || "").toUpperCase();
+      const word = g.includes("TRUE") ? "TRUE" : g.includes("WEAK") ? "WEAK" : g.includes("FAKE") ? "FAKE" : "graded";
+      const crossBits = [];
+      if (gb.cross_hhmm) crossBits.push(String(gb.cross_hhmm));
+      if (gb.cross_score != null) crossBits.push(`${gb.cross_score}/100 ${word}`);
+      else if (gb.cross_grade) crossBits.push(word);
+      html += `<span class="desk-cross-note">Desk cross ${crossBits.join(" · ")} — desk cross ≠ expansion ACTIVE</span>`;
+    }
+    el.innerHTML = html;
+  }
+
   function syncGammaBlastAudio(blast, spot) {
-    if (state.blastPreviewActive) return;
+    if (state.blastPreviewActive) {
+      syncGammaBlastAudioChip(blast, {});
+      return;
+    }
     // Preview layout must never arm audio, even if a later poll carries a live blast.
     if (_expiryPreviewOn) {
       if (state.blastAudioMode) stopGammaBlastAudio();
+      syncGammaBlastAudioChip(blast, {});
       return;
     }
     if (!state.soundEnabled) {
       if (state.blastAudioMode) stopGammaBlastAudio();
+      syncGammaBlastAudioChip(blast, {});
       return;
     }
 
@@ -1811,14 +2012,17 @@
       } else {
         startGammaBlastSiren({ intensity });
       }
+      syncGammaBlastAudioChip(gb, {});
       return;
     }
 
     if (isImminent) {
       state.blastSpotSpikeEma = 0;
       if (Number.isFinite(Number(spot)) && Number(spot) > 0) state.blastLastSpot = Number(spot);
-      if (state.blastAudioMode === "coiling" && state.blastHeartbeatTimer) return;
-      startGammaBlastHeartbeat({ durationMs: 0 });
+      if (!(state.blastAudioMode === "coiling" && state.blastHeartbeatTimer)) {
+        startGammaBlastHeartbeat({ durationMs: 0 });
+      }
+      syncGammaBlastAudioChip(gb, {});
       return;
     }
 
@@ -1829,6 +2033,7 @@
       if (Number.isFinite(Number(spot)) && Number(spot) > 0) state.blastLastSpot = Number(spot);
       state.blastSpotSpikeEma *= 0.85;
     }
+    syncGammaBlastAudioChip(gb, {});
   }
 
   let _expiryPreviewOn = false;
@@ -2078,6 +2283,7 @@
         const btn = document.getElementById(id);
         if (btn) btn.disabled = preview;
       });
+      if (!morning) renderGammaBlastDeskStrip(gb);
     }
 
     const clocks = document.getElementById("gamma-blast-clocks");
@@ -6116,9 +6322,11 @@
 
       // Live gamma-blast audio: coiling heartbeat / active siren
       if (data.gamma_blast) {
-        syncGammaBlastAudio(data.gamma_blast, data.spot != null ? data.spot : state.spot);
         const gb = data.gamma_blast;
+        syncGammaBlastAudio(gb, data.spot != null ? data.spot : state.spot);
+        renderGammaBlastDeskStrip(gb);
         // Same study gate as the siren. Preview never arms. FAKE / WATCH+ stay quiet.
+        // IGNITION is a separate 6s desk cue — never labeled COIL or BLAST.
         if (
           gb.ignition_notice
           && gb.ignition_key
@@ -6128,9 +6336,11 @@
           && !String(gb.cross_grade || gb.sustain_grade || "").toUpperCase().includes("FAKE")
         ) {
           state.ignitionHeard = gb.ignition_key;
+          state.blastIgnitionUntil = Date.now() + 6000;
           if (state.blastAudioMode !== "active" && state.soundEnabled) {
             startGammaBlastHeartbeat({ durationMs: 6000 });
           }
+          syncGammaBlastAudioChip(gb, {});
         }
       }
       renderExpiryDesk(data);
@@ -11686,9 +11896,65 @@
       if (data.iv_skew_curve) {
         renderIVSkewCurve(data.iv_skew_curve);
       }
+
+      renderPremiumBloat(data.premium_bloat);
     } catch (e) {
       setFetchDegraded("Options Analytics", e.message || "network error");
       console.error("Error loading options analytics:", e);
+    }
+  }
+
+  function renderPremiumBloat(pack) {
+    const body = document.getElementById("premium-bloat-body");
+    const badge = document.getElementById("premium-bloat-badge");
+    const bucket = document.getElementById("premium-bloat-bucket");
+    const rawEl = document.getElementById("premium-bloat-raw");
+    const disc = document.getElementById("premium-bloat-disclaimer");
+    if (!body) return;
+    if (!pack) {
+      body.innerHTML = '<tr><td colspan="6" style="color:var(--ink-mute)">Premium richness unavailable on this read.</td></tr>';
+      return;
+    }
+    if (disc && pack.disclaimer) disc.textContent = pack.disclaimer;
+    if (badge) {
+      badge.textContent = pack.research ? "RESEARCH" : "LIVE";
+      badge.style.color = pack.research ? "var(--ink-mute)" : "var(--spark)";
+    }
+    if (bucket) {
+      const dte = pack.dte_bucket || "—";
+      const tod = pack.tod_bucket || "—";
+      const gate = pack.snapshot_gate || pack.score_gate || "";
+      bucket.textContent = `${dte} / ${tod}${gate && gate !== "PASS" ? ` · ${gate}` : ""}`;
+    }
+    const levels = pack.levels || [];
+    if (!levels.length) {
+      body.innerHTML = `<tr><td colspan="6" style="color:var(--ink-mute)">${pack.error || pack.score_gate || "No levels on this read."}</td></tr>`;
+    } else {
+      body.innerHTML = levels.map((lv) => {
+        const strike = lv.strike == null ? "—" : `₹${Number(lv.strike).toLocaleString("en-IN")}`;
+        const score = lv.score == null ? "—" : Number(lv.score).toFixed(0);
+        const band = lv.band || "WITHHELD";
+        let bandColor = "var(--ink-mute)";
+        if (band === "BLOATED" || band === "RICH") bandColor = "var(--stop)";
+        else if (band === "CHEAP" || band === "LEAN_CHEAP") bandColor = "var(--go)";
+        else if (band === "FAIR") bandColor = "var(--ink)";
+        return `<tr>
+          <td style="font-weight:750">${lv.level || "—"}</td>
+          <td style="font-family:var(--mono)">${strike}</td>
+          <td style="font-family:var(--mono)">${score}</td>
+          <td style="font-weight:750;color:${bandColor}">${band}</td>
+          <td style="font-family:var(--mono)">${lv.history_depth == null ? "—" : lv.history_depth}</td>
+          <td style="font-size:0.72rem;color:var(--ink-mute)">${lv.gate || "—"}</td>
+        </tr>`;
+      }).join("");
+    }
+    if (rawEl) {
+      const r = pack.raw || {};
+      const atmIv = r.atm_iv == null ? "—" : `${(Number(r.atm_iv) * 100).toFixed(1)}%`;
+      const straddle = r.atm_straddle_mid == null ? "—" : Number(r.atm_straddle_mid).toFixed(1);
+      const carry = r.carry_pts == null ? "—" : Number(r.carry_pts).toFixed(1);
+      const lot = r.lot_size == null ? "—" : r.lot_size;
+      rawEl.textContent = `ATM IV ${atmIv} · straddle ${straddle} · carry ${carry} · lot ${lot} · VRP ${r.vrp_gate || "—"}`;
     }
   }
 
