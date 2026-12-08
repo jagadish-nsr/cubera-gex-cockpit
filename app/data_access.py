@@ -219,6 +219,11 @@ def _fetch_live_chain(idx, live_source: str | None, max_expiries: int | None = N
     SENSEX has no NSE scrape. A non-yield Dhan miss is retried once. A second miss raises
     the Dhan error and does not serve a synthetic book (7 Dec: a single miss became a
     last-known-good book). ``DhanChainYield`` is not retried.
+
+    ``DhanRateLimit`` is not an empty chain. ``fetch_chain`` already retried the 429
+    once. Nifty and Bank Nifty must not scrape NSE on that error (8 Dec: 152 Nifty
+    429s were served as a ready NSE book). A missing token, or any other Dhan
+    failure, still falls back to NSE for those two indexes.
     """
     from data.nse import fetch_chain as nse_fetch
     pref = (live_source or config.LIVE_SOURCE or "auto").lower()
@@ -258,12 +263,18 @@ def _fetch_live_chain(idx, live_source: str | None, max_expiries: int | None = N
             except dhan_live.DhanChainYield:
                 # Prod ingest owns the quota; an NSE scrape here would be a second, different book.
                 raise
+            except dhan_live.DhanRateLimit:
+                # fetch_chain already retried the 429. Scraping NSE here publishes
+                # a different book (no Dhan IV) and readiness stays ready.
+                raise
             except Exception as e:  # noqa: BLE001 - fall back to NSE, flagged
                 if sensex:
                     try:
                         payload, ohlc = _once()
                         return payload, "dhan", ohlc, None
                     except dhan_live.DhanChainYield:
+                        raise
+                    except dhan_live.DhanRateLimit:
                         raise
                     except Exception as retry_exc:
                         raise RuntimeError(

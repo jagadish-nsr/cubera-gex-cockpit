@@ -3044,13 +3044,56 @@ async def get_status(symbol: Optional[str] = None, window: Optional[str] = None)
     }
 
 
+# 8 Dec: /api/liquidation logged 207 slow responses. The handler parsed SPAN
+# on the event loop for every poll. Share one payload for a short TTL.
+_LIQUIDATION_TTL_S = 4.0
+_LIQUIDATION_CACHE: Dict[str, tuple] = {}  # symbol -> (stored_at, payload)
+_LIQUIDATION_LOCK = threading.Lock()
+_LIQUIDATION_INFLIGHT: Dict[str, threading.Event] = {}
+
+
+def _liquidation_cached(sym: str) -> Optional[dict]:
+    with _LIQUIDATION_LOCK:
+        hit = _LIQUIDATION_CACHE.get(sym)
+        if hit and (time.time() - hit[0]) < _LIQUIDATION_TTL_S:
+            return dict(hit[1])
+    return None
+
+
+def _reset_liquidation_cache() -> None:
+    """Tests clear the short TTL so cases do not poison each other."""
+    with _LIQUIDATION_LOCK:
+        _LIQUIDATION_CACHE.clear()
+        _LIQUIDATION_INFLIGHT.clear()
+
+
 @app.get("/api/liquidation")
 async def get_liquidation_map(symbol: Optional[str] = None):
     """Margin-stress bins for the latest local futures session. No network."""
     sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    cached = _liquidation_cached(sym)
+    if cached is not None:
+        return cached
+    leader = False
+    waiter: Optional[threading.Event] = None
+    with _LIQUIDATION_LOCK:
+        waiter = _LIQUIDATION_INFLIGHT.get(sym)
+        if waiter is None:
+            waiter = threading.Event()
+            _LIQUIDATION_INFLIGHT[sym] = waiter
+            leader = True
+    if not leader:
+        await asyncio.to_thread(waiter.wait, 8.0)
+        cached = _liquidation_cached(sym)
+        if cached is not None:
+            return cached
     try:
         from analytics.liquidation_feed import load_liquidation_map
-        return load_liquidation_map(sym)
+        payload = await asyncio.to_thread(load_liquidation_map, sym)
+        if isinstance(payload, dict):
+            with _LIQUIDATION_LOCK:
+                _LIQUIDATION_CACHE[sym] = (time.time(), dict(payload))
+        return payload
     except Exception as exc:
         log.warning("liquidation map: %s", exc)
         return JSONResponse(status_code=500, content={
@@ -3061,6 +3104,12 @@ async def get_liquidation_map(symbol: Optional[str] = None):
             "reading": "Margin-stress map could not be read.",
             "error": str(exc),
         })
+    finally:
+        if leader and waiter is not None:
+            with _LIQUIDATION_LOCK:
+                if _LIQUIDATION_INFLIGHT.get(sym) is waiter:
+                    _LIQUIDATION_INFLIGHT.pop(sym, None)
+            waiter.set()
 
 
 @app.get("/api/premarket/path")

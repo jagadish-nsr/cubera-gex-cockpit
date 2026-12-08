@@ -3,14 +3,14 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
+Status counts: REGRESSION 10, READY_FOR_PROMOTE 3, PLANNED 7, DEFERRED 2, VERIFIED 18
 
 ## REGRESSION
 
 ### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
 
 - Workflow: topology; category: latency
-- Seen 5 time(s), first 2026-11-26, last 2026-12-03
+- Seen 6 time(s), first 2026-11-26, last 2026-12-08
 - Fingerprint: `aedfdabb73cc79db`
 - Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
 - Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
@@ -20,6 +20,20 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 - Plan hash: `b6a6ecc5f855`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
+
+- Workflow: topology; category: data-truth
+- Seen 2 time(s), first 2026-11-26, last 2026-12-08
+- Fingerprint: `b3ccc639303abfdc`
+- Root cause: A chain in CHAIN_DEGRADED could still leave readiness ready, so the cockpit showed a degraded book as live.
+- Fix plan: build_readiness adds chain_degraded:<symbols> whenever any chain is degraded during the open, so ready is false and the mode is CHAIN_DEGRADED. Already on dev; this promote ships it.
+- Test plan: tests/test_session_start_contract.py::test_readiness_is_not_ready_while_any_chain_is_degraded
+- Target files: `app/readiness.py`
+- Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
+- Plan hash: `adbd1d636c10`
+- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
 
@@ -35,10 +49,24 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
+### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
+
+- Workflow: order_flow; category: reliability
+- Seen 7 time(s), first 2026-11-26, last 2026-12-08
+- Fingerprint: `89562c25104b18c5`
+- Root cause: On 7 Dec, prod v5.3.204 logged tick_age 0-1s, trailing_gap 1-2m, and internal_gap 2m, then scheduled a SENSEX-FUT resync 38 times. A live tip was reset for a 2-minute hole inside the window. The tape still reached 15:30.
+- Fix plan: When ticks are fresh, the aggregator is live, and the trailing gap is under 8 minutes, an internal hole under 8 minutes does not schedule a resync. Silence, a missing aggregator, or a stuck tip still resyncs. This rule is the one in sentinel/feed/live.py on v5.3.207. The new test locks the 7 Dec numbers.
+- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole puts a live SENSEX-FUT aggregator, a fresh tick, trailing gap 1, and internal gap 2, and asserts no resync. It fails if a 2-minute hole resets a live tip.
+- Target files: `sentinel/feed/live.py`, `tests/test_sentinel.py`
+- Success metric: SENSEX-FUT silence resyncs in one session (baseline 38, expect down, min sample 1)
+- Plan hash: `1570136ecc0f`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.207 at 2026-12-07T21:12:14+05:30
+
 ### CI-0019 [P2] Burst of slow HTTP responses
 
 - Workflow: topology; category: live-PERFORMANCE
-- Seen 5 time(s), first 2026-11-30, last 2026-12-04
+- Seen 6 time(s), first 2026-11-30, last 2026-12-08
 - Fingerprint: `211ae4683a799215`
 - Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
 - Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
@@ -66,7 +94,7 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 ### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
 
 - Workflow: market_data; category: live-PERFORMANCE
-- Seen 2 time(s), first 2026-12-01, last 2026-12-03
+- Seen 3 time(s), first 2026-12-01, last 2026-12-08
 - Fingerprint: `1479d9e91fc845fb`
 - Root cause: BANKNIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
 - Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
@@ -77,10 +105,38 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
+### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 2 time(s), first 2026-12-01, last 2026-12-08
+- Fingerprint: `c29bb666a3fc7b85`
+- Root cause: NIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
+- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
+- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
+- Target files: `app/live_fetcher.py`
+- Success metric: NIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
+- Plan hash: `c53fe5a1e68d`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0035 [P2] SENSEX chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 2 time(s), first 2026-12-01, last 2026-12-08
+- Fingerprint: `ca5cedb600ab6444`
+- Root cause: SENSEX chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
+- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
+- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
+- Target files: `app/live_fetcher.py`
+- Success metric: SENSEX chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
+- Plan hash: `922f0487b6dc`
+- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
 ### CI-0015 [P3] NIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 6 time(s), first 2026-11-27, last 2026-12-07
+- Seen 7 time(s), first 2026-11-27, last 2026-12-08
 - Fingerprint: `0d8ffd4625bb2349`
 - Root cause: A degraded chain was written with stale left false, so one bad row was not flagged.
 - Fix plan: A degraded chain marks the tape row stale. Already on dev; this promote ships it.
@@ -90,6 +146,47 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 - Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+## READY_FOR_PROMOTE
+
+### CI-0040 [P1] A book is coming from the NSE scrape, not Dhan
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `55905837a9acdc5f`
+- Root cause: On 8 Dec, prod v5.3.212 logged 152 NIFTY egress.nse_fallback events from 09:17 to 15:39, every one HTTP 429, and 64 readiness minutes stayed ready in mode BOOK_NSE_SCRAPE. Bank Nifty and Sensex stayed on Dhan. fetch_chain records a 429 and, when that is the only expiry, raises immediately. _fetch_live_chain then scrapes NSE. The gate has already backed the next slot off. The scrape is a different book and readiness stays ready.
+- Fix plan: In data/dhan_live.py fetch_chain, when every expiry miss is HTTP 429, retry those expiries once. The rate gate has already moved the next slot. If the retry returns rows, return that Dhan book. If it is 429 again, raise DhanRateLimit. A non-429 failure is not retried. In app/data_access.py::_fetch_live_chain, re-raise DhanRateLimit for Nifty, Bank Nifty, and Sensex with no NSE scrape and no extra Sensex retry. A missing token or any other Dhan failure still falls back to NSE for Nifty and Bank Nifty. Sensex still never scrapes NSE. Do not change the rate-gate interval, lot sizes, or the GEX sign.
+- Test plan: tests/test_dhan_live.py: test_fetch_chain_retries_one_http_429 (one 429 then a book, two posts); test_fetch_chain_second_429_is_a_rate_limit (two 429s raise DhanRateLimit); test_fetch_chain_does_not_retry_a_non_429 (HTTP 500 is one post and a plain RuntimeError); test_nifty_rate_limit_does_not_scrape_nse; test_nifty_other_dhan_miss_still_uses_nse; test_sensex_rate_limit_is_not_retried_outside_fetch_chain.
+- Target files: `app/data_access.py`, `data/dhan_live.py`, `tests/test_dhan_live.py`
+- Success metric: NIFTY egress.nse_fallback events caused by HTTP 429 in one session (baseline 152, expect down, min sample 1)
+- Plan hash: `fb37effd82be`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+
+### CI-0038 [P2] /api/liquidation logged 207 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `35ac120018057942`
+- Root cause: get_liquidation_map runs sync load_liquidation_map on the asyncio event loop with no TTL or single-flight, so every ~20s cockpit poll re-parses the local SPAN file and reloads the futures tape. Under concurrent cockpit traffic that work routinely exceeds the 1s http.slow threshold; E1 shows 207 slows for /api/liquidation against the topology limit of 200.
+- Fix plan: Mirror CI-0004 in web_server.py get_liquidation_map only: per-symbol TTL cache (~3–5s) plus single-flight lock, and await asyncio.to_thread(load_liquidation_map, sym) so SPAN/parquet I/O leaves the event loop. Keep empty/error payloads fail-loud; do not change map math, lot sizes, or GEX sign.
+- Test plan: Add tests/test_web_server_endpoints.py::test_liquidation_polls_share_one_build: monkeypatch load_liquidation_map to count calls and return a fixed dict; gather three concurrent get_liquidation_map(same symbol) and assert one underlying build and identical payloads; with TTL forced to 0 a fourth call increments the counter. Fails today (3 builds, loop-blocking sync call) and passes after the cache/to_thread change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: http.slow count for route /api/liquidation in one session (baseline 207, expect down, min sample 1)
+- Plan hash: `894a098604b1`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+
+### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
+
+- Workflow: recommendations; category: coverage
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `4e32988d6b1e3742`
+- Root cause: E1’s dominant refuse string is emitted by analytics/trade_ideas.py when levels.atm_iv is missing/≤0.05. In gex/levels.py::compute_levels, vendor-missing IVs are already derived from live mids onto the working `usable` frame (so walls/flip/gamma still name), but ATM IV is then mean’d from `snapshot.contracts` — the pre-fill copy that still has NaN/zero IV. Result: ideas clear wall/VWAP gates and then refuse “Missing ATM IV” even though an authentic mid-implied ATM IV was already computed for the book. That is why one reason can dominate coverage refusals without inventing a 14% default.
+- Fix plan: In gex/levels.py::compute_levels step 8, compute atm_iv (near-expiry, nearest-to-spot mean with iv>0.01) from the post-_fill_missing_iv `usable` frame, not snapshot.contracts. Keep PCR OI maths on snapshot.contracts. Do not add a 0.14/VIX fill; keep refuse when usable still has no ATM IV. No trade_ideas/sentinel change required once levels.atm_iv is honest.
+- Test plan: Extend tests/test_nse_adapter.py: build the existing parity-consistent Nifty chain with vendor iv omitted/NaN but live mids present; compute_levels with lot_size 65 and short_call_short_put. Assert walls/flip are named and levels.atm_iv is a decimal >0.05 (≈ planted vol). Today atm_iv is None while walls exist — FAIL before, PASS after. Keep an existing vendor-IV path asserting atm_iv still works.
+- Target files: `gex/levels.py`, `tests/test_nse_adapter.py`
+- Success metric: recommendations.refused.top_reasons count for 'Missing ATM IV — ideas are not priced on a default 14% vol.' (baseline 94, expect down, min sample 2)
+- Plan hash: `59f8f113c87b`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
 
 ## PLANNED
 
@@ -188,68 +285,10 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 ### CI-0005 [P2] /api/cockpit-data logged 536 slow responses in one session
 
 - Workflow: topology; category: latency
-- Seen 3 time(s), first 2026-11-26, last 2026-12-03
+- Seen 4 time(s), first 2026-11-26, last 2026-12-08
 - Fingerprint: `ed5b41d44d1b751f`
 
-## PROMOTED
-
-### CI-0036 [P1] SENSEX is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 2 time(s), first 2026-12-03, last 2026-12-07
-- Fingerprint: `8f34d7708fa57a6b`
-- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
-- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
-- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
-- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
-- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
-- Plan hash: `d7b0dacf2313`
-- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
-
-### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
-
-- Workflow: order_flow; category: reliability
-- Seen 6 time(s), first 2026-11-26, last 2026-12-07
-- Fingerprint: `89562c25104b18c5`
-- Root cause: On 7 Dec, prod v5.3.204 logged tick_age 0-1s, trailing_gap 1-2m, and internal_gap 2m, then scheduled a SENSEX-FUT resync 38 times. A live tip was reset for a 2-minute hole inside the window. The tape still reached 15:30.
-- Fix plan: When ticks are fresh, the aggregator is live, and the trailing gap is under 8 minutes, an internal hole under 8 minutes does not schedule a resync. Silence, a missing aggregator, or a stuck tip still resyncs. This rule is the one in sentinel/feed/live.py on v5.3.207. The new test locks the 7 Dec numbers.
-- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole puts a live SENSEX-FUT aggregator, a fresh tick, trailing gap 1, and internal gap 2, and asserts no resync. It fails if a 2-minute hole resets a live tip.
-- Target files: `sentinel/feed/live.py`, `tests/test_sentinel.py`
-- Success metric: SENSEX-FUT silence resyncs in one session (baseline 38, expect down, min sample 1)
-- Plan hash: `1570136ecc0f`
-- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.207 at 2026-12-07T21:12:14+05:30
-
-### CI-0037 [P2] 1 duplicate paper entries in the same second
-
-- Workflow: go_paper; category: data-truth
-- Seen 1 time(s), first 2026-12-07, last 2026-12-07
-- Fingerprint: `b6b66ef11febceb0`
-- Root cause: The 7 Dec pair is pt_20261207_130000_4CA5, a Bank Nifty 63900 put closed SPOT_INVAL, and pt_20261207_130000_8B7B, a 63800 call closed TARGET. Both are STRIKE_SR at 13:00:00. The auditor keyed only symbol, strategy, and the entry second, so two different legs counted as one duplicate.
-- Fix plan: In app/ci_agent/auditors/go_paper.py, include the leg identity (action, type, strike) in the same-second key. Rows that share a second but not the legs are not duplicates. Identical legs in the same second still are. Do not block a call and a put from opening together.
-- Test plan: tests/test_ci_agent_evaluator.py::test_go_paper_same_second_counts_the_leg_not_just_the_clock uses the 63900 put and 63800 call and expects same_second_duplicates 0. test_go_paper_same_second_same_leg_is_a_duplicate expects 1.
-- Target files: `app/ci_agent/auditors/go_paper.py`, `tests/test_ci_agent_evaluator.py`
-- Success metric: same-second paper rows counted as duplicates when the legs differ (baseline 1, expect down, min sample 1)
-- Plan hash: `e3d68af32d4c`
-- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
-
 ## VERIFIED
-
-### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
-
-- Workflow: topology; category: data-truth
-- Seen 1 time(s), first 2026-11-26, last 2026-11-26
-- Fingerprint: `b3ccc639303abfdc`
-- Root cause: A chain in CHAIN_DEGRADED could still leave readiness ready, so the cockpit showed a degraded book as live.
-- Fix plan: build_readiness adds chain_degraded:<symbols> whenever any chain is degraded during the open, so ready is false and the mode is CHAIN_DEGRADED. Already on dev; this promote ships it.
-- Test plan: tests/test_session_start_contract.py::test_readiness_is_not_ready_while_any_chain_is_degraded
-- Target files: `app/readiness.py`
-- Success metric: minutes CHAIN_DEGRADED while ready (baseline 204, expect down, min sample 1)
-- Plan hash: `adbd1d636c10`
-- Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
 ### CI-0006 [P1] NIFTY tape has 34 of ~76 rows (last 13:02)
 
@@ -377,6 +416,20 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 2 time(s), first 2026-12-03, last 2026-12-07
+- Fingerprint: `8f34d7708fa57a6b`
+- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
+- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
+- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
+- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
+- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
+- Plan hash: `d7b0dacf2313`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
+
 ### CI-0004 [P2] /api/wall-chase-watch logged 1542 slow responses in one session
 
 - Workflow: topology; category: latency
@@ -475,30 +528,16 @@ Status counts: REGRESSION 6, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 19
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
-### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
+### CI-0037 [P2] 1 duplicate paper entries in the same second
 
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `c29bb666a3fc7b85`
-- Root cause: NIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
-- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
-- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
-- Target files: `app/live_fetcher.py`
-- Success metric: NIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
-- Plan hash: `c53fe5a1e68d`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0035 [P2] SENSEX chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 1 time(s), first 2026-12-01, last 2026-12-01
-- Fingerprint: `ca5cedb600ab6444`
-- Root cause: SENSEX chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
-- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
-- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
-- Target files: `app/live_fetcher.py`
-- Success metric: SENSEX chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
-- Plan hash: `922f0487b6dc`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+- Workflow: go_paper; category: data-truth
+- Seen 1 time(s), first 2026-12-07, last 2026-12-07
+- Fingerprint: `b6b66ef11febceb0`
+- Root cause: The 7 Dec pair is pt_20261207_130000_4CA5, a Bank Nifty 63900 put closed SPOT_INVAL, and pt_20261207_130000_8B7B, a 63800 call closed TARGET. Both are STRIKE_SR at 13:00:00. The auditor keyed only symbol, strategy, and the entry second, so two different legs counted as one duplicate.
+- Fix plan: In app/ci_agent/auditors/go_paper.py, include the leg identity (action, type, strike) in the same-second key. Rows that share a second but not the legs are not duplicates. Identical legs in the same second still are. Do not block a call and a put from opening together.
+- Test plan: tests/test_ci_agent_evaluator.py::test_go_paper_same_second_counts_the_leg_not_just_the_clock uses the 63900 put and 63800 call and expects same_second_duplicates 0. test_go_paper_same_second_same_leg_is_a_duplicate expects 1.
+- Target files: `app/ci_agent/auditors/go_paper.py`, `tests/test_ci_agent_evaluator.py`
+- Success metric: same-second paper rows counted as duplicates when the legs differ (baseline 1, expect down, min sample 1)
+- Plan hash: `e3d68af32d4c`
+- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
