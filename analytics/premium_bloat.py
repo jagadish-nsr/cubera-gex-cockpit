@@ -1,23 +1,15 @@
-"""Premium-bloat Phases 1–3: mid IV, gates, raw components, percentile scores.
+"""Premium-bloat Phases 1–5: mid IV → gates → percentiles → validation → CLI.
 
-Pure math. No network. No cockpit card (Phase 5). No trade suggestions.
+Pure math in this module. No network. No trade suggestions. The cockpit
+card is intentionally not wired here — Phase 5 is a CLI/report only until
+validation has enough independent expiries to claim power.
 
-Phase 1 — pricing core
-----------------------
-Mid from bid/ask; parity forward; Black-76 IV; quality gates; bump flag.
-
-Phase 2 — visible inputs and raw components
--------------------------------------------
-Log timestamp, lot, T, F, r/q; LTP/OI/age/calendar-T gates; ATM IV,
-straddle, skew, residual stats; VRP only when forecast_rv is supplied.
-
-Phase 3 — percentile scoring and levels roll-up
------------------------------------------------
-Bucket by DTE and IST time-of-day. Rank each component against trailing
-history in that bucket. Equal-weight average → 0–100 composite with
-bands cheap → bloated. Roll up to named levels (ATM, call wall, put
-wall, magnet, max pain). Thin history or a failed gate withholds the
-score; it is never zeroed to look like "cheap."
+Phase 1 — pricing core (mid, parity F, Black-76 IV, gates, bump flag).
+Phase 2 — visible inputs; raw ATM IV / straddle / skew / VRP(when RV given).
+Phase 3 — DTE/time percentiles; levels roll-up; WITHHELD on thin history.
+Phase 4 — point-in-time validation: IV_t − RV_to_expiry and straddle P&L
+          by band, with 95% CIs. Low-N reports uncertainty; never overclaims.
+Phase 5 — surface via scripts/report_premium_bloat.py (research disclaimer).
 
 Convention note: GEX elsewhere uses short_call_short_put. This module
 does not touch GEX. Walls are concentration, not floors — a rich score
@@ -75,6 +67,11 @@ BANDS: tuple[tuple[float, float, str], ...] = (
     (60.0, 80.0, "RICH"),
     (80.0, 100.0, "BLOATED"),
 )
+# Phase 4: minimum scored ATM rows before validation may claim a pass.
+# Weekly Nifty ≈ 50 expiries/year — even this bar is low power.
+MIN_VALIDATION_N = 30
+# z for a normal 95% CI on the mean.
+_Z95 = 1.96
 
 
 @dataclass(frozen=True)
@@ -1020,3 +1017,261 @@ def score_levels(
     if record:
         history.observe(snap)
     return report
+
+
+# ---- Phase 4: point-in-time validation ------------------------------------
+
+
+def realized_vol_to_expiry(spot_t: float, spot_expiry: float, T: float) -> float:
+    """Annualised close-to-close RV from spot_t to spot_expiry over year-fraction T.
+
+    Fails loud on bad inputs. Never returns the realized_vol module's 0.15 fallback.
+    """
+    if not (spot_t > 0 and spot_expiry > 0 and T > 1e-8):
+        raise ValueError(
+            f"realized_vol_to_expiry needs spot_t>0, spot_expiry>0, T>0; "
+            f"got {spot_t}, {spot_expiry}, {T}"
+        )
+    return abs(math.log(spot_expiry / spot_t)) / math.sqrt(T)
+
+
+def straddle_pnl_pts(
+    straddle_mid: float,
+    spot_t: float,
+    spot_expiry: float,
+) -> float:
+    """Rough long-ATM-straddle P&L in index points: |S_exp − S_t| − premium paid.
+
+    Settlement proxy uses the spot move against the premium paid at t.
+    Decision-support only — not a filled trade mark.
+    """
+    if not (straddle_mid >= 0 and spot_t > 0 and spot_expiry > 0):
+        raise ValueError("straddle_pnl_pts needs non-negative mid and positive spots")
+    return abs(spot_expiry - spot_t) - straddle_mid
+
+
+@dataclass(frozen=True)
+class ScoredOutcome:
+    timestamp_utc: str
+    score: float
+    band: str
+    atm_iv: float
+    rv_to_expiry: float
+    iv_minus_rv: float
+    straddle_pnl: Optional[float]
+    T: float
+
+
+@dataclass(frozen=True)
+class BandOutcome:
+    band: str
+    n: int
+    mean_iv_minus_rv: Optional[float]
+    ci95_lo: Optional[float]
+    ci95_hi: Optional[float]
+    mean_straddle_pnl: Optional[float]
+
+
+@dataclass
+class ValidationReport:
+    n_scored: int
+    n_skipped: int
+    bands: list[BandOutcome]
+    decile_means: list[tuple[int, int, float]]  # (decile 1..10, n, mean iv-rv)
+    monotonic_deciles: Optional[bool]
+    power_note: str
+    claim_ok: bool  # True only when n_scored >= MIN_VALIDATION_N and monotonicity holds
+
+    def as_text(self) -> str:
+        lines = [
+            f"validation · scored={self.n_scored} skipped={self.n_skipped} · "
+            f"claim_ok={self.claim_ok}",
+            self.power_note,
+            f"{'BAND':<12} {'N':>5} {'IV-RV':>8} {'CI95':>18} {'STRDL_PNL':>10}",
+        ]
+        for b in self.bands:
+            iv = "—" if b.mean_iv_minus_rv is None else f"{b.mean_iv_minus_rv:+.3f}"
+            if b.ci95_lo is None or b.ci95_hi is None:
+                ci = "—"
+            else:
+                ci = f"[{b.ci95_lo:+.3f},{b.ci95_hi:+.3f}]"
+            pnl = "—" if b.mean_straddle_pnl is None else f"{b.mean_straddle_pnl:+.1f}"
+            lines.append(f"{b.band:<12} {b.n:>5} {iv:>8} {ci:>18} {pnl:>10}")
+        if self.decile_means:
+            lines.append("decile means (IV−RV):")
+            for d, n, m in self.decile_means:
+                lines.append(f"  D{d}: n={n} mean={m:+.3f}")
+            lines.append(f"decile monotonic (rising IV−RV with score): {self.monotonic_deciles}")
+        return "\n".join(lines)
+
+
+def _mean_ci(vals: list[float]) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    if not vals:
+        return None, None, None
+    arr = np.asarray(vals, dtype=float)
+    mean = float(np.mean(arr))
+    if len(arr) < 2:
+        return mean, None, None
+    se = float(np.std(arr, ddof=1) / math.sqrt(len(arr)))
+    return mean, mean - _Z95 * se, mean + _Z95 * se
+
+
+def collect_outcomes(
+    rows: list[dict[str, Any]],
+) -> list[ScoredOutcome]:
+    """Build outcomes from dicts with keys:
+
+    timestamp_utc, score, band, atm_iv, spot_t, spot_expiry, T,
+    and optional straddle_mid.
+
+    Skips rows that cannot produce a realized vol (raises are not swallowed
+    per row — bad T/spot on a row is skipped via explicit checks).
+    """
+    out: list[ScoredOutcome] = []
+    for row in rows:
+        score = row.get("score")
+        band = row.get("band")
+        atm_iv = row.get("atm_iv")
+        spot_t = row.get("spot_t")
+        spot_expiry = row.get("spot_expiry")
+        T = row.get("T")
+        if score is None or band in (None, "WITHHELD") or atm_iv is None:
+            continue
+        try:
+            rv = realized_vol_to_expiry(float(spot_t), float(spot_expiry), float(T))
+        except (TypeError, ValueError):
+            continue
+        pnl = None
+        sm = row.get("straddle_mid")
+        if sm is not None:
+            try:
+                pnl = straddle_pnl_pts(float(sm), float(spot_t), float(spot_expiry))
+            except (TypeError, ValueError):
+                pnl = None
+        out.append(ScoredOutcome(
+            timestamp_utc=str(row.get("timestamp_utc") or ""),
+            score=float(score),
+            band=str(band),
+            atm_iv=float(atm_iv),
+            rv_to_expiry=rv,
+            iv_minus_rv=float(atm_iv) - rv,
+            straddle_pnl=pnl,
+            T=float(T),
+        ))
+    return out
+
+
+def validate_outcomes(
+    outcomes: list[ScoredOutcome],
+    *,
+    n_skipped: int = 0,
+) -> ValidationReport:
+    """Summarise IV−RV and straddle P&L by band; check decile monotonicity.
+
+    claim_ok is True only when n_scored >= MIN_VALIDATION_N and the decile
+    means of IV−RV are non-decreasing in score (richer score → IV more above
+    realized). With weekly Nifty history this bar is rarely cleared early on;
+    the report still prints so uncertainty is visible.
+    """
+    band_order = [name for _, _, name in BANDS]
+    by_band: dict[str, list[ScoredOutcome]] = {b: [] for b in band_order}
+    for o in outcomes:
+        by_band.setdefault(o.band, []).append(o)
+
+    bands: list[BandOutcome] = []
+    for name in band_order:
+        grp = by_band.get(name, [])
+        ivs = [o.iv_minus_rv for o in grp]
+        pnls = [o.straddle_pnl for o in grp if o.straddle_pnl is not None]
+        mean, lo, hi = _mean_ci(ivs)
+        pnl_mean = float(np.mean(pnls)) if pnls else None
+        bands.append(BandOutcome(
+            band=name, n=len(grp),
+            mean_iv_minus_rv=mean, ci95_lo=lo, ci95_hi=hi,
+            mean_straddle_pnl=pnl_mean,
+        ))
+
+    decile_means: list[tuple[int, int, float]] = []
+    monotonic: Optional[bool] = None
+    if outcomes:
+        scores = np.asarray([o.score for o in outcomes], dtype=float)
+        ivrv = np.asarray([o.iv_minus_rv for o in outcomes], dtype=float)
+        # Decile edges on score; require at least one point per occupied bin.
+        edges = np.percentile(scores, np.linspace(0, 100, 11))
+        edges[0] = -np.inf
+        edges[-1] = np.inf
+        means = []
+        for d in range(10):
+            lo_e, hi_e = edges[d], edges[d + 1]
+            if d < 9:
+                mask = (scores >= lo_e) & (scores < hi_e)
+            else:
+                mask = (scores >= lo_e) & (scores <= hi_e)
+            n = int(mask.sum())
+            if n == 0:
+                continue
+            m = float(np.mean(ivrv[mask]))
+            decile_means.append((d + 1, n, m))
+            means.append(m)
+        if len(means) >= 2:
+            monotonic = all(means[i] <= means[i + 1] + 1e-12 for i in range(len(means) - 1))
+
+    n = len(outcomes)
+    if n < MIN_VALIDATION_N:
+        power = (
+            f"LOW POWER: n_scored={n} < MIN_VALIDATION_N={MIN_VALIDATION_N}. "
+            f"Weekly Nifty gives ~50 independent expiries/year — do not overclaim."
+        )
+        claim = False
+    elif monotonic is not True:
+        power = (
+            f"n_scored={n} meets the count bar, but decile IV−RV is not monotonic "
+            f"rising with score (monotonic={monotonic}). claim_ok=False."
+        )
+        claim = False
+    else:
+        power = (
+            f"n_scored={n} and decile IV−RV rises with score. Still one market/"
+            f"sample — treat as research, not a licence to size up."
+        )
+        claim = True
+
+    return ValidationReport(
+        n_scored=n,
+        n_skipped=n_skipped,
+        bands=bands,
+        decile_means=decile_means,
+        monotonic_deciles=monotonic,
+        power_note=power,
+        claim_ok=claim,
+    )
+
+
+def outcomes_from_reports(
+    items: list[tuple[BloatReport, float, float, float, Optional[float]]],
+) -> tuple[list[ScoredOutcome], int]:
+    """(report, spot_t, spot_expiry, T, straddle_mid|None) → outcomes, n_skipped."""
+    rows = []
+    skipped = 0
+    for report, spot_t, spot_expiry, T, straddle_mid in items:
+        atm = next((lv for lv in report.levels if lv.level == "ATM"), None)
+        if atm is None or atm.score is None or atm.band == "WITHHELD":
+            skipped += 1
+            continue
+        atm_iv = None
+        if report.inputs and report.inputs.get("components"):
+            atm_iv = report.inputs["components"].get("atm_iv")
+        if atm_iv is None:
+            skipped += 1
+            continue
+        rows.append({
+            "timestamp_utc": report.timestamp_utc,
+            "score": atm.score,
+            "band": atm.band,
+            "atm_iv": atm_iv,
+            "spot_t": spot_t,
+            "spot_expiry": spot_expiry,
+            "T": T,
+            "straddle_mid": straddle_mid,
+        })
+    return collect_outcomes(rows), skipped

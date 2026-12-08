@@ -341,3 +341,82 @@ def test_as_table_renders_headers():
     snap = _snap_at(SIGMA, "2026-12-07T07:42:50Z")
     text = pb.score_levels(snap, hist, levels={"ATM": 26100.0}).as_table()
     assert "LEVEL" in text and "ATM" in text and "WITHHELD" in text
+
+
+# ---- Phase 4 ---------------------------------------------------------------
+
+def test_realized_vol_to_expiry_hand_check():
+    # +1% arithmetic ≈ log-return ln(1.01); RV = |ln| / sqrt(T)
+    spot_t, spot_e, T = 26000.0, 26260.0, 1 / 365.0
+    rv = pb.realized_vol_to_expiry(spot_t, spot_e, T)
+    expected = abs(math.log(spot_e / spot_t)) / math.sqrt(T)
+    assert abs(rv - expected) < 1e-12
+    with pytest.raises(ValueError):
+        pb.realized_vol_to_expiry(26000.0, 26260.0, 0.0)
+    assert rv != 0.15
+
+
+def test_straddle_pnl_pts_hand_check():
+    # Paid 100, spot moved 150 → long straddle +50
+    assert pb.straddle_pnl_pts(100.0, 26000.0, 26150.0) == 50.0
+    assert pb.straddle_pnl_pts(100.0, 26000.0, 25900.0) == 0.0
+
+
+def test_validate_outcomes_low_power_and_monotonic_claim():
+    # Thin sample → claim_ok False
+    thin = [
+        pb.ScoredOutcome("t1", 90.0, "BLOATED", 0.20, 0.10, 0.10, -20.0, T),
+        pb.ScoredOutcome("t2", 10.0, "CHEAP", 0.10, 0.12, -0.02, 30.0, T),
+    ]
+    vr = pb.validate_outcomes(thin)
+    assert vr.claim_ok is False
+    assert "LOW POWER" in vr.power_note
+    assert vr.n_scored == 2
+
+    # Enough rows with rising IV−RV by score → claim_ok True
+    rows = []
+    for i in range(pb.MIN_VALIDATION_N):
+        # score and iv-rv both rise with i
+        score = 10.0 + i * (80.0 / (pb.MIN_VALIDATION_N - 1))
+        iv_rv = -0.05 + i * (0.15 / (pb.MIN_VALIDATION_N - 1))
+        band = pb.band_for(score)
+        rows.append(pb.ScoredOutcome(
+            f"t{i}", score, band, 0.15, 0.15 - iv_rv, iv_rv, None, T,
+        ))
+    vr2 = pb.validate_outcomes(rows)
+    assert vr2.n_scored == pb.MIN_VALIDATION_N
+    assert vr2.monotonic_deciles is True
+    assert vr2.claim_ok is True
+    text = vr2.as_text()
+    assert "BAND" in text and "decile" in text
+
+
+def test_collect_outcomes_skips_withheld():
+    rows = [
+        {"score": None, "band": "WITHHELD", "atm_iv": 0.1,
+         "spot_t": 26000, "spot_expiry": 26100, "T": T},
+        {"score": 70.0, "band": "RICH", "atm_iv": 0.20,
+         "spot_t": 26000, "spot_expiry": 26050, "T": T, "straddle_mid": 80.0},
+    ]
+    out = pb.collect_outcomes(rows)
+    assert len(out) == 1
+    assert out[0].band == "RICH"
+    assert out[0].straddle_pnl is not None
+
+
+# ---- Phase 5 ---------------------------------------------------------------
+
+def test_report_script_disclaimer_and_main_no_files(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "report_premium_bloat",
+        Path(__file__).resolve().parents[1] / "scripts" / "report_premium_bloat.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "DECISION-SUPPORT" in mod.DISCLAIMER
+    assert "Not financial advice" in mod.DISCLAIMER
+    # Empty journal root → exit 1, no crash
+    rc = mod.main(["--root", str(tmp_path), "--symbol", "NIFTY", "--since", "2099-01-01"])
+    assert rc == 1
