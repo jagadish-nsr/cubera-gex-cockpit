@@ -1,8 +1,9 @@
-"""Phase 1 premium-bloat: IV from mid round-trips, +2vp bump is flagged."""
+"""Premium-bloat Phases 1–2: IV roundtrip, bump flag, gates, raw components."""
 
 from __future__ import annotations
 
 import math
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import pytest
@@ -60,22 +61,20 @@ def test_two_vol_point_bump_is_flagged():
     assert len(flags) == 1, [(s.strike, s.side, s.residual_vp) for s in flags]
     assert flags[0].strike == bumped_k and flags[0].side == "PE"
     assert flags[0].residual_vp is not None
-    # Invert→median float dust leaves a true +2vp residual at 1.999…
     assert flags[0].residual_vp + 1e-9 >= pb.BUMP_FLAG_VP
     assert abs(flags[0].iv - (SIGMA + 0.02)) < 5e-4
-    # neighbours on the same side stay unflagged
     peers = [s for s in snap.passed if s.side == "PE" and s.strike != bumped_k]
     assert peers and all(not s.bumped for s in peers)
 
 
 def test_below_forward_intrinsic_is_withheld():
     chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
-    # Force the 25950 call mid far below intrinsic (deep ITM-ish relative to F).
     k = 25950.0
     idx = chain.index[chain["strike"] == k][0]
     intrinsic = math.exp(-R * T) * max(0.0, F - k)
     chain.at[idx, "call_bid"] = max(0.05, intrinsic - 20)
     chain.at[idx, "call_ask"] = max(0.10, intrinsic - 19)
+    chain.at[idx, "call_ltp"] = (chain.at[idx, "call_bid"] + chain.at[idx, "call_ask"]) / 2
     snap = pb.price_from_mids(chain, spot=SPOT, T=T, r=R)
     ce = next(s for s in snap.sides if s.strike == k and s.side == "CE")
     assert ce.gate == "below_forward_intrinsic"
@@ -88,7 +87,7 @@ def test_wide_spread_is_withheld():
     idx = chain.index[chain["strike"] == k][0]
     mid = b76_price(F, k, T, SIGMA, R, "CE")
     chain.at[idx, "call_bid"] = mid * 0.80
-    chain.at[idx, "call_ask"] = mid * 1.20   # 40% of mid >> 15%
+    chain.at[idx, "call_ask"] = mid * 1.20
     snap = pb.price_from_mids(chain, spot=SPOT, T=T, r=R)
     ce = next(s for s in snap.sides if s.strike == k and s.side == "CE")
     assert ce.gate.startswith("spread")
@@ -99,4 +98,114 @@ def test_zero_T_refuses():
     chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
     snap = pb.price_from_mids(chain, spot=SPOT, T=0.0, r=R)
     assert snap.forward is None
+    assert snap.snapshot_gate == "T<=0"
     assert "T<=0" in snap.forward_note
+
+
+# ---- Phase 2 ---------------------------------------------------------------
+
+def test_inputs_log_exposes_lot_T_F_r_q_timestamp():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    snap = pb.price_from_mids(
+        chain, spot=SPOT, T=T, r=R, expiry="2099-01-06",
+        symbol="NIFTY", timestamp_utc="2026-12-07T07:42:50Z",
+    )
+    log = snap.inputs_log()
+    assert log["symbol"] == "NIFTY"
+    assert log["lot_size"] == 65
+    assert log["timestamp_utc"] == "2026-12-07T07:42:50Z"
+    assert log["T"] == T
+    assert log["r"] == R
+    assert log["forward"] is not None
+    assert abs(log["forward"] - F) < 0.5
+    assert log["q"] is not None
+    assert log["carry_pts"] is not None
+    assert abs(log["carry_pts"] - (F - SPOT)) < 0.5
+    assert log["snapshot_gate"] == "PASS"
+    assert log["components"] is not None
+
+
+def test_lot_size_for_indices_are_current_lots():
+    assert pb.lot_size_for("NIFTY") == 65
+    assert pb.lot_size_for("BANKNIFTY") == 30
+    assert pb.lot_size_for("SENSEX") == 20
+    # index_key falls through to a KeyError on INDICES for unknown names
+    with pytest.raises(KeyError):
+        pb.lot_size_for("NOT_AN_INDEX")
+
+
+def test_ltp_far_from_mid_is_withheld():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    k = 26100.0
+    idx = chain.index[chain["strike"] == k][0]
+    mid = (chain.at[idx, "call_bid"] + chain.at[idx, "call_ask"]) / 2
+    chain.at[idx, "call_ltp"] = mid * 1.25  # 25% off mid
+    snap = pb.price_from_mids(chain, spot=SPOT, T=T, r=R)
+    ce = next(s for s in snap.sides if s.strike == k and s.side == "CE")
+    assert ce.gate.startswith("ltp_vs_mid")
+    assert ce.iv is None
+
+
+def test_low_oi_is_withheld():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R, oi=500.0)
+    k = 26100.0
+    idx = chain.index[chain["strike"] == k][0]
+    chain.at[idx, "call_oi"] = 10.0  # below MIN_OI_LOTS
+    snap = pb.price_from_mids(chain, spot=SPOT, T=T, r=R)
+    ce = next(s for s in snap.sides if s.strike == k and s.side == "CE")
+    assert ce.gate.startswith("oi ")
+    assert ce.iv is None
+
+
+def test_stale_snapshot_withholds_all_sides():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    snap = pb.price_from_mids(
+        chain, spot=SPOT, T=T, r=R, age_s=pb.MAX_AGE_S + 30,
+    )
+    assert snap.snapshot_gate.startswith("stale")
+    assert snap.passed == []
+    assert all(s.gate.startswith("snapshot:") for s in snap.sides)
+
+
+def test_calendar_T_mismatch_refuses():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    # Claim T is 2 days but calendar says ~20 days.
+    snap = pb.price_from_mids(
+        chain, spot=SPOT, T=T, r=R, T_calendar=20.0 / 365.0,
+    )
+    assert snap.snapshot_gate.startswith("T_mismatch")
+    assert snap.passed == []
+
+
+def test_T_from_dates_and_age_seconds():
+    assert abs(pb.T_from_dates(date(2026, 12, 7), date(2026, 12, 8)) - 1 / 365) < 1e-12
+    assert abs(pb.T_from_dates(date(2026, 12, 7), date(2026, 12, 7)) - 1 / 365) < 1e-12
+    with pytest.raises(ValueError):
+        pb.T_from_dates(date(2026, 12, 8), date(2026, 12, 7))
+    then = datetime(2026, 12, 7, 7, 42, 50, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 7, 7, 43, 50, tzinfo=timezone.utc)
+    assert pb.age_seconds("2026-12-07T07:42:50Z", now) == 60.0
+
+
+def test_raw_components_atm_iv_straddle_skew_and_vrp():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    snap = pb.price_from_mids(
+        chain, spot=SPOT, T=T, r=R, forecast_rv=0.10,
+    )
+    c = snap.components
+    assert c is not None
+    assert c.atm_iv is not None and abs(c.atm_iv - SIGMA) < 5e-4
+    assert c.atm_straddle_mid is not None and c.atm_straddle_mid > 0
+    assert c.atm_skew_vp is not None and abs(c.atm_skew_vp) < 0.1  # flat surface
+    assert c.vrp_gate == "PASS"
+    assert c.vrp is not None and abs(c.vrp - SIGMA / 0.10) < 1e-3
+
+
+def test_vrp_withheld_when_rv_not_supplied():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    snap = pb.price_from_mids(chain, spot=SPOT, T=T, r=R)
+    assert snap.components is not None
+    assert snap.components.vrp is None
+    assert snap.components.vrp_gate == "rv_not_supplied"
+    # Must not invent the realized_vol 0.15 fallback
+    assert snap.components.forecast_rv is None
