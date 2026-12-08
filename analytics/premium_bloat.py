@@ -1,27 +1,27 @@
-"""Premium-bloat Phases 1–2: mid IV off the parity forward, gates, raw components.
+"""Premium-bloat Phases 1–3: mid IV, gates, raw components, percentile scores.
 
-Pure math. No network. No percentile score yet (that is Phase 3).
+Pure math. No network. No cockpit card (Phase 5). No trade suggestions.
 
-Phase 1
--------
-1. Mid from bid/ask when both sides are quoted and positive.
-2. Parity forward F from near-ATM mids (K + C − P).
-3. Black-76 IV invert for each near-ATM call and put mid against that F.
-4. Quality gates that withhold a number rather than invent one.
-5. Bump flag when a side sits ≥ BUMP_FLAG_VP above its local neighbours.
+Phase 1 — pricing core
+----------------------
+Mid from bid/ask; parity forward; Black-76 IV; quality gates; bump flag.
 
-Phase 2
--------
-6. Every snapshot carries its inputs in the open: timestamp, symbol, lot,
-   T, F, r, q, spot, expiry, age, forward note.
-7. Extra gates when the columns exist: LTP vs mid, min OI, min volume,
-   snapshot age, calendar-T disagreement.
-8. Raw components (not percentiles): ATM IV, ATM straddle mid, ATM skew,
-   residual stats, and VRP only when forecast_rv is supplied explicitly.
-   The realized-vol helper's silent 0.15 fallback is never used here.
+Phase 2 — visible inputs and raw components
+-------------------------------------------
+Log timestamp, lot, T, F, r/q; LTP/OI/age/calendar-T gates; ATM IV,
+straddle, skew, residual stats; VRP only when forecast_rv is supplied.
+
+Phase 3 — percentile scoring and levels roll-up
+-----------------------------------------------
+Bucket by DTE and IST time-of-day. Rank each component against trailing
+history in that bucket. Equal-weight average → 0–100 composite with
+bands cheap → bloated. Roll up to named levels (ATM, call wall, put
+wall, magnet, max pain). Thin history or a failed gate withholds the
+score; it is never zeroed to look like "cheap."
 
 Convention note: GEX elsewhere uses short_call_short_put. This module
-does not touch GEX. It only prices premiums.
+does not touch GEX. Walls are concentration, not floors — a rich score
+at the call wall means the premium is rich, not that the wall holds.
 """
 
 from __future__ import annotations
@@ -59,6 +59,22 @@ BUMP_FLAG_VP = 2.0
 # Neighbour half-width in strikes for the local IV median.
 BUMP_NEIGHBOUR_HALFW = 2
 DEFAULT_R = 0.065
+# Phase 3: minimum trailing points in the same bucket before a percentile
+# is trusted. Below this the score is WITHHELD (research / thin history).
+MIN_HISTORY = 20
+# √(2/π) — ATM straddle ≈ this × S × σ × √T under Black-Scholes.
+STRADDLE_EM_FACTOR = math.sqrt(2.0 / math.pi)
+# Named levels the cockpit already knows. Strikes are supplied by the caller
+# (from GEX); this module does not recompute walls.
+LEVEL_ORDER = ("ATM", "call_wall", "put_wall", "magnet", "max_pain")
+# Composite bands. BLOATED = top fifth of comparable history.
+BANDS: tuple[tuple[float, float, str], ...] = (
+    (0.0, 20.0, "CHEAP"),
+    (20.0, 40.0, "LEAN_CHEAP"),
+    (40.0, 60.0, "FAIR"),
+    (60.0, 80.0, "RICH"),
+    (80.0, 100.0, "BLOATED"),
+)
 
 
 @dataclass(frozen=True)
@@ -612,3 +628,395 @@ def age_seconds(timestamp_utc: str, now_utc: Optional[datetime] = None) -> Optio
         from datetime import timezone
         now_utc = now_utc.replace(tzinfo=timezone.utc)
     return max(0.0, (now_utc - then).total_seconds())
+
+
+# ---- Phase 3: buckets, history, percentiles, levels ------------------------
+
+
+def dte_bucket(T: float) -> str:
+    """Calendar-day DTE bucket from year fraction T."""
+    days = int(round(max(0.0, T) * 365.0))
+    if days <= 0:
+        return "0d"
+    if days <= 2:
+        return "1-2d"
+    if days <= 7:
+        return "3-7d"
+    if days <= 14:
+        return "8-14d"
+    return "15d+"
+
+
+def tod_bucket(timestamp_utc: str) -> str:
+    """IST session bucket from a UTC ISO timestamp. Off-session → 'off'."""
+    if not timestamp_utc:
+        return "off"
+    try:
+        ts = timestamp_utc.replace("Z", "+00:00")
+        then = datetime.fromisoformat(ts)
+        if then.tzinfo is None:
+            from datetime import timezone
+            then = then.replace(tzinfo=timezone.utc)
+        from datetime import timedelta, timezone
+        ist = then.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        hm = ist.hour * 60 + ist.minute
+    except ValueError:
+        return "off"
+    if 9 * 60 + 15 <= hm < 10 * 60 + 30:
+        return "open"
+    if 10 * 60 + 30 <= hm < 14 * 60:
+        return "mid"
+    if 14 * 60 <= hm < 15 * 60 + 30:
+        return "close"
+    return "off"
+
+
+def band_for(score: Optional[float]) -> str:
+    if score is None:
+        return "WITHHELD"
+    for lo, hi, name in BANDS:
+        if lo <= score < hi or (hi == 100.0 and score <= 100.0 and score >= lo):
+            return name
+    return "WITHHELD"
+
+
+def percentile_rank(value: float, history: list[float]) -> Optional[float]:
+    """Empirical percentile of value in history, on [0, 100].
+
+    Fraction of history strictly below value, plus half the ties.
+    None when history is empty.
+    """
+    if not history:
+        return None
+    arr = np.asarray(history, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if len(arr) == 0:
+        return None
+    below = float(np.sum(arr < value))
+    ties = float(np.sum(arr == value))
+    return 100.0 * (below + 0.5 * ties) / len(arr)
+
+
+def straddle_expected_move_ratio(
+    straddle_mid: float,
+    spot: float,
+    forecast_rv: float,
+    T: float,
+) -> Optional[float]:
+    """ATM straddle mid / (√(2/π) · S · σ_RV · √T). None when inputs unusable."""
+    if not (straddle_mid > 0 and spot > 0 and forecast_rv > 0 and T > 1e-8):
+        return None
+    em = STRADDLE_EM_FACTOR * spot * forecast_rv * math.sqrt(T)
+    if em <= 0:
+        return None
+    return straddle_mid / em
+
+
+@dataclass(frozen=True)
+class BookObservation:
+    timestamp_utc: str
+    symbol: str
+    dte_bucket: str
+    tod_bucket: str
+    vrp: Optional[float]
+    straddle_em: Optional[float]
+    atm_skew_vp: Optional[float]
+    max_residual_vp: Optional[float]
+
+
+@dataclass(frozen=True)
+class StrikeObservation:
+    timestamp_utc: str
+    symbol: str
+    dte_bucket: str
+    tod_bucket: str
+    strike: float
+    side: str
+    residual_vp: float
+
+
+@dataclass(frozen=True)
+class LevelScore:
+    level: str
+    strike: Optional[float]
+    score: Optional[float]
+    band: str
+    gate: str
+    history_depth: int
+    components: dict[str, Optional[float]]  # component → percentile
+
+
+@dataclass
+class BloatReport:
+    symbol: str
+    timestamp_utc: str
+    dte_bucket: str
+    tod_bucket: str
+    snapshot_gate: str
+    score_gate: str
+    levels: list[LevelScore] = field(default_factory=list)
+    inputs: dict[str, Any] = field(default_factory=dict)
+
+    def as_table(self) -> str:
+        """Plain-text table for CLI / research logs."""
+        lines = [
+            f"{self.symbol} · {self.timestamp_utc or 'no-ts'} · "
+            f"bucket {self.dte_bucket}/{self.tod_bucket} · "
+            f"snap={self.snapshot_gate} · score={self.score_gate}",
+            f"{'LEVEL':<12} {'STRIKE':>8} {'SCORE':>6} {'BAND':<11} {'DEPTH':>5}  GATE",
+        ]
+        for lv in self.levels:
+            strike = "—" if lv.strike is None else f"{lv.strike:.0f}"
+            score = "—" if lv.score is None else f"{lv.score:.0f}"
+            lines.append(
+                f"{lv.level:<12} {strike:>8} {score:>6} {lv.band:<11} "
+                f"{lv.history_depth:>5}  {lv.gate}"
+            )
+        return "\n".join(lines)
+
+
+class BloatHistory:
+    """In-memory trailing history for percentile ranks. Pure; no I/O."""
+
+    def __init__(self) -> None:
+        self.book: list[BookObservation] = []
+        self.strike: list[StrikeObservation] = []
+
+    def observe(self, snap: PricingSnapshot) -> None:
+        """Append one snapshot. Skips when the snapshot gate failed."""
+        if snap.snapshot_gate != "PASS" or snap.components is None:
+            return
+        dte_b = dte_bucket(snap.T)
+        tod_b = tod_bucket(snap.timestamp_utc)
+        c = snap.components
+        straddle_em = None
+        if (
+            c.atm_straddle_mid is not None
+            and c.forecast_rv is not None
+            and c.forecast_rv > 0
+            and snap.spot > 0
+            and snap.T > 1e-8
+        ):
+            straddle_em = straddle_expected_move_ratio(
+                c.atm_straddle_mid, snap.spot, c.forecast_rv, snap.T,
+            )
+        self.book.append(BookObservation(
+            timestamp_utc=snap.timestamp_utc,
+            symbol=snap.symbol,
+            dte_bucket=dte_b,
+            tod_bucket=tod_b,
+            vrp=c.vrp if c.vrp_gate == "PASS" else None,
+            straddle_em=straddle_em,
+            atm_skew_vp=c.atm_skew_vp,
+            max_residual_vp=c.max_residual_vp,
+        ))
+        for s in snap.passed:
+            if s.residual_vp is None:
+                continue
+            self.strike.append(StrikeObservation(
+                timestamp_utc=snap.timestamp_utc,
+                symbol=snap.symbol,
+                dte_bucket=dte_b,
+                tod_bucket=tod_b,
+                strike=s.strike,
+                side=s.side,
+                residual_vp=s.residual_vp,
+            ))
+
+    def _book_values(
+        self, symbol: str, dte_b: str, tod_b: str, field_name: str,
+    ) -> list[float]:
+        out = []
+        for row in self.book:
+            if row.symbol != symbol or row.dte_bucket != dte_b or row.tod_bucket != tod_b:
+                continue
+            v = getattr(row, field_name)
+            if v is not None and math.isfinite(v):
+                out.append(float(v))
+        return out
+
+    def _strike_values(
+        self, symbol: str, dte_b: str, tod_b: str, strike: float, side: str,
+    ) -> list[float]:
+        out = []
+        for row in self.strike:
+            if (
+                row.symbol == symbol
+                and row.dte_bucket == dte_b
+                and row.tod_bucket == tod_b
+                and row.strike == strike
+                and row.side == side
+            ):
+                out.append(float(row.residual_vp))
+        return out
+
+    def rank(
+        self, symbol: str, dte_b: str, tod_b: str, field_name: str, value: Optional[float],
+    ) -> tuple[Optional[float], int, str]:
+        """Return (percentile, history_depth, gate)."""
+        hist = self._book_values(symbol, dte_b, tod_b, field_name)
+        n = len(hist)
+        if value is None:
+            return None, n, f"{field_name}_missing"
+        if n < MIN_HISTORY:
+            return None, n, f"thin_history n={n}<{MIN_HISTORY}"
+        pct = percentile_rank(value, hist)
+        return pct, n, "PASS"
+
+    def rank_strike_residual(
+        self, symbol: str, dte_b: str, tod_b: str,
+        strike: float, side: str, residual_vp: Optional[float],
+    ) -> tuple[Optional[float], int, str]:
+        hist = self._strike_values(symbol, dte_b, tod_b, strike, side)
+        n = len(hist)
+        if residual_vp is None:
+            return None, n, "residual_missing"
+        if n < MIN_HISTORY:
+            return None, n, f"thin_history n={n}<{MIN_HISTORY}"
+        return percentile_rank(residual_vp, hist), n, "PASS"
+
+
+def _average(vals: list[float]) -> Optional[float]:
+    return float(np.mean(vals)) if vals else None
+
+
+def score_levels(
+    snap: PricingSnapshot,
+    history: BloatHistory,
+    levels: Optional[dict[str, float]] = None,
+    *,
+    record: bool = False,
+) -> BloatReport:
+    """Percentile-score named levels against trailing history in the same bucket.
+
+    ``levels`` maps level name → strike. ATM defaults to the snapshot's
+    ATM strike when omitted. Call wall / put wall / magnet / max pain must
+    be supplied by the caller (from GEX); missing ones are WITHHELD.
+
+    When ``record`` is True the snapshot is appended to history **after**
+    scoring, so the current print is not in its own reference set
+    (point-in-time).
+    """
+    dte_b = dte_bucket(snap.T)
+    tod_b = tod_bucket(snap.timestamp_utc)
+    report = BloatReport(
+        symbol=snap.symbol,
+        timestamp_utc=snap.timestamp_utc,
+        dte_bucket=dte_b,
+        tod_bucket=tod_b,
+        snapshot_gate=snap.snapshot_gate,
+        score_gate="PASS",
+        inputs=snap.inputs_log(),
+    )
+
+    if snap.snapshot_gate != "PASS" or snap.components is None:
+        report.score_gate = f"snapshot:{snap.snapshot_gate}"
+        for name in LEVEL_ORDER:
+            report.levels.append(LevelScore(
+                level=name, strike=None, score=None, band="WITHHELD",
+                gate=report.score_gate, history_depth=0, components={},
+            ))
+        return report
+
+    c = snap.components
+    straddle_em = None
+    if c.atm_straddle_mid is not None and c.forecast_rv is not None:
+        straddle_em = straddle_expected_move_ratio(
+            c.atm_straddle_mid, snap.spot, c.forecast_rv, snap.T,
+        )
+
+    # Book-level component percentiles (shared by every level that uses them).
+    book_fields = {
+        "vrp": c.vrp if c.vrp_gate == "PASS" else None,
+        "straddle_em": straddle_em,
+        "atm_skew_vp": c.atm_skew_vp,
+        "max_residual_vp": c.max_residual_vp,
+    }
+    book_pcts: dict[str, Optional[float]] = {}
+    book_depths: list[int] = []
+    book_gates: list[str] = []
+    for name, val in book_fields.items():
+        pct, n, gate = history.rank(snap.symbol, dte_b, tod_b, name, val)
+        book_pcts[name] = pct
+        book_depths.append(n)
+        if gate != "PASS" and val is not None:
+            book_gates.append(f"{name}:{gate}")
+        elif val is None:
+            book_gates.append(f"{name}:missing")
+
+    level_strikes: dict[str, Optional[float]] = {
+        "ATM": c.atm_strike,
+        "call_wall": None,
+        "put_wall": None,
+        "magnet": None,
+        "max_pain": None,
+    }
+    if levels:
+        for k, v in levels.items():
+            if k in level_strikes and v is not None:
+                level_strikes[k] = float(v)
+
+    for name in LEVEL_ORDER:
+        strike = level_strikes.get(name)
+        if strike is None:
+            report.levels.append(LevelScore(
+                level=name, strike=None, score=None, band="WITHHELD",
+                gate="strike_not_supplied", history_depth=0, components={},
+            ))
+            continue
+
+        ce = next((s for s in snap.passed if s.strike == strike and s.side == "CE"), None)
+        pe = next((s for s in snap.passed if s.strike == strike and s.side == "PE"), None)
+        if ce is None and pe is None:
+            report.levels.append(LevelScore(
+                level=name, strike=strike, score=None, band="WITHHELD",
+                gate="strike_not_in_passed", history_depth=0, components={},
+            ))
+            continue
+
+        comps: dict[str, Optional[float]] = {}
+        depths: list[int] = []
+        gates: list[str] = []
+
+        # Strike residual percentiles — richness vs neighbours at this strike.
+        # ATM skips these in the composite: a parallel IV shift leaves
+        # residuals flat and would dilute VRP / straddle_em. Walls and the
+        # other named levels keep them, because local richness is the point.
+        if name != "ATM":
+            for side_obj, side in ((ce, "CE"), (pe, "PE")):
+                if side_obj is None:
+                    continue
+                key = f"resid_{side.lower()}"
+                pct, n, gate = history.rank_strike_residual(
+                    snap.symbol, dte_b, tod_b, strike, side, side_obj.residual_vp,
+                )
+                comps[key] = pct
+                depths.append(n)
+                if gate != "PASS":
+                    gates.append(f"{key}:{gate}")
+
+        # Book components apply to every named level (same expiry surface).
+        for k, pct in book_pcts.items():
+            comps[k] = pct
+        depths.extend(book_depths)
+
+        usable = [v for v in comps.values() if v is not None]
+        depth = min(depths) if depths else 0
+        if not usable:
+            gate = "; ".join(gates + book_gates) or "no_components"
+            if depth < MIN_HISTORY:
+                gate = f"thin_history n={depth}<{MIN_HISTORY}"
+            report.levels.append(LevelScore(
+                level=name, strike=strike, score=None, band="WITHHELD",
+                gate=gate, history_depth=depth, components=comps,
+            ))
+            continue
+
+        score = _average(usable)
+        report.levels.append(LevelScore(
+            level=name, strike=strike, score=score, band=band_for(score),
+            gate="PASS", history_depth=depth, components=comps,
+        ))
+    if record:
+        history.observe(snap)
+    return report

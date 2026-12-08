@@ -209,3 +209,135 @@ def test_vrp_withheld_when_rv_not_supplied():
     assert snap.components.vrp_gate == "rv_not_supplied"
     # Must not invent the realized_vol 0.15 fallback
     assert snap.components.forecast_rv is None
+
+
+# ---- Phase 3 ---------------------------------------------------------------
+
+def _snap_at(sigma: float, ts: str, rv: float = 0.10) -> pb.PricingSnapshot:
+    chain = pb.synthetic_chain(F, STRIKES, sigma, T, R)
+    return pb.price_from_mids(
+        chain, spot=SPOT, T=T, r=R, forecast_rv=rv,
+        symbol="NIFTY", timestamp_utc=ts, expiry="2099-01-06",
+    )
+
+
+def test_dte_and_tod_buckets():
+    assert pb.dte_bucket(0) == "0d"
+    assert pb.dte_bucket(2 / 365) == "1-2d"
+    assert pb.dte_bucket(5 / 365) == "3-7d"
+    # 07:42 UTC = 13:12 IST → mid session
+    assert pb.tod_bucket("2026-12-07T07:42:50Z") == "mid"
+    # 03:50 UTC = 09:20 IST → open
+    assert pb.tod_bucket("2026-12-07T03:50:00Z") == "open"
+    assert pb.tod_bucket("2026-12-07T02:00:00Z") == "off"
+
+
+def test_percentile_rank_hand_check():
+    hist = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert pb.percentile_rank(1.0, hist) == 10.0   # 0 below + 0.5 tie / 5
+    assert pb.percentile_rank(5.0, hist) == 90.0
+    assert pb.percentile_rank(3.0, hist) == 50.0
+    assert pb.percentile_rank(6.0, hist) == 100.0
+    assert pb.percentile_rank(0.0, hist) == 0.0
+
+
+def test_band_for_edges():
+    assert pb.band_for(None) == "WITHHELD"
+    assert pb.band_for(0) == "CHEAP"
+    assert pb.band_for(19.9) == "CHEAP"
+    assert pb.band_for(50) == "FAIR"
+    assert pb.band_for(80) == "BLOATED"
+    assert pb.band_for(100) == "BLOATED"
+
+
+def test_thin_history_withholds_score():
+    hist = pb.BloatHistory()
+    snap = _snap_at(SIGMA, "2026-12-07T07:42:50Z")
+    report = pb.score_levels(snap, hist, levels={"ATM": 26100.0})
+    atm = next(lv for lv in report.levels if lv.level == "ATM")
+    assert atm.band == "WITHHELD"
+    assert "thin_history" in atm.gate
+    assert atm.score is None
+
+
+def test_rich_vrp_scores_bloated_after_enough_history():
+    """Hand check: 25 flat-σ prints, then one rich print → high percentile."""
+    hist = pb.BloatHistory()
+    # Mid-session IST stamps so every observation shares tod=mid, dte=1-2d.
+    base = datetime(2026, 12, 1, 7, 0, 0, tzinfo=timezone.utc)
+    for i in range(pb.MIN_HISTORY + 5):
+        ts = (base.replace(day=1 + (i % 5), minute=i % 60)).strftime(
+            "%Y-%m-%dT07:%M:00Z")
+        # Keep hour=7 so tod stays mid; vary minutes only via replace carefully
+        ts = f"2026-12-0{1 + (i % 5)}T07:{i % 60:02d}:00Z"
+        snap = _snap_at(SIGMA, ts, rv=0.12)   # VRP = 0.12/0.12 = 1.0
+        hist.observe(snap)
+
+    # Rich: IV 18% vs RV 10% → VRP 1.8, well above the flat 1.0 history
+    rich = _snap_at(0.18, "2026-12-07T07:42:50Z", rv=0.10)
+    report = pb.score_levels(rich, hist, levels={"ATM": 26100.0})
+    atm = next(lv for lv in report.levels if lv.level == "ATM")
+    assert atm.score is not None
+    assert atm.score >= 80.0, (atm.score, atm.components)
+    assert atm.band == "BLOATED"
+    assert atm.gate == "PASS"
+    assert atm.history_depth >= pb.MIN_HISTORY
+
+
+def test_levels_roll_up_uses_supplied_strikes_and_withholds_missing():
+    hist = pb.BloatHistory()
+    base_snaps = []
+    for i in range(pb.MIN_HISTORY):
+        ts = f"2026-12-0{1 + (i % 5)}T07:{i % 60:02d}:00Z"
+        s = _snap_at(SIGMA, ts, rv=0.12)
+        hist.observe(s)
+        base_snaps.append(s)
+    snap = _snap_at(SIGMA, "2026-12-07T07:42:50Z", rv=0.12)
+    report = pb.score_levels(
+        snap, hist,
+        levels={
+            "ATM": 26100.0,
+            "call_wall": 26200.0,
+            "put_wall": 26000.0,
+            # magnet omitted → WITHHELD
+            "max_pain": 26050.0,
+        },
+    )
+    by = {lv.level: lv for lv in report.levels}
+    assert by["ATM"].strike == 26100.0
+    assert by["call_wall"].strike == 26200.0
+    assert by["put_wall"].strike == 26000.0
+    assert by["max_pain"].strike == 26050.0
+    assert by["magnet"].band == "WITHHELD"
+    assert by["magnet"].gate == "strike_not_supplied"
+    # With flat history, scores that clear the depth gate sit near mid-pack
+    for name in ("ATM", "call_wall", "put_wall", "max_pain"):
+        assert by[name].band != "WITHHELD" or "thin_history" in by[name].gate
+
+
+def test_failed_snapshot_gate_withholds_all_levels():
+    chain = pb.synthetic_chain(F, STRIKES, SIGMA, T, R)
+    snap = pb.price_from_mids(
+        chain, spot=SPOT, T=T, r=R, age_s=pb.MAX_AGE_S + 10,
+        timestamp_utc="2026-12-07T07:42:50Z",
+    )
+    report = pb.score_levels(snap, pb.BloatHistory(), levels={"ATM": 26100.0})
+    assert report.score_gate.startswith("snapshot:")
+    assert all(lv.band == "WITHHELD" for lv in report.levels)
+
+
+def test_record_flag_appends_after_scoring_not_before():
+    hist = pb.BloatHistory()
+    for i in range(pb.MIN_HISTORY):
+        hist.observe(_snap_at(SIGMA, f"2026-12-01T07:{i % 60:02d}:00Z", rv=0.12))
+    before = len(hist.book)
+    rich = _snap_at(0.18, "2026-12-07T07:42:50Z", rv=0.10)
+    pb.score_levels(rich, hist, levels={"ATM": 26100.0}, record=True)
+    assert len(hist.book) == before + 1
+
+
+def test_as_table_renders_headers():
+    hist = pb.BloatHistory()
+    snap = _snap_at(SIGMA, "2026-12-07T07:42:50Z")
+    text = pb.score_levels(snap, hist, levels={"ATM": 26100.0}).as_table()
+    assert "LEVEL" in text and "ATM" in text and "WITHHELD" in text
