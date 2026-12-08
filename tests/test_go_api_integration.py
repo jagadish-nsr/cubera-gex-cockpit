@@ -1128,7 +1128,9 @@ def test_auto_stage_fails_closed_when_evidence_check_throws(monkeypatch):
     assert go_eff.list_open("NIFTY") == []
 
 
-def test_auto_stage_skips_fire_inside_opening_no_book_window():
+def test_auto_stage_skips_fire_inside_opening_no_book_window(monkeypatch):
+    monkeypatch.setattr("analytics.go_desk.opening_auto_fire_blocked", lambda now=None: False)
+    monkeypatch.setattr("analytics.go_desk.chain_book_is_nse_scrape", lambda sym: False)
     d = _fire_decision().to_dict()
     d["soft_flags"] = list(d.get("soft_flags") or []) + ["opening_no_book"]
     out = web_server._go_auto_stage_fire_decide(d)
@@ -1153,3 +1155,22 @@ def test_wall_threat_requires_short_near_wall(tmp_path, monkeypatch):
     dash = SimpleNamespace(levels=levels, contracts=None)
     kinds = {a["kind"] for a in web_server._go_position_alerts("NIFTY", dash)}
     assert "wall_threat" not in kinds
+
+
+def test_auto_stage_skips_during_opening_clock_blackout(monkeypatch):
+    """Clock gate, not plan text — blocks even WATCH THE CALL STRIKE FIREs before 09:30."""
+    monkeypatch.setattr("analytics.go_desk.opening_auto_fire_blocked", lambda now=None: True)
+    monkeypatch.setattr("analytics.go_desk.chain_book_is_nse_scrape", lambda sym: False)
+    d = _fire_decision().to_dict()
+    out = web_server._go_auto_stage_fire_decide(d)
+    assert out["status"] == "skipped"
+    assert out["detail"] == "opening_auto_fire_window"
+
+
+def test_auto_stage_skips_when_book_is_nse_scrape(monkeypatch):
+    monkeypatch.setattr("analytics.go_desk.opening_auto_fire_blocked", lambda now=None: False)
+    monkeypatch.setattr("analytics.go_desk.chain_book_is_nse_scrape", lambda sym: True)
+    d = _fire_decision().to_dict()
+    out = web_server._go_auto_stage_fire_decide(d)
+    assert out["status"] == "skipped"
+    assert out["detail"] == "book_nse_scrape"

@@ -561,7 +561,10 @@ def test_late_paper_attach_refused_inside_mint_cutoff(tmp_path, monkeypatch):
 
 def test_spot_inval_prefers_last_mark_over_assumed_sl(tmp_path, monkeypatch):
     """No live LTP at invalidation: book the prior mark, not the stop level."""
-    ideas, sr_store, prices = _ideas_env(tmp_path, monkeypatch, ltp=100.0)
+    ideas, sr_store, prices = _ideas_env(tmp_path, monkeypatch, hh=13, mm=0, ltp=100.0)
+    # Store created_ts must match the ideas clock — wall-clock evening runs would
+    # mint "now" and then skip a 13:05 bar as before the idea.
+    monkeypatch.setattr(sr_store, "_now_ist", lambda: datetime.now(IST).replace(hour=13, minute=0))
     monkeypatch.setattr("config.is_market_open", lambda *a, **k: True)
     idea = ideas.mint_idea_for_level(_bn_level(64000.0, "upper"), spot=63990.0)
     assert idea["opt_type"] == "PE" and idea["spot_invalidation"] == 64100.0

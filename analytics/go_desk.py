@@ -663,6 +663,30 @@ def assess_structural_context(
 
 # End of the opening window a NO BOOK TRADE plan covers (09:30 IST). VERIFY.
 OPENING_NO_BOOK_UNTIL_MIN = 9 * 60 + 30
+# Hard auto-FIRE blackout until this minute, regardless of plan wording. VERIFY.
+# 8-Dec: Nifty WATCH THE CALL STRIKE staged at 09:15 with tape_incomplete.
+OPENING_AUTO_FIRE_UNTIL_MIN = OPENING_NO_BOOK_UNTIL_MIN
+
+
+def opening_auto_fire_blocked(now: datetime | None = None) -> bool:
+    """True during the opening clock window when auto-stage must not paper FIRE."""
+    t = now or _ist_now()
+    return (t.hour * 60 + t.minute) < OPENING_AUTO_FIRE_UNTIL_MIN
+
+
+def chain_book_is_nse_scrape(symbol: str) -> bool:
+    """True when the published book for ``symbol`` is the NSE scrape fallback."""
+    sym = str(symbol or "").upper().replace("-FUT", "")
+    if not sym:
+        return False
+    try:
+        from app import live_fetcher
+        rec = live_fetcher.latest(sym) or {}
+        data = rec.get("data")
+        src = str(getattr(data, "source", "") or "")
+        return "nse" in src.lower()
+    except Exception:
+        return False
 
 
 def assess_opening_context(

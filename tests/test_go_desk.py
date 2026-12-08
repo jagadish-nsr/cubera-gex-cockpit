@@ -1197,3 +1197,30 @@ def test_counter_flow_veto_blocks_bullish_leg_on_seller_flow(tmp_path, monkeypat
     veto = counter_flow_veto("NIFTY", BUY_CE, now=_ist(13, 41, 4))
     assert veto is not None and veto["detail"] == "counter_flow_bullish_leg"
     assert counter_flow_veto("NIFTY", BUY_PE, now=_ist(13, 41, 4)) is None
+
+
+def test_opening_auto_fire_blocked_is_clock_only():
+    """8-Dec: plan-text NO BOOK skipped Sensex, but Nifty wall-watch still staged at 09:15."""
+    from datetime import datetime, timedelta, timezone
+    from analytics.go_desk import opening_auto_fire_blocked
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 15, tzinfo=ist)) is True
+    assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 29, tzinfo=ist)) is True
+    assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 30, tzinfo=ist)) is False
+
+
+def test_chain_book_is_nse_scrape(monkeypatch):
+    from types import SimpleNamespace
+    from analytics.go_desk import chain_book_is_nse_scrape
+
+    monkeypatch.setattr(
+        "app.live_fetcher.latest",
+        lambda sym: {"data": SimpleNamespace(source="nse (Dhan fallback)")},
+    )
+    assert chain_book_is_nse_scrape("NIFTY") is True
+    monkeypatch.setattr(
+        "app.live_fetcher.latest",
+        lambda sym: {"data": SimpleNamespace(source="dhan")},
+    )
+    assert chain_book_is_nse_scrape("NIFTY") is False

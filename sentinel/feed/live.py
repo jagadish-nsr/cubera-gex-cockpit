@@ -866,8 +866,15 @@ class LiveSentinelManager:
             internal_gap = largest_1m_gap_minutes(bars) if bars else 0
             ticks_fresh = last_tick > 0 and silent_sec < _TICK_SILENCE_SEC
             aggregator_live = instrument_id in self._aggregators
+            # Never-ticked this process: silent_sec stays 0, so a sync that
+            # rewrites the tip followed by no WS ticks re-trips trail_gap>=3
+            # every cooldown (8-Dec Sensex: 22 resyncs, no tick/gap on the event).
+            # Require the stuck threshold until the first live tick arrives.
+            trail_limit = (
+                _GAP_RESYNC_STUCK_MINUTES if last_tick <= 0 else _GAP_RESYNC_MINUTES
+            )
             need_trail = (
-                silent_sec >= _TICK_SILENCE_SEC or trail_gap >= _GAP_RESYNC_MINUTES
+                silent_sec >= _TICK_SILENCE_SEC or trail_gap >= trail_limit
             )
             # Boot with today's bars already on disk but no tick yet this process:
             # trailing_gap heals the prod-style hard stop. Cold start (no bars)
@@ -902,6 +909,10 @@ class LiveSentinelManager:
                         if (need_internal and not need_trail)
                         else _GAP_RESYNC_COOLDOWN_SEC
                     ),
+                    tick_age_s=silent_sec,
+                    trailing_gap_min=trail_gap,
+                    internal_gap_min=internal_gap,
+                    last_tick_seen=last_tick > 0,
                 )
 
     def _schedule_gap_resync(
@@ -910,6 +921,10 @@ class LiveSentinelManager:
         symbol: str,
         *,
         cooldown_s: float | None = None,
+        tick_age_s: float | None = None,
+        trailing_gap_min: int | None = None,
+        internal_gap_min: int | None = None,
+        last_tick_seen: bool | None = None,
     ) -> None:
         """Force a live session sync after a detected 1m tape hole (rate-limited)."""
         now = time.time()
@@ -928,6 +943,10 @@ class LiveSentinelManager:
                 workflow="sentinel",
                 symbol=symbol,
                 instrument_id=instrument_id,
+                tick_age_s=None if tick_age_s is None else round(float(tick_age_s), 1),
+                trailing_gap_min=trailing_gap_min,
+                internal_gap_min=internal_gap_min,
+                last_tick_seen=last_tick_seen,
                 message="silence/gap watchdog scheduled broker resync",
             )
         except Exception:
