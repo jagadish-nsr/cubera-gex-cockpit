@@ -2521,6 +2521,13 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.strike-sr-whistle-preview {
+  font-size: 0.72rem;
+  padding: 3px 9px;
+  font-weight: 650;
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+}
 .strike-sr-auto-paper {
   margin-left: auto;
   display: inline-flex;
