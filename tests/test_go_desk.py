@@ -1208,6 +1208,9 @@ def test_opening_auto_fire_blocked_is_clock_only():
     assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 15, tzinfo=ist)) is True
     assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 29, tzinfo=ist)) is True
     assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 30, tzinfo=ist)) is False
+    # Overnight / pre-open clocks are not the opening blackout (session_closed covers them).
+    assert opening_auto_fire_blocked(datetime(2026, 12, 10, 1, 40, tzinfo=ist)) is False
+    assert opening_auto_fire_blocked(datetime(2026, 12, 8, 9, 0, tzinfo=ist)) is False
 
 
 def test_chain_book_is_nse_scrape(monkeypatch):

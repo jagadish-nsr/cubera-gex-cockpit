@@ -663,15 +663,19 @@ def assess_structural_context(
 
 # End of the opening window a NO BOOK TRADE plan covers (09:30 IST). VERIFY.
 OPENING_NO_BOOK_UNTIL_MIN = 9 * 60 + 30
-# Hard auto-FIRE blackout until this minute, regardless of plan wording. VERIFY.
-# 8-Dec: Nifty WATCH THE CALL STRIKE staged at 09:15 with tape_incomplete.
+# Hard auto-FIRE blackout from cash open until this minute, regardless of plan
+# wording. VERIFY. 8-Dec: Nifty WATCH THE CALL STRIKE staged at 09:15 with
+# tape_incomplete. Only the open→09:30 band — not overnight / pre-open clocks
+# (those either hit session_closed or are outside the continuous session).
+OPENING_AUTO_FIRE_FROM_MIN = 9 * 60 + 15
 OPENING_AUTO_FIRE_UNTIL_MIN = OPENING_NO_BOOK_UNTIL_MIN
 
 
 def opening_auto_fire_blocked(now: datetime | None = None) -> bool:
-    """True during the opening clock window when auto-stage must not paper FIRE."""
+    """True in the cash-open → 09:30 window when auto-stage must not paper FIRE."""
     t = now or _ist_now()
-    return (t.hour * 60 + t.minute) < OPENING_AUTO_FIRE_UNTIL_MIN
+    mins = t.hour * 60 + t.minute
+    return OPENING_AUTO_FIRE_FROM_MIN <= mins < OPENING_AUTO_FIRE_UNTIL_MIN
 
 
 def chain_book_is_nse_scrape(symbol: str) -> bool:
