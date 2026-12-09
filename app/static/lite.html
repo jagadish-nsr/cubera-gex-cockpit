@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cubera GEX Lite — Nifty · Bank Nifty · Sensex</title>
+  <meta name="description" content="Lighter Cubera GEX surface: Home boards plus per-index cockpit for NIFTY, BANKNIFTY, and SENSEX. Decision support only — no auto-execution.">
+  <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=lite-1">
+  <link rel="stylesheet" href="/static/css/lite.css?v=9">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('cubera_theme');
+        var theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.setAttribute('data-theme', theme);
+        if (theme === 'light') document.documentElement.classList.add('theme-light');
+      } catch (e) { }
+    })();
+  </script>
+</head>
+<body class="lite-body">
+  <div id="lite-app">
+    <header class="lite-chrome" id="lite-chrome">
+      <a href="/lite" class="lite-brand" aria-label="Cubera GEX Lite home">
+        <img src="/static/img/cubera-logo-mark.svg" alt="" class="lite-brand-logo" width="28" height="28">
+        <span class="lite-brand-text">
+          <span class="lite-brand-title">CUBERA</span>
+          <span class="lite-brand-badge">GEX Lite</span>
+        </span>
+      </a>
+      <nav class="lite-tabs" id="lite-tabs" role="tablist" aria-label="Lite views">
+        <button type="button" class="lite-tab active" role="tab" data-tab="home" aria-selected="true">Home</button>
+        <button type="button" class="lite-tab" role="tab" data-tab="NIFTY" aria-selected="false">NIFTY</button>
+        <button type="button" class="lite-tab" role="tab" data-tab="BANKNIFTY" aria-selected="false">BANKNIFTY</button>
+        <button type="button" class="lite-tab" role="tab" data-tab="SENSEX" aria-selected="false">SENSEX</button>
+      </nav>
+      <div class="lite-chrome-actions">
+        <span id="lite-clock" class="lite-clock" aria-live="polite">—</span>
+        <button type="button" id="lite-theme-toggle" class="btn btn-secondary lite-chrome-btn" title="Toggle theme">Theme</button>
+        <a href="/" class="btn btn-secondary lite-chrome-btn">Open Pro</a>
+      </div>
+    </header>
+
+    <main class="lite-main" id="lite-main">
+      <!-- HOME -->
+      <section id="tab-home" class="lite-pane active" role="tabpanel" data-pane="home">
+        <div class="lite-stack">
+          <article class="ladder-card lite-card" id="home-alert-log-card" aria-label="Alert notification log">
+            <div class="session-desk-head">
+              <span class="session-desk-title">Alert notification log</span>
+              <span id="home-alert-meta" class="session-desk-meta">All indexes</span>
+            </div>
+            <div id="home-alert-log" class="lite-alert-log">Loading alerts…</div>
+          </article>
+
+          <article class="ladder-card lite-card" id="home-kpi-card" aria-label="KPIs across indexes">
+            <div class="session-desk-head">
+              <span class="session-desk-title">KPIs · all indexes</span>
+              <span class="session-desk-meta">One card per index · name and value</span>
+            </div>
+            <div id="home-kpi-groups" class="lite-hk-groups">Loading KPIs…</div>
+          </article>
+
+          <article class="ladder-card lite-card strike-sr-card" id="home-strike-sr-card" aria-label="Combined strike support and resistance">
+            <div class="structural-map-head">
+              <h3>Combined strike S/R (cash)</h3>
+              <span class="session-desk-meta">Nearest levels · fade idea · paper tally</span>
+            </div>
+            <p class="structural-map-summary">Same wick-reject store as Pro. Recommendation: fade a stored level — resistance → PE, support → CE. Read-only on Lite.</p>
+            <div class="lite-sr-grid" id="home-strike-sr-grid">
+              <div class="lite-sr-col strike-sr-block" data-symbol="NIFTY"><h3>NIFTY</h3><div class="lite-sr-body">Loading…</div></div>
+              <div class="lite-sr-col strike-sr-block" data-symbol="BANKNIFTY"><h3>BANKNIFTY</h3><div class="lite-sr-body">Loading…</div></div>
+              <div class="lite-sr-col strike-sr-block" data-symbol="SENSEX"><h3>SENSEX</h3><div class="lite-sr-body">Loading…</div></div>
+            </div>
+          </article>
+
+          <article class="ladder-card lite-card" id="home-preopen-card" aria-label="Pre-open news digest">
+            <div class="session-desk-head">
+              <span class="session-desk-title">Pre-open news digest</span>
+              <span id="home-preopen-risk" class="sentinel-chip">—</span>
+            </div>
+            <div id="home-preopen-status" class="session-desk-sub">—</div>
+            <p id="home-preopen-narrative" class="lite-narrative">Loading overnight read…</p>
+          </article>
+
+          <div class="lite-home-boards">
+            <article class="ladder-card lite-card" aria-label="Sector performance leaderboard">
+              <div class="session-desk-head">
+                <span class="session-desk-title">Sector performance leaderboard</span>
+                <span id="home-sector-source" class="session-desk-meta"></span>
+              </div>
+              <div id="home-sector-table" class="lite-board-list">Loading sectors…</div>
+            </article>
+            <article class="ladder-card lite-card" aria-label="Nifty 50 heavyweight performance">
+              <div class="session-desk-head">
+                <span class="session-desk-title">Nifty 50 heavyweight performance</span>
+              </div>
+              <div id="home-heavyweight-table" class="lite-board-list">Loading heavyweights…</div>
+            </article>
+          </div>
+
+          <article class="ladder-card lite-card" aria-label="Real-time financial news">
+            <div class="session-desk-head">
+              <span class="session-desk-title">Real-time financial news &amp; catalysts</span>
+            </div>
+            <div id="home-news-feed" class="lite-news-feed">Loading headlines…</div>
+          </article>
+
+          <div class="lite-home-foot">
+            <article class="ladder-card lite-card" aria-label="Documentation and manuals">
+              <div class="session-desk-head">
+                <span class="session-desk-title">Documentation &amp; manuals</span>
+              </div>
+              <div class="help-links-list lite-docs">
+                <a href="/guide/user_guide" target="_blank" rel="noopener">Master User Guide ↗</a>
+                <a href="/guide/decisive_go_playbook" target="_blank" rel="noopener">Decisive GO Playbook ↗</a>
+                <a href="/guide/gex_playbook" target="_blank" rel="noopener">Indian GEX Playbook ↗</a>
+                <a href="/guide/wall_chase_guide" target="_blank" rel="noopener">Wall-Chase Momentum ↗</a>
+                <a href="/guide/gamma_blast_scoring_guide" target="_blank" rel="noopener">Gamma-Blast Scoring ↗</a>
+                <a href="/guide/market_intelligence_guide" target="_blank" rel="noopener">Market Intelligence Guide ↗</a>
+                <a href="/guide/data_dictionary" target="_blank" rel="noopener">Data &amp; Calculations ↗</a>
+              </div>
+            </article>
+            <article class="ladder-card lite-card token-box" aria-label="Dhan broker token">
+              <div class="session-desk-head">
+                <span class="session-desk-title">Dhan broker token</span>
+                <span id="lite-token-status" class="sentinel-chip">—</span>
+              </div>
+              <input type="password" id="lite-dhan-token-input" class="form-control" placeholder="Paste Dhan access token…" autocomplete="off">
+              <button type="button" id="lite-btn-save-token" class="btn btn-primary btn-block">Save token</button>
+              <p class="session-desk-sub" style="margin-top:8px">Same token store as Pro. No auto-execution.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Index panes filled by lite.js -->
+      <section id="tab-NIFTY" class="lite-pane" role="tabpanel" data-pane="NIFTY" hidden></section>
+      <section id="tab-BANKNIFTY" class="lite-pane" role="tabpanel" data-pane="BANKNIFTY" hidden></section>
+      <section id="tab-SENSEX" class="lite-pane" role="tabpanel" data-pane="SENSEX" hidden></section>
+    </main>
+
+    <div id="lite-toast" class="lite-toast" hidden role="status"></div>
+  </div>
+  <script src="/static/js/lite.js?v=15"></script>
+</body>
+</html>
