@@ -60,10 +60,12 @@ def test_trailing_gap_resync_runs_after_the_tick_lock_is_released(monkeypatch):
 
     seen = []
 
-    def _spy(instrument_id, symbol):
+    def _spy(instrument_id, symbol, **_kw):
         seen.append((instrument_id, symbol, live._LOCK.locked()))
 
     mgr._schedule_gap_resync = _spy
+    # Live tip + short trailing lag uses the stuck threshold; force a stuck tip.
+    monkeypatch.setattr(live, "trailing_1m_gap_minutes", lambda *_a, **_k: 8)
     mgr.on_tick({"ltp": 24000.0, "ltt": None}, "NIFTY")
 
     assert seen == [("NIFTY-FUT", "NIFTY", False)]

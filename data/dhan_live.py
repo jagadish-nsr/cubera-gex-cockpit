@@ -74,6 +74,10 @@ _last_call = [0.0]
 _LIMITS = {"chain": _MIN_INTERVAL, "quote": 1.1}
 _BUCKETS = {k: {"last": 0.0, "hi": 0, "cv": threading.Condition(), "calls": []}
             for k in _LIMITS}
+# Ingest must not pin a worker for tens of seconds behind a contended /optionchain
+# slot (9-Dec: two chain.timing rows at 21s / 31s gate wait → Topology P1 on n=2).
+# Yield and keep the last-known book instead of waiting through the burst.
+_MAX_CHAIN_GATE_WAIT_S = 8.0
 # Cross-process rate gate: prod ingest + dev :8650 + cron scripts share one Dhan account quota.
 # Disabled automatically during pytest so fast synthetic _fresh() tests remain isolated unless opted in.
 _GATE_DIR = Path(os.environ.get("CUBERA_DHAN_GATE_DIR", "/tmp/cubera_dhan_gate"))
@@ -270,6 +274,17 @@ def _gate(bucket: str = "chain", hi: bool = False) -> None:
                     # Sync local st["last"] to reflect the external process's slot
                     st["last"] = max(st["last"], now + xp_wait - lim)
                     wait = xp_wait
+                # Cap chain waits (not quote, not blast hi): fail loud, keep LKGS.
+                elapsed = time.perf_counter() - t0
+                remain = max(float(wait), 0.0)
+                if (
+                    bucket == "chain"
+                    and not hi
+                    and (elapsed + remain) >= _MAX_CHAIN_GATE_WAIT_S
+                ):
+                    raise DhanChainYield(
+                        f"gate_wait_cap_{elapsed + remain:.1f}s"
+                    )
                 st["cv"].wait(timeout=max(0.02, wait if wait > 0 else 0.05))
         finally:
             if hi:

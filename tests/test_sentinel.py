@@ -1265,3 +1265,69 @@ def test_silence_watchdog_never_ticked_tip_heals_when_stuck(monkeypatch):
     assert len(sensex) == 1
     assert sensex[0][2].get("trailing_gap_min") == 8
     assert sensex[0][2].get("last_tick_seen") is False
+
+
+def test_on_tick_resync_logs_trailing_gap_and_uses_stuck_threshold(monkeypatch):
+    """9-Dec: on_tick resyncs omitted tick/gap fields; short lag must not reset a live tip."""
+    import time as _time
+    from datetime import datetime
+    from types import SimpleNamespace
+    from sentinel.feed import live
+    from sentinel.feed.live import LiveSentinelManager, IST, _GAP_RESYNC_STUCK_MINUTES
+    from sentinel.models import Bar
+
+    tip = datetime(2026, 12, 9, 12, 0, tzinfo=IST)
+    tick_at = datetime(2026, 12, 9, 12, 4, tzinfo=IST)
+    bar = Bar(
+        "SENSEX-FUT", "1m", tip,
+        85000.0, 85010.0, 84990.0, 85005.0,
+        1000, 15, 600, 400, 200, 0.2, 1.0, 200,
+        85000.0, 85020.0, 85040.0, 84980.0, 84960.0,
+    )
+
+    class _Agg:
+        def add_tick(self, **_k):
+            return bar
+
+        def check_micro_burst(self, *_a):
+            return None
+
+    mgr = LiveSentinelManager()
+    with live._SILENCE_WATCHDOG_LOCK:
+        if mgr in live._SILENCE_WATCH_MANAGERS:
+            live._SILENCE_WATCH_MANAGERS.remove(mgr)
+    mgr._aggregators["SENSEX-FUT"] = _Agg()
+    mgr._instrument_symbol["SENSEX-FUT"] = "SENSEX"
+    mgr._last_tick_time["SENSEX-FUT"] = _time.time()
+    mgr._ensure_silence_watchdog = lambda: None
+    mgr._arm_recommendations_if_needed = lambda: None
+
+    called = []
+    monkeypatch.setattr(live, "save_bar", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "save_signal", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "save_outcome", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "list_recent_bars", lambda *_a, **_k: [bar])
+    monkeypatch.setattr(live, "list_recent_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        LiveSentinelManager, "_normalize_tick_time",
+        lambda _self, _ltt, _now: tick_at,
+    )
+    monkeypatch.setattr(
+        mgr, "_schedule_gap_resync",
+        lambda iid, sym, **k: called.append((iid, sym, k)),
+    )
+    monkeypatch.setattr(live, "trailing_1m_gap_minutes", lambda *_a, **_k: 3)
+    monkeypatch.setattr("sentinel.storage.db.sentinel_writes_allowed", lambda: True)
+
+    mgr.on_tick({"ltp": 85000.0, "ltt": None}, "SENSEX")
+    assert called == []  # live tip + short lag → no resync
+
+    monkeypatch.setattr(
+        live, "trailing_1m_gap_minutes",
+        lambda *_a, **_k: _GAP_RESYNC_STUCK_MINUTES,
+    )
+    mgr.on_tick({"ltp": 85000.0, "ltt": None}, "SENSEX")
+    assert len(called) == 1
+    assert called[0][0] == "SENSEX-FUT"
+    assert called[0][2].get("trailing_gap_min") == _GAP_RESYNC_STUCK_MINUTES
+    assert called[0][2].get("last_tick_seen") is True

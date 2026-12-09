@@ -625,6 +625,7 @@ class LiveSentinelManager:
         # _schedule_gap_resync takes _LOCK. Calling it from inside this block
         # deadlocks the tick thread (Nifty tape froze at 14:04 on 1 Dec).
         resync_needed = False
+        resync_trail_gap: int | None = None
         with _LOCK:
             completed_bar = agg.add_tick(
                 price=float(ltp),
@@ -665,17 +666,24 @@ class LiveSentinelManager:
                             save_signal(sig)
 
                 # Fail loud when the latest bar lags wall clock (trailing hole).
-                # Mid-window historical holes are healed by sync; do not re-fire
-                # on every tick while the tape tip is current (11 Nov Sensex spam).
+                # Match silence-poll tip ownership: a live aggregator with fresh
+                # ticks only resyncs at the stuck threshold (9-Dec: bare on_tick
+                # resyncs omitted tick/gap fields and re-tripped short lags).
                 try:
                     gap = trailing_1m_gap_minutes(bars_eval, now_ist=tick_dt)
-                    if gap >= _GAP_RESYNC_MINUTES:
+                    trail_limit = (
+                        _GAP_RESYNC_STUCK_MINUTES
+                        if instrument_id in self._aggregators
+                        else _GAP_RESYNC_MINUTES
+                    )
+                    if gap >= trail_limit:
                         log.warning(
                             "Sentinel 1m tape gap on %s: trailing hole %d min "
                             "(threshold %d) — scheduling broker resync",
-                            instrument_id, gap, _GAP_RESYNC_MINUTES,
+                            instrument_id, gap, trail_limit,
                         )
                         resync_needed = True
+                        resync_trail_gap = int(gap)
                 except Exception:
                     log.debug("gap watchdog failed for %s", instrument_id, exc_info=True)
 
@@ -717,7 +725,15 @@ class LiveSentinelManager:
                     pass
 
         if resync_needed:
-            self._schedule_gap_resync(instrument_id, symbol)
+            last_tick = self._last_tick_time.get(instrument_id, 0.0)
+            tick_age = (time.time() - last_tick) if last_tick > 0 else 0.0
+            self._schedule_gap_resync(
+                instrument_id,
+                symbol,
+                tick_age_s=tick_age,
+                trailing_gap_min=resync_trail_gap,
+                last_tick_seen=last_tick > 0,
+            )
 
     def on_cash_tick(self, pkt: dict, symbol: str) -> None:
         """Build cash-index 1m/5m/15m bars from IDX_I LTP (no futures OI path)."""
