@@ -772,6 +772,9 @@ def test_sentinel_signals_endpoint_and_alert_audio_controls():
     assert "pollSentinelSignals" in js
     assert "playTwinTempleBell" in js
     assert "playIndiaTempleBell" in js
+    assert "playStrikeSrWhistle" in js
+    assert "testStrikeSrWhistle" in js
+    assert "isStrikeSrRecommendationAlert" in js
     assert "pollWallChaseWatch" in js
     assert "processWallChaseWatches" in js
     assert "testTwinTempleBell" in js

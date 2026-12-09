@@ -119,6 +119,7 @@ def _run_js(tmp_path: Path, body: str):
     for fn in (
         "strikeSrHm", "strikeSrIdeaStatus", "strikeSrIdeaHtml",
         "strikeSrAlertAgeMs", "pickFreshStrikeSrAlerts",
+        "isStrikeSrRecommendationAlert",
     ):
         parts.append(_extract_function(src, fn))
     script = "\n".join(parts) + f"\nconst NOW = Date.parse('{NOW_ISO}');\n" + body
@@ -172,6 +173,19 @@ print(JSON.stringify({ keys: Object.keys(a.seen), n: Object.keys(b.seen).length,
 """)
     assert res["keys"] == ["recent"]
     assert res["n"] == 300 and res["kept_newest"] and res["dropped_oldest"]
+
+
+@needs_jsc
+def test_recommendation_alert_gate_includes_idea_and_tiers(tmp_path):
+    res = _run_js(tmp_path, """
+print(JSON.stringify({
+  idea: isStrikeSrRecommendationAlert({ event_id: "idea_abc", tier: "PROMOTE" }),
+  promote: isStrikeSrRecommendationAlert({ event_id: "sr_x", tier: "PROMOTE" }),
+  gold: isStrikeSrRecommendationAlert({ event_id: "sr_y", tier: "GOLD" }),
+  other: isStrikeSrRecommendationAlert({ event_id: "noise", tier: "INFO" }),
+}));
+""")
+    assert res == {"idea": True, "promote": True, "gold": True, "other": False}
 
 
 @needs_jsc

@@ -1039,6 +1039,75 @@
     showToast("Auditioning twin Indian puja ghanti (wall-chase)", "🛕");
   };
 
+  /**
+   * Strike S/R recommendation whistle — short rising peep then held chirp.
+   * Distinct from temple bells (tape / wall-chase) and blast siren.
+   */
+  function playStrikeSrWhistle(force = false) {
+    if (!force && !(state.soundEnabled && state.alertBellEnabled)) return;
+    try {
+      const ctx = initAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "suspended") {
+        if (force) {
+          ctx.resume().then(() => playStrikeSrWhistle(true)).catch(() => { });
+        } else {
+          ctx.resume().catch(() => { });
+        }
+        return;
+      }
+      const t0 = ctx.currentTime;
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, t0);
+      master.gain.exponentialRampToValueAtTime(0.18, t0 + 0.04);
+      master.gain.setValueAtTime(0.16, t0 + 0.55);
+      master.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.95);
+      master.connect(ctx.destination);
+
+      // Rising sweep (whistle attack)
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(1400, t0);
+      osc.frequency.exponentialRampToValueAtTime(2400, t0 + 0.18);
+      osc.frequency.setValueAtTime(2400, t0 + 0.18);
+      // Light vibrato on the hold
+      const lfo = ctx.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.setValueAtTime(6.5, t0);
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(18, t0);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc.frequency);
+
+      // Soft air / edge so it reads as a whistle, not a pure tone
+      const air = ctx.createOscillator();
+      air.type = "triangle";
+      air.frequency.setValueAtTime(4800, t0);
+      const airGain = ctx.createGain();
+      airGain.gain.setValueAtTime(0.0001, t0);
+      airGain.gain.exponentialRampToValueAtTime(0.035, t0 + 0.05);
+      airGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.9);
+
+      osc.connect(master);
+      air.connect(airGain);
+      airGain.connect(master);
+      osc.start(t0);
+      lfo.start(t0);
+      air.start(t0);
+      osc.stop(t0 + 1.0);
+      lfo.stop(t0 + 1.0);
+      air.stop(t0 + 1.0);
+    } catch (e) {
+      console.warn("Error synthesizing Strike S/R whistle:", e);
+    }
+  }
+
+  window.testStrikeSrWhistle = function () {
+    initAudioContext();
+    playStrikeSrWhistle(true);
+    showToast("Auditioning Strike S/R recommendation whistle", "📍");
+  };
+
   const ALERT_BELL_COOLDOWN_MS = 180000; // 3 min shared — stops all-day scenario flaps
   const WALL_CHASE_BELL_COOLDOWN_MS = 600000; // 10 min per index
   const WALL_CHASE_OFF_CLEAR_MS = 180000; // must stay off 3m before re-arm
@@ -4830,6 +4899,13 @@
     }
   }
 
+  function isStrikeSrRecommendationAlert(a) {
+    const eid = String((a && a.event_id) || "");
+    if (eid.startsWith("idea_")) return true;
+    const tier = String((a && a.tier) || "").toUpperCase();
+    return tier === "PROMOTE" || tier === "GOLD" || tier === "GOLD+";
+  }
+
   function processStrikeSrAlerts(alerts) {
     if (!Array.isArray(alerts) || !alerts.length) return;
     const now = Date.now();
@@ -4837,17 +4913,20 @@
     const picked = pickFreshStrikeSrAlerts(alerts, state.strikeSrAlertSeen, now);
     state.strikeSrAlertSeen = picked.seen;
     saveStrikeSrSeen(picked.seen);
-    let bell = false;
+    let whistled = false;
     for (const a of picked.fresh) {
       const tier = String(a.tier || "").toUpperCase();
-      const icon = tier === "GOLD+" ? "🥇" : (tier === "GOLD" ? "🟡" : "📍");
+      const isIdea = String(a.event_id || "").startsWith("idea_");
+      const icon = isIdea ? "📣" : (tier === "GOLD+" ? "🥇" : (tier === "GOLD" ? "🟡" : "📍"));
       showToast(a.message || `Strike S/R ${tier}`, icon);
-      if (!bell && (now - (state.lastAlertSoundTime || 0)) >= ALERT_BELL_COOLDOWN_MS) {
-        if (tier === "GOLD" || tier === "GOLD+") {
-          playTwinTempleBell();
-          state.lastAlertSoundTime = now;
-          bell = true;
-        }
+      if (
+        !whistled
+        && isStrikeSrRecommendationAlert(a)
+        && (now - (state.lastAlertSoundTime || 0)) >= ALERT_BELL_COOLDOWN_MS
+      ) {
+        playStrikeSrWhistle();
+        state.lastAlertSoundTime = now;
+        whistled = true;
       }
     }
   }
