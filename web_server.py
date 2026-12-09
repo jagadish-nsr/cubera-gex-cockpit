@@ -6080,6 +6080,10 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
     # still confirm, but the desk does not stage into it.
     if "opening_no_book" in soft:
         return {"status": "skipped", "detail": "opening_no_book"}
+    # Lunch chop soft flag: human may still confirm; desk does not auto-paper into
+    # the 11:00–13:30 window (9-Dec: two VOL_DISPERSION stages timed out there).
+    if "lunch_chop" in soft:
+        return {"status": "skipped", "detail": "lunch_chop"}
     # NSE scrape book: usable map, not the primary feed — do not auto-paper on it.
     sym_early = str(decision.get("symbol") or "").upper()
     try:

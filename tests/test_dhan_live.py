@@ -516,3 +516,32 @@ def test_real_fixture_feeds_25d_skew_not_insufficient_data():
     assert result["skew_label"] != "insufficient data"
     assert result["skew_25d"] is not None
     assert result["near_atm_iv"] is not None
+
+
+def test_chain_gate_yields_instead_of_waiting_past_the_cap(monkeypatch):
+    """9-Dec: 21–31s gate waits became Topology P1 on two slow samples."""
+    import threading
+    import time as _time
+
+    monkeypatch.setattr(dhan_live, "_CROSS_PROCESS_GATE", False)
+    monkeypatch.setattr(dhan_live, "_MAX_CHAIN_GATE_WAIT_S", 0.05)
+    st = dhan_live._BUCKETS["chain"]
+    with st["cv"]:
+        st["last"] = _time.time()  # slot just taken → local wait ≈ 3.1s
+        st["hi"] = 0
+    with pytest.raises(dhan_live.DhanChainYield, match="gate_wait_cap_"):
+        dhan_live._gate("chain", hi=False)
+
+
+def test_chain_gate_hi_priority_is_not_capped(monkeypatch):
+    """Blast lane may wait; only the low-priority ingest path yields."""
+    import time as _time
+
+    monkeypatch.setattr(dhan_live, "_CROSS_PROCESS_GATE", False)
+    monkeypatch.setattr(dhan_live, "_MAX_CHAIN_GATE_WAIT_S", 0.05)
+    st = dhan_live._BUCKETS["chain"]
+    # Free the slot so hi claims immediately.
+    with st["cv"]:
+        st["last"] = 0.0
+        st["hi"] = 0
+    dhan_live._gate("chain", hi=True)  # must not raise

@@ -1174,3 +1174,14 @@ def test_auto_stage_skips_when_book_is_nse_scrape(monkeypatch):
     out = web_server._go_auto_stage_fire_decide(d)
     assert out["status"] == "skipped"
     assert out["detail"] == "book_nse_scrape"
+
+
+def test_auto_stage_skips_during_lunch_chop(monkeypatch):
+    """9-Dec: VOL_DISPERSION FIREs at 11:34/11:35 timed out — do not auto-paper lunch chop."""
+    monkeypatch.setattr("analytics.go_desk.opening_auto_fire_blocked", lambda now=None: False)
+    monkeypatch.setattr("analytics.go_desk.chain_book_is_nse_scrape", lambda sym: False)
+    d = _fire_decision().to_dict()
+    d["soft_flags"] = list(d.get("soft_flags") or []) + ["lunch_chop"]
+    out = web_server._go_auto_stage_fire_decide(d)
+    assert out["status"] == "skipped"
+    assert out["detail"] == "lunch_chop"
