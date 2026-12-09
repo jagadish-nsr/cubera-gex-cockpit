@@ -2489,6 +2489,8 @@ body {
 .sr-ladder-badge.b-unchecked { color: var(--warn); border-style: dotted; border-color: var(--warn); }
 .sr-ladder-row.is-fvg .sr-ladder-glyph { color: var(--ink-mute); }
 .sr-ladder-row.is-fvg { border-top-style: dashed; }
+.sr-ladder-row.is-ob .sr-ladder-glyph { color: var(--warn); }
+.sr-ladder-row.is-ob { border-top-style: dotted; }
 .sr-ladder-badge.b-chase { color: var(--go); border-color: var(--go); }
 .sr-ladder-spot {
   display: flex;

@@ -2,10 +2,15 @@
 
 Rules (locked):
   - Tape is cash index OHLC (never *-FUT).
-  - Reject = wick only, body fully on originating side (15m + confirming 5m).
-  - Count 15m rejects; adjacent bars are fine (MIN_INTERVENING_15M = 0).
-    The opposite-1-strike invalidation below is what keeps a chain honest.
-  - Opposite 1-strike cross between rejects invalidates / resets the chain.
+  - Reject = wick only, body fully on originating side.
+  - Two parallel paths, never mixed in one chain:
+      * 15m: wick on 15m, confirmed by a same-side 5m wick in the window.
+      * 45m: standalone wick on the aggregated 45m bar (no 15m confirm).
+    A level needs two rejects on the **same** timeframe (two 15m or two 45m).
+  - De-dupe at recommendation level: one (strike, kind) per session. If both
+    paths promote, keep the 15m level and drop the 45m as redundant.
+  - Adjacent bars are fine (MIN_INTERVENING_15M = 0). The opposite-1-strike void
+    between rejects is what keeps a chain honest (scanned on 5m path).
   - Tiers: PROMOTE (2), GOLD (3+), GOLD+ (2nd/3rd after ≥2-strike pullback).
 """
 
@@ -37,10 +42,11 @@ class CountedReject:
     ts: datetime
     kind: str  # "upper" | "lower"
     trend: str  # "UP" | "DOWN"
-    confirm_5m_ts: datetime
+    confirm_5m_ts: datetime  # 5m confirm for 15m rejects; self (45m bar) when HTF standalone
     ohlc: tuple[float, float, float, float]
     ema9_15: float | None = None
     ema21_15: float | None = None
+    timeframe: str = "15m"  # "15m" | "45m"
 
 
 @dataclass
@@ -72,6 +78,7 @@ class StrikeSrLevel:
             "reject_count": int(self.reject_count),
             "reject_times": [r.ts.strftime("%H:%M") for r in self.rejects],
             "reject_ts": [r.ts.isoformat() for r in self.rejects],
+            "reject_tfs": [r.timeframe for r in self.rejects],
             "max_pullback_steps": round(float(self.max_pullback_steps), 2),
             "session_date": self.session_date,
             "status": self.status,
@@ -139,6 +146,19 @@ def intervening_bars(starts: Sequence[datetime], t1: datetime, t2: datetime) -> 
     return sum(1 for t in starts if t1 < t < t2)
 
 
+def mitigation_after_ts(reject_ts: datetime, timeframe: str) -> datetime:
+    """Floor for 15m mitigation scans after a counted reject.
+
+    15m: the reject bar itself (``start_ts > reject_ts`` skips that bar).
+    45m: reject ``ts`` is the bucket open; skip every 15m child inside the window
+    (last child starts at open+30m) so the body-through bar that formed the HTF
+    wick cannot self-mitigate the level on the next eval.
+    """
+    if str(timeframe) == "45m":
+        return reject_ts + timedelta(minutes=30)
+    return reject_ts
+
+
 def _nearest_strikes(lo: float, hi: float, step: float) -> list[float]:
     import math
     if hi < lo or step <= 0:
@@ -155,69 +175,124 @@ def _nearest_strikes(lo: float, hi: float, step: float) -> list[float]:
     return out
 
 
-def detect_strike_sr(
-    symbol: str,
-    bars_5m: Sequence[Any],
-    bars_15m: Sequence[Any],
-    *,
-    spot: float | None = None,
-    strike_step: float | None = None,
-    min_intervening: int = MIN_INTERVENING_15M,
-) -> list[StrikeSrLevel]:
-    """Replay closed 5m/15m cash bars → promoted S/R levels for one session."""
-    sym = config.index_key(symbol)
-    if "-FUT" in (symbol or "").upper():
-        raise ValueError(f"strike_reject_sr requires cash index bars, got {symbol!r}")
-    step = float(strike_step if strike_step is not None else config.strike_step_for(sym))
+def aggregate_session_bars(bars: Sequence[OhlcBar], minutes: int) -> list[OhlcBar]:
+    """Left-labeled completed HTF bars from a finer session grid starting at 09:15.
 
-    b5 = [b for b in (_as_bar(x) for x in bars_5m) if b is not None]
-    b15 = [b for b in (_as_bar(x) for x in bars_15m) if b is not None]
-    b5.sort(key=lambda b: b.start_ts)
-    b15.sort(key=lambda b: b.start_ts)
-    if len(b5) < 6 or len(b15) < 4:
+    A bucket is emitted only when it has the full ``minutes / bar_width`` children so a
+    partial tip (e.g. last 45m that would need bars past cash close) is never counted.
+    """
+    if minutes < 1 or not bars:
         return []
+    sorted_bars = sorted(bars, key=lambda b: b.start_ts)
+    # Infer child width from the median gap (5 or 15); fall back to 15.
+    gaps = [
+        (sorted_bars[i].start_ts - sorted_bars[i - 1].start_ts).total_seconds() / 60.0
+        for i in range(1, min(len(sorted_bars), 8))
+    ]
+    child = 15.0
+    if gaps:
+        # Prefer 5 or 15 when the tape is regular.
+        g0 = gaps[0]
+        if abs(g0 - 5) < 0.6:
+            child = 5.0
+        elif abs(g0 - 15) < 0.6:
+            child = 15.0
+    need = int(round(minutes / child))
+    if need < 1:
+        return []
+    buckets: dict[datetime, list[OhlcBar]] = {}
+    for b in sorted_bars:
+        ts = b.start_ts.astimezone(IST)
+        minute = ts.hour * 60 + ts.minute
+        origin = 9 * 60 + 15
+        if minute < origin:
+            continue
+        slot = ((minute - origin) // minutes) * minutes + origin
+        sh, sm = divmod(slot, 60)
+        key = ts.replace(hour=sh, minute=sm, second=0, microsecond=0)
+        buckets.setdefault(key, []).append(b)
+    out: list[OhlcBar] = []
+    for key in sorted(buckets):
+        chunk = buckets[key]
+        if len(chunk) < need:
+            continue  # incomplete HTF tip
+        out.append(
+            OhlcBar(
+                start_ts=key,
+                open=chunk[0].open,
+                high=max(x.high for x in chunk),
+                low=min(x.low for x in chunk),
+                close=chunk[-1].close,
+            )
+        )
+    return out
 
-    e9_15 = ema_series([b.close for b in b15], 9)
-    e21_15 = ema_series([b.close for b in b15], 21)
-    starts_15 = [b.start_ts for b in b15]
 
-    # Candidate 15m rejects with same-side wick-only 5m confirm
-    cands: list[dict[str, Any]] = []
-    for i, r15 in enumerate(b15):
-        trend = ema_stack(r15.close, e9_15[i], e21_15[i])
+def _wick_candidates(
+    *,
+    bars: Sequence[OhlcBar],
+    step: float,
+    timeframe: str,
+    confirm_bars: Sequence[OhlcBar] | None,
+    window_minutes: int,
+) -> list[dict[str, Any]]:
+    """Wick rejects on ``bars``.
+
+    ``confirm_bars`` set → require a same-side wick inside ``window_minutes`` (15m path).
+    ``confirm_bars`` None → standalone HTF wick; confirm stamp is the bar itself (45m path).
+    """
+    if len(bars) < 2:
+        return []
+    e9 = ema_series([b.close for b in bars], 9)
+    e21 = ema_series([b.close for b in bars], 21)
+    out: list[dict[str, Any]] = []
+    for i, rh in enumerate(bars):
+        trend = ema_stack(rh.close, e9[i], e21[i])
         if not trend:
             continue
-        end15 = r15.start_ts + timedelta(minutes=15)
-        inside = [b for b in b5 if r15.start_ts <= b.start_ts < end15]
-        for strike in _nearest_strikes(r15.low, r15.high, step):
-            kind = wick_reject_kind(r15, strike)
+        end = rh.start_ts + timedelta(minutes=window_minutes)
+        for strike in _nearest_strikes(rh.low, rh.high, step):
+            kind = wick_reject_kind(rh, strike)
             if not kind:
                 continue
-            conf = None
-            for r5 in inside:
-                if wick_reject_kind(r5, strike) == kind:
-                    conf = r5
-                    break
-            if conf is None:
-                continue
-            cands.append({
+            if confirm_bars is None:
+                conf = rh
+            else:
+                inside = [b for b in confirm_bars if rh.start_ts <= b.start_ts < end]
+                conf = next((b for b in inside if wick_reject_kind(b, strike) == kind), None)
+                if conf is None:
+                    continue
+            out.append({
                 "strike": float(strike),
                 "kind": kind,
-                "ts": r15.start_ts,
+                "ts": rh.start_ts,
                 "trend": trend,
-                "r15": r15,
-                "c5": conf,
-                "e9": e9_15[i],
-                "e21": e21_15[i],
+                "bar": rh,
+                "confirm": conf,
+                "e9": e9[i],
+                "e21": e21[i],
+                "timeframe": timeframe,
             })
+    return out
 
+
+def _chain_levels_from_candidates(
+    *,
+    cands: list[dict[str, Any]],
+    b5: Sequence[OhlcBar],
+    starts_15: Sequence[datetime],
+    step: float,
+    min_intervening: int,
+    symbol: str,
+    session: str,
+    spot: float | None,
+) -> list[StrikeSrLevel]:
+    """Build promoted levels from one timeframe's candidates (homogeneous TF chain)."""
     by: dict[tuple[float, str], list[dict[str, Any]]] = {}
     for c in cands:
         by.setdefault((c["strike"], c["kind"]), []).append(c)
 
-    session = b15[0].start_ts.astimezone(IST).strftime("%Y-%m-%d") if b15 else ""
     levels: list[StrikeSrLevel] = []
-
     for (strike, kind), evs in by.items():
         uniq: list[dict[str, Any]] = []
         seen: set[datetime] = set()
@@ -231,6 +306,7 @@ def detect_strike_sr(
         gold_plus = False
         max_pb = 0.0
         notes: list[str] = []
+        tf = str(uniq[0]["timeframe"]) if uniq else ""
 
         for e in uniq:
             if not chain:
@@ -271,24 +347,28 @@ def detect_strike_sr(
         else:
             tier = "PROMOTE"
 
+        if tf == "45m":
+            notes.append("tfs=45m")
+
         rejects = [
             CountedReject(
                 ts=c["ts"],
                 kind=kind,
                 trend=c["trend"],
-                confirm_5m_ts=c["c5"].start_ts,
-                ohlc=(c["r15"].open, c["r15"].high, c["r15"].low, c["r15"].close),
+                confirm_5m_ts=c["confirm"].start_ts,
+                ohlc=(c["bar"].open, c["bar"].high, c["bar"].low, c["bar"].close),
                 ema9_15=c["e9"],
                 ema21_15=c["e21"],
+                timeframe=str(c["timeframe"]),
             )
             for c in chain
         ]
-        last_close = chain[-1]["r15"].close
+        last_close = chain[-1]["bar"].close
         ref_spot = float(spot) if spot and spot > 0 else last_close
         side = "R" if strike >= ref_spot else "S"
         levels.append(
             StrikeSrLevel(
-                symbol=sym,
+                symbol=symbol,
                 strike=float(strike),
                 kind=kind,
                 side=side,
@@ -301,9 +381,72 @@ def detect_strike_sr(
                 notes=notes,
             )
         )
+    return levels
+
+
+def _dedupe_levels_prefer_15m(levels: list[StrikeSrLevel]) -> list[StrikeSrLevel]:
+    """One recommendation per (strike, kind): keep 15m when both TFs promoted."""
+    by_key: dict[tuple[float, str], list[StrikeSrLevel]] = {}
+    for lv in levels:
+        by_key.setdefault((lv.strike, lv.kind), []).append(lv)
+    out: list[StrikeSrLevel] = []
+    for group in by_key.values():
+        if len(group) == 1:
+            out.append(group[0])
+            continue
+        fifteen = next(
+            (lv for lv in group if lv.rejects and all(r.timeframe == "15m" for r in lv.rejects)),
+            None,
+        )
+        out.append(fifteen or group[0])
+    return out
+
+
+def detect_strike_sr(
+    symbol: str,
+    bars_5m: Sequence[Any],
+    bars_15m: Sequence[Any],
+    *,
+    spot: float | None = None,
+    strike_step: float | None = None,
+    min_intervening: int = MIN_INTERVENING_15M,
+    include_45m: bool = True,
+) -> list[StrikeSrLevel]:
+    """Replay closed cash bars → promoted S/R levels (15m and optionally 45m, never mixed)."""
+    sym = config.index_key(symbol)
+    if "-FUT" in (symbol or "").upper():
+        raise ValueError(f"strike_reject_sr requires cash index bars, got {symbol!r}")
+    step = float(strike_step if strike_step is not None else config.strike_step_for(sym))
+
+    b5 = [b for b in (_as_bar(x) for x in bars_5m) if b is not None]
+    b15 = [b for b in (_as_bar(x) for x in bars_15m) if b is not None]
+    b5.sort(key=lambda b: b.start_ts)
+    b15.sort(key=lambda b: b.start_ts)
+    if len(b5) < 6 or len(b15) < 4:
+        return []
+
+    starts_15 = [b.start_ts for b in b15]
+    session = b15[0].start_ts.astimezone(IST).strftime("%Y-%m-%d") if b15 else ""
+
+    levels = _chain_levels_from_candidates(
+        cands=_wick_candidates(
+            bars=b15, step=step, timeframe="15m", confirm_bars=b5, window_minutes=15,
+        ),
+        b5=b5, starts_15=starts_15, step=step,
+        min_intervening=min_intervening, symbol=sym, session=session, spot=spot,
+    )
+    if include_45m:
+        b45 = aggregate_session_bars(b15, 45)
+        levels.extend(_chain_levels_from_candidates(
+            cands=_wick_candidates(
+                bars=b45, step=step, timeframe="45m", confirm_bars=None, window_minutes=45,
+            ),
+            b5=b5, starts_15=starts_15, step=step,
+            min_intervening=min_intervening, symbol=sym, session=session, spot=spot,
+        ))
+        levels = _dedupe_levels_prefer_15m(levels)
 
     levels.sort(key=lambda lv: (-lv.strike if lv.side == "R" else lv.strike,))
-    # Resistances high→low, supports low→high for card painting done by caller
     return levels
 
 

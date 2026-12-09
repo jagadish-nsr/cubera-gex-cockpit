@@ -129,6 +129,7 @@ def ensure_schema() -> None:
             )
             _create_poc_table(conn)
             _create_fvg_table(conn)
+            _create_ob_table(conn)
             _ensure_column(conn, "strike_sr_levels", "pending_run_ts", "TEXT")
             _ensure_column(conn, "strike_sr_pocs", "pending_run_ts", "TEXT")
             conn.commit()
@@ -147,6 +148,29 @@ def _create_fvg_table(conn: sqlite3.Connection) -> None:
             zone_high REAL NOT NULL,
             session_date TEXT NOT NULL,
             formed_ts TEXT NOT NULL,
+            status TEXT NOT NULL,
+            filled_ts TEXT,
+            created_ts TEXT NOT NULL,
+            updated_ts TEXT NOT NULL,
+            UNIQUE(symbol, direction, formed_ts)
+        )
+        """
+    )
+
+
+def _create_ob_table(conn: sqlite3.Connection) -> None:
+    """15m order blocks (impulse bar of an FVG): ACTIVE until traded into (FILLED)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS strike_sr_obs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            zone_low REAL NOT NULL,
+            zone_high REAL NOT NULL,
+            session_date TEXT NOT NULL,
+            formed_ts TEXT NOT NULL,
+            impulse_ts TEXT,
             status TEXT NOT NULL,
             filled_ts TEXT,
             created_ts TEXT NOT NULL,
@@ -577,6 +601,66 @@ def list_fvgs(symbol: str, *, statuses: tuple[str, ...] | None = None) -> list[d
         else:
             rows = conn.execute(
                 "SELECT * FROM strike_sr_fvgs WHERE symbol=? "
+                "ORDER BY session_date DESC, formed_ts DESC",
+                (sym,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def upsert_ob(
+    *,
+    symbol: str,
+    direction: str,
+    zone_low: float,
+    zone_high: float,
+    session_date: str,
+    formed_ts: str,
+    impulse_ts: str | None = None,
+) -> None:
+    """Record a formed OB once. Re-detection keeps FILLED state (INSERT OR IGNORE)."""
+    ensure_schema()
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO strike_sr_obs (
+                    symbol, direction, zone_low, zone_high, session_date, formed_ts,
+                    impulse_ts, status, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?,?, 'active', ?,?)
+                """,
+                (symbol, direction, float(zone_low), float(zone_high), session_date,
+                 formed_ts, impulse_ts, now, now),
+            )
+            conn.commit()
+
+
+def mark_ob_filled(ob_id: int, filled_ts: str) -> None:
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE strike_sr_obs SET status='filled', filled_ts=?, updated_ts=? "
+                "WHERE id=? AND status='active'",
+                (filled_ts, _now_ist().isoformat(), int(ob_id)),
+            )
+            conn.commit()
+
+
+def list_obs(symbol: str, *, statuses: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _conn() as conn:
+        if statuses:
+            q = ",".join("?" * len(statuses))
+            rows = conn.execute(
+                f"SELECT * FROM strike_sr_obs WHERE symbol=? AND status IN ({q}) "
+                "ORDER BY session_date DESC, formed_ts DESC",
+                (sym, *statuses),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM strike_sr_obs WHERE symbol=? "
                 "ORDER BY session_date DESC, formed_ts DESC",
                 (sym,),
             ).fetchall()

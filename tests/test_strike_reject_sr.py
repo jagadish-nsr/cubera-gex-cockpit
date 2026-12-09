@@ -6,8 +6,11 @@ from datetime import datetime, timedelta, timezone
 
 from analytics.strike_reject_sr import (
     OhlcBar,
+    _dedupe_levels_prefer_15m,
+    aggregate_session_bars,
     detect_strike_sr,
     level_broken_by_path,
+    mitigation_after_ts,
     resample_ohlc,
     wick_reject_kind,
 )
@@ -587,3 +590,164 @@ def test_spot_inval_prefers_last_mark_over_assumed_sl(tmp_path, monkeypatch):
     assert closed["exit_price"] == 88.0
     assert closed["meta"]["exit_basis"] == "last_mark"
     assert closed["exit_price"] != closed["option_sl"]
+
+
+# ── 45m aggregation + dual-TF rejects ───────────────────────────────────────
+
+def test_mitigation_after_ts_skips_45m_bucket_interior():
+    """45m reject ts is bucket open; mitigation must start after the last 15m child."""
+    t = _ts(11, 30)
+    assert mitigation_after_ts(t, "15m") == t
+    assert mitigation_after_ts(t, "45m") == _ts(12, 0)
+
+
+def test_aggregate_session_45m_from_complete_15m_buckets():
+    """09:15+09:30+09:45 → one 45m at 09:15; incomplete tip dropped."""
+    bars = [
+        _bar(_ts(9, 15), 100, 110, 95, 105),
+        _bar(_ts(9, 30), 105, 120, 100, 115),
+        _bar(_ts(9, 45), 115, 118, 112, 116),
+        _bar(_ts(10, 0), 116, 117, 114, 115),  # incomplete 10:00 bucket alone
+        _bar(_ts(10, 15), 115, 116, 113, 114),
+    ]
+    out = aggregate_session_bars(bars, 45)
+    assert len(out) == 1
+    b = out[0]
+    assert b.start_ts == _ts(9, 15)
+    assert (b.open, b.high, b.low, b.close) == (100.0, 120.0, 95.0, 116.0)
+
+
+def test_dedupe_levels_keeps_15m_when_both_tfs_promoted():
+    from analytics.strike_reject_sr import CountedReject, StrikeSrLevel
+
+    def _lv(tf: str) -> StrikeSrLevel:
+        r = CountedReject(
+            ts=_ts(10, 0), kind="upper", trend="DOWN", confirm_5m_ts=_ts(10, 0),
+            ohlc=(1, 2, 3, 4), timeframe=tf,
+        )
+        r2 = CountedReject(
+            ts=_ts(11, 0), kind="upper", trend="DOWN", confirm_5m_ts=_ts(11, 0),
+            ohlc=(1, 2, 3, 4), timeframe=tf,
+        )
+        return StrikeSrLevel(
+            symbol="NIFTY", strike=25800.0, kind="upper", side="R", tier="PROMOTE",
+            reject_count=2, rejects=[r, r2], session_date="2026-12-03",
+        )
+
+    kept = _dedupe_levels_prefer_15m([_lv("15m"), _lv("45m")])
+    assert len(kept) == 1
+    assert all(r.timeframe == "15m" for r in kept[0].rejects)
+
+
+def _session_grid_below_void(n: int = 26, *, start: float = 25770.0) -> tuple[list[OhlcBar], list[OhlcBar]]:
+    """Slow fall under 25850 so a 25800 upper chain is not voided between rejects."""
+    bars_15: list[OhlcBar] = []
+    bars_5: list[OhlcBar] = []
+    t0 = _ts(9, 15)
+    px = start
+    for i in range(n):
+        ts = t0 + timedelta(minutes=15 * i)
+        o, c = px, px - 2
+        # Cap path highs strictly below strike+step (25850) except when tests patch rejects.
+        h, l = min(max(o, c) + 3, 25840.0), min(o, c) - 5
+        bars_15.append(_bar(ts, o, h, l, c))
+        for j in range(3):
+            bars_5.append(_bar(ts + timedelta(minutes=5 * j), o, h, l, c))
+        px = c
+    return bars_15, bars_5
+
+
+def _patch_15(bars_15: list[OhlcBar], h: int, m: int, o: float, hi: float, lo: float, c: float) -> None:
+    for i, b in enumerate(bars_15):
+        if b.start_ts.hour == h and b.start_ts.minute == m:
+            bars_15[i] = _bar(b.start_ts, o, hi, lo, c)
+            return
+    raise AssertionError(f"no 15m bar at {h:02d}:{m:02d}")
+
+
+def test_45m_standalone_pops_without_15m_child_wick():
+    """45m aggregate can wick a strike even when no child 15m is wick-only (Sensex 12:15 case).
+
+    Two such 45m buckets → PROMOTE on the 45m path alone. No 5m/15m confirm required.
+    """
+    bars_15, bars_5 = _session_grid_below_void(26)
+    # 45m @ 10:00: high comes from 10:15 body that closes above 25800 (not a 15m wick).
+    _patch_15(bars_15, 10, 0, 25770, 25785, 25760, 25775)
+    _patch_15(bars_15, 10, 15, 25775, 25818, 25770, 25810)  # body through 25800
+    _patch_15(bars_15, 10, 30, 25805, 25812, 25790, 25795)  # close back below → 45m body below
+    # 45m @ 13:00: same pattern
+    _patch_15(bars_15, 13, 0, 25740, 25755, 25730, 25745)
+    _patch_15(bars_15, 13, 15, 25745, 25810, 25735, 25805)  # body through
+    _patch_15(bars_15, 13, 30, 25800, 25805, 25750, 25755)
+
+    # Sanity: no child 15m is an upper wick at 25800
+    from analytics.strike_reject_sr import wick_reject_kind
+    assert all(wick_reject_kind(b, 25800) != "upper" for b in bars_15)
+
+    levels = detect_strike_sr("NIFTY", bars_5, bars_15, spot=25760.0, strike_step=50)
+    hit = [lv for lv in levels if lv.strike == 25800 and lv.kind == "upper"]
+    assert hit, (
+        "expected 45m-only promote, got "
+        f"{[(lv.strike, [r.timeframe for r in lv.rejects]) for lv in levels]}"
+    )
+    assert hit[0].reject_count >= 2
+    assert all(r.timeframe == "45m" for r in hit[0].rejects)
+    assert "tfs=45m" in hit[0].notes
+
+
+def test_mixed_15m_and_45m_rejects_do_not_form_one_chain():
+    """One 15m + one 45m at the same strike must not PROMOTE (chains are same-TF only)."""
+    bars_15, bars_5 = _session_grid_below_void(26)
+    # Single 15m reject with 5m confirm at 10:00.
+    # 10:30 closes above 25800 so the 10:00 45m bucket body crosses (no 45m there).
+    _patch_15(bars_15, 10, 0, 25790, 25818, 25780, 25788)
+    _patch_15(bars_15, 10, 15, 25788, 25795, 25780, 25790)
+    _patch_15(bars_15, 10, 30, 25790, 25820, 25785, 25810)
+    for i, b in enumerate(bars_5):
+        if b.start_ts == _ts(10, 5):
+            bars_5[i] = _bar(b.start_ts, 25790, 25810, 25785, 25788)
+            break
+    # Single later 45m standalone — alone not enough; must not combine with the 15m.
+    _patch_15(bars_15, 13, 0, 25740, 25755, 25730, 25745)
+    _patch_15(bars_15, 13, 15, 25745, 25810, 25735, 25805)
+    _patch_15(bars_15, 13, 30, 25800, 25805, 25750, 25755)
+
+    levels = detect_strike_sr("NIFTY", bars_5, bars_15, spot=25760.0, strike_step=50)
+    hit = [lv for lv in levels if lv.strike == 25800 and lv.kind == "upper"]
+    assert hit == [], f"mixed TF must not promote, got {hit}"
+
+
+def test_45m_level_dropped_when_15m_already_promoted_same_strike():
+    """Two 15m and two 45m at the same strike → keep the 15m recommendation only."""
+    bars_15, bars_5 = _session_grid_below_void(26)
+    # Two 15m rejects with 5m confirms
+    _patch_15(bars_15, 10, 0, 25790, 25818, 25780, 25788)
+    _patch_15(bars_15, 11, 0, 25770, 25810, 25760, 25775)
+    for i, b in enumerate(bars_5):
+        if b.start_ts in (_ts(10, 5), _ts(11, 5)):
+            bars_5[i] = _bar(b.start_ts, 25780, 25808, 25775, 25782)
+    # Two 45m standalones (10:00 bucket already has wick via 10:00 patch; add 13:00)
+    _patch_15(bars_15, 10, 15, 25775, 25805, 25770, 25802)  # body through → 45m wick
+    _patch_15(bars_15, 10, 30, 25800, 25805, 25785, 25790)
+    _patch_15(bars_15, 13, 0, 25740, 25755, 25730, 25745)
+    _patch_15(bars_15, 13, 15, 25745, 25810, 25735, 25805)
+    _patch_15(bars_15, 13, 30, 25800, 25805, 25750, 25755)
+
+    levels = detect_strike_sr("NIFTY", bars_5, bars_15, spot=25760.0, strike_step=50)
+    hit = [lv for lv in levels if lv.strike == 25800 and lv.kind == "upper"]
+    assert len(hit) == 1
+    assert all(r.timeframe == "15m" for r in hit[0].rejects)
+
+
+def test_include_45m_false_skips_htf_path():
+    bars_15, bars_5 = _session_grid_below_void(26)
+    _patch_15(bars_15, 10, 0, 25770, 25785, 25760, 25775)
+    _patch_15(bars_15, 10, 15, 25775, 25818, 25770, 25810)
+    _patch_15(bars_15, 10, 30, 25805, 25812, 25790, 25795)
+    _patch_15(bars_15, 13, 0, 25740, 25755, 25730, 25745)
+    _patch_15(bars_15, 13, 15, 25745, 25810, 25735, 25805)
+    _patch_15(bars_15, 13, 30, 25800, 25805, 25750, 25755)
+    levels = detect_strike_sr(
+        "NIFTY", bars_5, bars_15, spot=25760.0, strike_step=50, include_45m=False,
+    )
+    assert not any(lv.strike == 25800 for lv in levels)

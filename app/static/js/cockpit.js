@@ -4469,13 +4469,15 @@
       const st = String(it.status || "active");
       const price = Number(it.price);
       const isFvg = it.type === "FVG";
-      const glyph = isFvg ? "▭" : isPoc(it) ? "◆" : "▬";
+      const isOb = it.type === "OB";
+      const isZone = isFvg || isOb;
+      const glyph = isOb ? "▣" : isFvg ? "▭" : isPoc(it) ? "◆" : "▬";
       const pending = st === "active" && !!it.pending_run_ts;
       const badge = st === "swept" ? "SWEPT" : st === "run" ? "RUN" : st === "developing" ? "DEV"
         : st === "filled" ? "FILLED" : pending ? "RUN?" : "";
-      const isNext = !isFvg && st === "active" && (price === nxtUp || price === nxtDn);
-      const isChase = !isFvg && st === "active" && chaseT === price;
-      const priceTxt = isFvg
+      const isNext = !isZone && st === "active" && (price === nxtUp || price === nxtDn);
+      const isChase = !isZone && st === "active" && chaseT === price;
+      const priceTxt = isZone
         ? `${fmt(it.zone_low)}–${fmt(it.zone_high)}`
         : fmt(price);
       const steps = it.distance_steps != null
@@ -4483,16 +4485,20 @@
       const cls = [
         "sr-ladder-row",
         `st-${esc(st)}`,
-        isFvg ? "is-fvg" : isPoc(it) ? "is-poc" : "is-sr",
+        isOb ? "is-ob" : isFvg ? "is-fvg" : isPoc(it) ? "is-poc" : "is-sr",
         isNext ? "is-next" : "",
         isChase ? "is-chase" : "",
       ].filter(Boolean).join(" ");
       let tipText = "";
       if (isFvg) tipText = "15m fair value gap. Map zone: FILLED when a 15m bar trades into it. Not a target.";
+      if (isOb) tipText = "15m order block (impulse bar of an FVG). Map zone: FILLED when a 15m bar trades into it. Not a target.";
       if (isPoc(it) && it.basis != null) tipText = `cash-basis; futures basis ${Number(it.basis).toFixed(1)}`;
-      if (!isPoc(it) && Array.isArray(it.reject_times) && it.reject_times.length) {
+      if (!isPoc(it) && !isZone && Array.isArray(it.reject_times) && it.reject_times.length) {
         const pb = Number(it.max_pullback_steps || 0);
-        tipText = `rejects ${it.reject_times.join(" · ")}${pb >= 2 ? ` · pullback ${pb.toFixed(1)} steps` : ""}`;
+        const tfSet = Array.isArray(it.reject_tfs)
+          ? [...new Set(it.reject_tfs.map(String))] : [];
+        const tfs = tfSet.length === 1 && tfSet[0] === "45m" ? " · 45m" : "";
+        tipText = `rejects ${it.reject_times.join(" · ")}${tfs}${pb >= 2 ? ` · pullback ${pb.toFixed(1)} steps` : ""}`;
       }
       const tip = tipText ? ` title="${esc(tipText)}"` : "";
       return `<div class="${cls}"${tip}>

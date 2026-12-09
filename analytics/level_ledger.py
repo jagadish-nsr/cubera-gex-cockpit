@@ -556,11 +556,12 @@ def build_ladder(
     *,
     today: str,
     fvg_rows: Sequence[dict[str, Any]] = (),
+    ob_rows: Sequence[dict[str, Any]] = (),
     covered_days: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Normalise levels, POCs and 15m FVG zones into one price-sorted ladder (pure).
+    """Normalise levels, POCs, 15m FVG and OB zones into one price-sorted ladder (pure).
 
-    FVG zones are map-only: they never become NEXT or CHASE targets.
+    FVG / OB zones are map-only: they never become NEXT or CHASE targets.
     ``covered_days`` (dates with stored cash 15m bars): when given, an ACTIVE item carried
     across a trading day with no coverage gets ``unverified`` + ``unchecked_days`` — it may
     have been mitigated unseen. ``None`` skips the check (pure tests).
@@ -579,10 +580,15 @@ def build_ladder(
             if spot and float(spot) > 0
             else (lv.get("side") or "")
         )
+        meta = lv.get("meta") if isinstance(lv.get("meta"), dict) else {}
+        tfs = list(meta.get("reject_tfs") or lv.get("reject_tfs") or [])
+        tf_tag = ""
+        if tfs and all(str(t) == "45m" for t in tfs):
+            tf_tag = " 45m"
         items.append({
             "type": "SR",
             "side": side,
-            "label": f"{side}×{lv.get('reject_count') or ''} {lv.get('tier') or ''}".strip(),
+            "label": f"{side}×{lv.get('reject_count') or ''} {lv.get('tier') or ''}{tf_tag}".strip(),
             "price": float(lv["strike"]),
             "status": status,
             "tier": lv.get("tier"),
@@ -591,6 +597,7 @@ def build_ladder(
             "mitigated_ts": lv.get("invalidate_ts") if status != "active" else None,
             "pending_run_ts": lv.get("pending_run_ts") if status == "active" else None,
             "reject_times": list(lv.get("reject_times") or []),
+            "reject_tfs": tfs,
             "max_pullback_steps": lv.get("max_pullback_steps"),
             "carried": (lv.get("session_date") or "") < today,
         })
@@ -636,6 +643,27 @@ def build_ladder(
             "pending_run_ts": None,
             "basis": None,
         })
+    for g in ob_rows:
+        status = str(g.get("status") or "")
+        if status not in ("active", "filled"):
+            continue
+        lo, hi = float(g["zone_low"]), float(g["zone_high"])
+        hhmm = str(g.get("formed_ts") or "")[11:16]
+        items.append({
+            "type": "OB",
+            "label": f"{'Bull' if g.get('direction') == 'BULL' else 'Bear'} OB 15m ({hhmm})",
+            "price": round((lo + hi) / 2.0, 2),
+            "zone_low": lo,
+            "zone_high": hi,
+            "direction": g.get("direction"),
+            "status": status,
+            "tier": None,
+            "origin": None,
+            "session_date": g.get("session_date"),
+            "mitigated_ts": g.get("filled_ts") if status == "filled" else None,
+            "pending_run_ts": None,
+            "basis": None,
+        })
 
     # Show only today's mitigations; keep every ACTIVE/developing level.
     items = [
@@ -652,10 +680,10 @@ def build_ladder(
             sd = str(it.get("session_date") or "")
             if not sd or sd >= today:
                 continue
-            # SR / FVG: the day itself must be covered too (formed mid-day). A sealed POC
+            # SR / FVG / OB: the day itself must be covered too (formed mid-day). A sealed POC
             # is anchored at that day's close, so only the days after it matter.
             miss = unchecked_days(
-                sd, today, covered_days, include_anchor=it["type"] in ("SR", "FVG")
+                sd, today, covered_days, include_anchor=it["type"] in ("SR", "FVG", "OB")
             )
             if miss:
                 it["unchecked_days"] = miss
@@ -669,7 +697,10 @@ def build_ladder(
     nxt_up = nxt_dn = None
     chase = None
     if spot and spot > 0:
-        live = [it for it in items if it["status"] == "active" and it["type"] != "FVG"]
+        live = [
+            it for it in items
+            if it["status"] == "active" and it["type"] not in ("FVG", "OB")
+        ]
         above = [it for it in live if it["price"] >= spot]
         below = [it for it in live if it["price"] < spot]
         nxt_up = min(above, key=lambda x: x["price"]) if above else None
@@ -695,8 +726,11 @@ def build_ladder(
         "chase": chase,
         "rule": "Mitigation on completed 15m: SWEPT = wick through the level, close back; "
                 "RUN = close >=1 strike beyond; RUN? = wick through, close inside one strike "
-                "(stays ACTIVE until confirmed). FVG = 15m fair value gap >=1 strike, FILLED when "
-                "a 15m bar trades into it; never a NEXT or CHASE target. "
+                "(stays ACTIVE until confirmed). Rejects: two same-TF wicks (two 15m or two "
+                "standalone 45m); never mixed. If 15m already promoted a strike, a 45m "
+                "promote of the same strike is dropped. "
+                "FVG / OB = 15m map zones >=1 strike FVG, FILLED when a 15m bar trades into "
+                "them; never a NEXT or CHASE target. "
                 "A wick bar the detector counts as a reject of the level extends it (tier up); "
                 "it does not mitigate it. UNCHECKED = carried across a trading day with no "
                 "stored cash 15m bars, so it may have been mitigated unseen. "
@@ -713,6 +747,7 @@ def ladder_payload(sym: str, spot: float | None) -> dict[str, Any]:
     sr_rows = store.list_display_levels(sym)
     poc_rows = store.list_pocs(sym)
     fvg_rows = store.list_fvgs(sym, statuses=("active", "filled"))
+    ob_rows = store.list_obs(sym, statuses=("active", "filled"))
     try:
         covered: set[str] | None = covered_session_days(sym)
     except Exception:
@@ -721,5 +756,5 @@ def ladder_payload(sym: str, spot: float | None) -> dict[str, Any]:
         covered = set()
     return build_ladder(
         float(spot) if spot else None, step, sr_rows, poc_rows, today=today,
-        fvg_rows=fvg_rows, covered_days=covered,
+        fvg_rows=fvg_rows, ob_rows=ob_rows, covered_days=covered,
     )

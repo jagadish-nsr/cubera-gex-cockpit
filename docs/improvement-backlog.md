@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 10, READY_FOR_PROMOTE 3, PLANNED 7, DEFERRED 2, VERIFIED 18
+Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 
 ## REGRESSION
 
@@ -147,47 +147,6 @@ Status counts: REGRESSION 10, READY_FOR_PROMOTE 3, PLANNED 7, DEFERRED 2, VERIFI
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
-## READY_FOR_PROMOTE
-
-### CI-0040 [P1] A book is coming from the NSE scrape, not Dhan
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-08, last 2026-12-08
-- Fingerprint: `55905837a9acdc5f`
-- Root cause: On 8 Dec, prod v5.3.212 logged 152 NIFTY egress.nse_fallback events from 09:17 to 15:39, every one HTTP 429, and 64 readiness minutes stayed ready in mode BOOK_NSE_SCRAPE. Bank Nifty and Sensex stayed on Dhan. fetch_chain records a 429 and, when that is the only expiry, raises immediately. _fetch_live_chain then scrapes NSE. The gate has already backed the next slot off. The scrape is a different book and readiness stays ready.
-- Fix plan: In data/dhan_live.py fetch_chain, when every expiry miss is HTTP 429, retry those expiries once. The rate gate has already moved the next slot. If the retry returns rows, return that Dhan book. If it is 429 again, raise DhanRateLimit. A non-429 failure is not retried. In app/data_access.py::_fetch_live_chain, re-raise DhanRateLimit for Nifty, Bank Nifty, and Sensex with no NSE scrape and no extra Sensex retry. A missing token or any other Dhan failure still falls back to NSE for Nifty and Bank Nifty. Sensex still never scrapes NSE. Do not change the rate-gate interval, lot sizes, or the GEX sign.
-- Test plan: tests/test_dhan_live.py: test_fetch_chain_retries_one_http_429 (one 429 then a book, two posts); test_fetch_chain_second_429_is_a_rate_limit (two 429s raise DhanRateLimit); test_fetch_chain_does_not_retry_a_non_429 (HTTP 500 is one post and a plain RuntimeError); test_nifty_rate_limit_does_not_scrape_nse; test_nifty_other_dhan_miss_still_uses_nse; test_sensex_rate_limit_is_not_retried_outside_fetch_chain.
-- Target files: `app/data_access.py`, `data/dhan_live.py`, `tests/test_dhan_live.py`
-- Success metric: NIFTY egress.nse_fallback events caused by HTTP 429 in one session (baseline 152, expect down, min sample 1)
-- Plan hash: `fb37effd82be`
-- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
-
-### CI-0038 [P2] /api/liquidation logged 207 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 1 time(s), first 2026-12-08, last 2026-12-08
-- Fingerprint: `35ac120018057942`
-- Root cause: get_liquidation_map runs sync load_liquidation_map on the asyncio event loop with no TTL or single-flight, so every ~20s cockpit poll re-parses the local SPAN file and reloads the futures tape. Under concurrent cockpit traffic that work routinely exceeds the 1s http.slow threshold; E1 shows 207 slows for /api/liquidation against the topology limit of 200.
-- Fix plan: Mirror CI-0004 in web_server.py get_liquidation_map only: per-symbol TTL cache (~3–5s) plus single-flight lock, and await asyncio.to_thread(load_liquidation_map, sym) so SPAN/parquet I/O leaves the event loop. Keep empty/error payloads fail-loud; do not change map math, lot sizes, or GEX sign.
-- Test plan: Add tests/test_web_server_endpoints.py::test_liquidation_polls_share_one_build: monkeypatch load_liquidation_map to count calls and return a fixed dict; gather three concurrent get_liquidation_map(same symbol) and assert one underlying build and identical payloads; with TTL forced to 0 a fourth call increments the counter. Fails today (3 builds, loop-blocking sync call) and passes after the cache/to_thread change.
-- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
-- Success metric: http.slow count for route /api/liquidation in one session (baseline 207, expect down, min sample 1)
-- Plan hash: `894a098604b1`
-- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
-
-### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
-
-- Workflow: recommendations; category: coverage
-- Seen 1 time(s), first 2026-12-08, last 2026-12-08
-- Fingerprint: `4e32988d6b1e3742`
-- Root cause: E1’s dominant refuse string is emitted by analytics/trade_ideas.py when levels.atm_iv is missing/≤0.05. In gex/levels.py::compute_levels, vendor-missing IVs are already derived from live mids onto the working `usable` frame (so walls/flip/gamma still name), but ATM IV is then mean’d from `snapshot.contracts` — the pre-fill copy that still has NaN/zero IV. Result: ideas clear wall/VWAP gates and then refuse “Missing ATM IV” even though an authentic mid-implied ATM IV was already computed for the book. That is why one reason can dominate coverage refusals without inventing a 14% default.
-- Fix plan: In gex/levels.py::compute_levels step 8, compute atm_iv (near-expiry, nearest-to-spot mean with iv>0.01) from the post-_fill_missing_iv `usable` frame, not snapshot.contracts. Keep PCR OI maths on snapshot.contracts. Do not add a 0.14/VIX fill; keep refuse when usable still has no ATM IV. No trade_ideas/sentinel change required once levels.atm_iv is honest.
-- Test plan: Extend tests/test_nse_adapter.py: build the existing parity-consistent Nifty chain with vendor iv omitted/NaN but live mids present; compute_levels with lot_size 65 and short_call_short_put. Assert walls/flip are named and levels.atm_iv is a decimal >0.05 (≈ planted vol). Today atm_iv is None while walls exist — FAIL before, PASS after. Keep an existing vendor-IV path asserting atm_iv still works.
-- Target files: `gex/levels.py`, `tests/test_nse_adapter.py`
-- Success metric: recommendations.refused.top_reasons count for 'Missing ATM IV — ideas are not priced on a default 14% vol.' (baseline 94, expect down, min sample 2)
-- Plan hash: `59f8f113c87b`
-- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
-
 ## PLANNED
 
 ### CI-0030 [P0] Readiness is false during the session
@@ -287,6 +246,50 @@ Status counts: REGRESSION 10, READY_FOR_PROMOTE 3, PLANNED 7, DEFERRED 2, VERIFI
 - Workflow: topology; category: latency
 - Seen 4 time(s), first 2026-11-26, last 2026-12-08
 - Fingerprint: `ed5b41d44d1b751f`
+
+## PROMOTED
+
+### CI-0040 [P1] A book is coming from the NSE scrape, not Dhan
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `55905837a9acdc5f`
+- Root cause: On 8 Dec, prod v5.3.212 logged 152 NIFTY egress.nse_fallback events from 09:17 to 15:39, every one HTTP 429, and 64 readiness minutes stayed ready in mode BOOK_NSE_SCRAPE. Bank Nifty and Sensex stayed on Dhan. fetch_chain records a 429 and, when that is the only expiry, raises immediately. _fetch_live_chain then scrapes NSE. The gate has already backed the next slot off. The scrape is a different book and readiness stays ready.
+- Fix plan: In data/dhan_live.py fetch_chain, when every expiry miss is HTTP 429, retry those expiries once. The rate gate has already moved the next slot. If the retry returns rows, return that Dhan book. If it is 429 again, raise DhanRateLimit. A non-429 failure is not retried. In app/data_access.py::_fetch_live_chain, re-raise DhanRateLimit for Nifty, Bank Nifty, and Sensex with no NSE scrape and no extra Sensex retry. A missing token or any other Dhan failure still falls back to NSE for Nifty and Bank Nifty. Sensex still never scrapes NSE. Do not change the rate-gate interval, lot sizes, or the GEX sign.
+- Test plan: tests/test_dhan_live.py: test_fetch_chain_retries_one_http_429 (one 429 then a book, two posts); test_fetch_chain_second_429_is_a_rate_limit (two 429s raise DhanRateLimit); test_fetch_chain_does_not_retry_a_non_429 (HTTP 500 is one post and a plain RuntimeError); test_nifty_rate_limit_does_not_scrape_nse; test_nifty_other_dhan_miss_still_uses_nse; test_sensex_rate_limit_is_not_retried_outside_fetch_chain.
+- Target files: `app/data_access.py`, `data/dhan_live.py`, `tests/test_dhan_live.py`
+- Success metric: NIFTY egress.nse_fallback events caused by HTTP 429 in one session (baseline 152, expect down, min sample 1)
+- Plan hash: `fb37effd82be`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
+
+### CI-0038 [P2] /api/liquidation logged 207 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `35ac120018057942`
+- Root cause: get_liquidation_map runs sync load_liquidation_map on the asyncio event loop with no TTL or single-flight, so every ~20s cockpit poll re-parses the local SPAN file and reloads the futures tape. Under concurrent cockpit traffic that work routinely exceeds the 1s http.slow threshold; E1 shows 207 slows for /api/liquidation against the topology limit of 200.
+- Fix plan: Mirror CI-0004 in web_server.py get_liquidation_map only: per-symbol TTL cache (~3–5s) plus single-flight lock, and await asyncio.to_thread(load_liquidation_map, sym) so SPAN/parquet I/O leaves the event loop. Keep empty/error payloads fail-loud; do not change map math, lot sizes, or GEX sign.
+- Test plan: Add tests/test_web_server_endpoints.py::test_liquidation_polls_share_one_build: monkeypatch load_liquidation_map to count calls and return a fixed dict; gather three concurrent get_liquidation_map(same symbol) and assert one underlying build and identical payloads; with TTL forced to 0 a fourth call increments the counter. Fails today (3 builds, loop-blocking sync call) and passes after the cache/to_thread change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: http.slow count for route /api/liquidation in one session (baseline 207, expect down, min sample 1)
+- Plan hash: `894a098604b1`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
+
+### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
+
+- Workflow: recommendations; category: coverage
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `4e32988d6b1e3742`
+- Root cause: E1’s dominant refuse string is emitted by analytics/trade_ideas.py when levels.atm_iv is missing/≤0.05. In gex/levels.py::compute_levels, vendor-missing IVs are already derived from live mids onto the working `usable` frame (so walls/flip/gamma still name), but ATM IV is then mean’d from `snapshot.contracts` — the pre-fill copy that still has NaN/zero IV. Result: ideas clear wall/VWAP gates and then refuse “Missing ATM IV” even though an authentic mid-implied ATM IV was already computed for the book. That is why one reason can dominate coverage refusals without inventing a 14% default.
+- Fix plan: In gex/levels.py::compute_levels step 8, compute atm_iv (near-expiry, nearest-to-spot mean with iv>0.01) from the post-_fill_missing_iv `usable` frame, not snapshot.contracts. Keep PCR OI maths on snapshot.contracts. Do not add a 0.14/VIX fill; keep refuse when usable still has no ATM IV. No trade_ideas/sentinel change required once levels.atm_iv is honest.
+- Test plan: Extend tests/test_nse_adapter.py: build the existing parity-consistent Nifty chain with vendor iv omitted/NaN but live mids present; compute_levels with lot_size 65 and short_call_short_put. Assert walls/flip are named and levels.atm_iv is a decimal >0.05 (≈ planted vol). Today atm_iv is None while walls exist — FAIL before, PASS after. Keep an existing vendor-IV path asserting atm_iv still works.
+- Target files: `gex/levels.py`, `tests/test_nse_adapter.py`
+- Success metric: recommendations.refused.top_reasons count for 'Missing ATM IV — ideas are not priced on a default 14% vol.' (baseline 94, expect down, min sample 2)
+- Plan hash: `59f8f113c87b`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
 
 ## VERIFIED
 
