@@ -13,6 +13,7 @@ from analytics.strike_reject_sr import (
     StrikeSrLevel,
     detect_strike_sr,
     level_broken_by_path,
+    mitigation_after_ts,
 )
 from data.journal import strike_sr_store as store
 
@@ -139,13 +140,52 @@ def _apply_fvgs(sym: str, b15: list[OhlcBar], fill_bars: list[OhlcBar] | None = 
     return filled
 
 
+def _apply_obs(sym: str, b15: list[OhlcBar], fill_bars: list[OhlcBar] | None = None) -> int:
+    """Record new 15m order blocks (impulse bar of an FVG) and mark ACTIVE ones FILLED."""
+    from analytics.order_block import detect_order_blocks, fill_ts
+
+    fill_bars = b15 if fill_bars is None else fill_bars
+    step = float(config.strike_step_for(sym))
+    for z in detect_order_blocks(b15, step):
+        store.upsert_ob(
+            symbol=sym,
+            direction=z["direction"],
+            zone_low=z["zone_low"],
+            zone_high=z["zone_high"],
+            session_date=z["session_date"],
+            formed_ts=z["formed_ts"],
+            impulse_ts=z.get("impulse_ts"),
+        )
+    filled = 0
+    for row in store.list_obs(sym, statuses=("active",)):
+        formed = _parse_reject_ts(row.get("formed_ts"), row.get("session_date") or "")
+        if formed is None:
+            continue
+        ft = fill_ts(
+            row["direction"], float(row["zone_low"]), float(row["zone_high"]), formed, fill_bars
+        )
+        if ft:
+            store.mark_ob_filled(int(row["id"]), ft)
+            filled += 1
+    return filled
+
+
 def _last_reject_ts(prev: dict[str, Any]) -> datetime | None:
+    """Latest counted reject, advanced past a 45m bucket's interior for mitigation."""
     session_date = prev.get("session_date") or ""
-    stamps = [
-        ts for ts in (_parse_reject_ts(t, session_date) for t in _reject_time_sources(prev))
-        if ts is not None
-    ]
-    return max(stamps) if stamps else None
+    meta = prev.get("meta") if isinstance(prev.get("meta"), dict) else {}
+    tfs = list(meta.get("reject_tfs") or prev.get("reject_tfs") or [])
+    paired: list[tuple[datetime, str]] = []
+    for i, raw in enumerate(_reject_time_sources(prev)):
+        ts = _parse_reject_ts(raw, session_date)
+        if ts is None:
+            continue
+        tf = str(tfs[i]) if i < len(tfs) else (str(tfs[-1]) if tfs else "15m")
+        paired.append((ts, tf))
+    if not paired:
+        return None
+    last_ts, last_tf = max(paired, key=lambda x: x[0])
+    return mitigation_after_ts(last_ts, last_tf)
 
 
 def _apply_breaks(
@@ -259,9 +299,12 @@ def evaluate_symbol_cash_sr(
     counted: dict[tuple[float, str, str], datetime] = {}
     if len(b15) >= 4:
         levels = detect_strike_sr(sym, b5, b15, spot=ref_spot)
-        counted = {
-            (lv.strike, lv.kind, lv.session_date): max(r.ts for r in lv.rejects) for lv in levels
-        }
+        counted = {}
+        for lv in levels:
+            last_r = max(lv.rejects, key=lambda r: r.ts)
+            counted[(lv.strike, lv.kind, lv.session_date)] = mitigation_after_ts(
+                last_r.ts, last_r.timeframe
+            )
 
     # Mitigation (sweep/run on completed 15m) every call — levels + POCs + FVG fills, over
     # every stored session so carried items are checked against all bars since formation.
@@ -280,6 +323,10 @@ def evaluate_symbol_cash_sr(
         _apply_fvgs(sym, b15, mit_bars)
     except Exception:
         log.debug("strike_sr fvg apply failed", exc_info=True)
+    try:
+        _apply_obs(sym, b15, mit_bars)
+    except Exception:
+        log.debug("strike_sr ob apply failed", exc_info=True)
 
     # Idea lifecycle every 5m close (target / 1-strike-against inval / paper close).
     idea_events: list[dict] = []
@@ -340,6 +387,7 @@ def evaluate_symbol_cash_sr(
         payload["meta"] = {
             "reject_ts_iso": payload["reject_ts"],
             "reject_times_hhmm": payload["reject_times"],
+            "reject_tfs": [r.timeframe for r in lv.rejects],
         }
         payload["invalidate_ts"] = None  # clear prior break stamp on re-promote
         key = (lv.strike, lv.kind, lv.session_date)
