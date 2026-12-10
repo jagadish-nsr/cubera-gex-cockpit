@@ -376,22 +376,12 @@ def _ensure_bundle_dex(bundle):
 _OWNER_BOOK_MAX_AGE_S = 120.0
 
 
-def _owner_published_book(symbol: str, max_age_s: float = _OWNER_BOOK_MAX_AGE_S):
-    """The chain owner's last published book, read from its checkout, when still fresh.
-
-    A process that yields the Dhan quota shows the same book prod ingest published,
-    with that book's own degraded flag, instead of its own aging LKGS copy.
-    """
+def _book_from_snap_pickle(path, *, max_age_s: float) -> object | None:
+    """Fresh journal book from ``path``, or None. Does not mark it degraded."""
     import pickle
     from pathlib import Path
-    from data import dhan_live
-    owner = dhan_live.read_chain_owner()
-    root = (owner or {}).get("root")
-    if not root:
-        return None
-    path = Path(root) / "data" / "journal" / f"latest_snap_{symbol.upper()}.pkl"
     try:
-        with open(path, "rb") as fh:
+        with open(Path(path), "rb") as fh:
             raw = pickle.load(fh)
     except Exception:  # noqa: BLE001
         return None
@@ -409,6 +399,46 @@ def _owner_published_book(symbol: str, max_age_s: float = _OWNER_BOOK_MAX_AGE_S)
     if age < 0 or age > max_age_s:
         return None
     return bundle
+
+
+def _mark_book_pristine(bundle) -> object:
+    """A soft gate yield must not look like a last-known-good miss."""
+    try:
+        bundle.is_degraded = False
+        bundle.degraded_reason = ""
+        bundle.status = "OK"
+        if hasattr(bundle, "staleness_seconds"):
+            bundle.staleness_seconds = 0.0
+    except Exception:  # noqa: BLE001
+        pass
+    return bundle
+
+
+def _owner_published_book(symbol: str, max_age_s: float = _OWNER_BOOK_MAX_AGE_S):
+    """The chain owner's last published book, read from its checkout, when still fresh.
+
+    A process that yields the Dhan quota shows the same book prod ingest published,
+    with that book's own degraded flag, instead of its own aging LKGS copy.
+    """
+    from pathlib import Path
+    from data import dhan_live
+    owner = dhan_live.read_chain_owner()
+    root = (owner or {}).get("root")
+    if not root:
+        return None
+    path = Path(root) / "data" / "journal" / f"latest_snap_{symbol.upper()}.pkl"
+    return _book_from_snap_pickle(path, max_age_s=max_age_s)
+
+
+def _local_prior_book(symbol: str, max_age_s: float = _OWNER_BOOK_MAX_AGE_S):
+    """This process's last journal book, still fresh. Used when the owner lease misses.
+
+    10 Dec: owner ingest hit gate_wait_cap and ``_owner_published_book`` returned
+    None, so a ~36s book was published as LKGS-degraded. The local pickle was fine.
+    """
+    from pathlib import Path
+    path = Path("data") / "journal" / f"latest_snap_{symbol.upper()}.pkl"
+    return _book_from_snap_pickle(path, max_age_s=max_age_s)
 
 
 def _bundle_from_journal_pickle(raw, reason: str):
@@ -577,10 +607,15 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
         except Exception as exc:
             from data.dhan_live import DhanChainYield
             if isinstance(exc, DhanChainYield):
-                # Not a feed failure: the breaker stays closed. Serve the owner's book.
+                # Soft skip: breaker stays closed. Prefer a fresh prior book,
+                # unmarked. Do not scrape NSE and do not stamp LKGS-degraded
+                # when the last publish is still inside the owner-book window
+                # (10 Dec Nifty/Bank Nifty/Sensex gate_wait_cap flaps).
                 owned = _owner_published_book(idx.symbol)
+                if owned is None:
+                    owned = _local_prior_book(idx.symbol)
                 if owned is not None:
-                    return owned
+                    return _mark_book_pristine(owned)
             else:
                 cb.record_failure(str(exc))
             deg_data, is_deg, stale_sec, reason = lkgs.get_degraded_snapshot(

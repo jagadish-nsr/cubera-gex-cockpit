@@ -500,6 +500,38 @@ def _loop(store_key) -> None:
                     )
                     served = stamp
                     continue
+                # Soft gate yield / LKGS path: keep a fresh live publish instead of
+                # restamping a degraded copy (10 Dec gate_wait_cap flaps).
+                if bool(getattr(data, "is_degraded", False)):
+                    with _LOCK:
+                        prior = dict(_STORE.get(store_key) or {})
+                    prior_data = prior.get("data")
+                    prior_fetched = prior.get("fetched")
+                    prior_ok = (
+                        prior_data is not None
+                        and not bool(getattr(prior_data, "is_degraded", False))
+                    )
+                    age_s = None
+                    if isinstance(prior_fetched, datetime):
+                        pf = prior_fetched
+                        if pf.tzinfo is None:
+                            pf = pf.replace(tzinfo=timezone.utc)
+                        age_s = (datetime.now(timezone.utc) - pf.astimezone(timezone.utc)).total_seconds()
+                    from app.readiness import CHAIN_STALE_S
+                    if prior_ok and age_s is not None and 0 <= age_s <= CHAIN_STALE_S:
+                        event(
+                            "chain.yield_kept_prior",
+                            level="WARNING",
+                            ok=False,
+                            workflow=f"chain.{symbol}",
+                            symbol=symbol,
+                            window=window,
+                            duration_ms=round((time.perf_counter() - started) * 1000.0, 1),
+                            prior_age_s=round(age_s, 1),
+                            reason=str(getattr(data, "degraded_reason", "") or "degraded"),
+                        )
+                        served = stamp
+                        continue
                 as_of = datetime.fromtimestamp(stamp, tz=timezone.utc) + timedelta(hours=5, minutes=30)
                 # Stamp chain_spot at publish so quote overlay never erases book geometry.
                 try:

@@ -11686,6 +11686,9 @@ async def health_check(ready: int = 0):
         "timestamp": now_ist,
         "market_open": market_open,
         "data_source": config.DATA_SOURCE,
+        # Checkout that loaded this process (not getcwd). Topology falls back
+        # here when lsof stalls (10 Dec: LIVE|topology.unverified).
+        "repo_root": str(Path(__file__).resolve().parent),
         "ready": bool(readiness.get("ready")),
         "readiness": readiness,
     }

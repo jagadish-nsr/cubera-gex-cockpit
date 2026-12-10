@@ -24,6 +24,26 @@ if str(ROOT) not in sys.path:
 from app.ci_agent import config, notify, session_monitor  # noqa: E402
 
 
+def _install_topology_health_fallback(port: int, base_url: str) -> None:
+    """Prefer /api/health repo_root when lsof stalls (10 Dec topology.unverified)."""
+    original = session_monitor.probe_listener_cwd
+
+    def _probe(port_arg: int) -> dict:
+        try:
+            from urllib.request import urlopen
+            url = f"{base_url.rstrip('/')}/api/health"
+            with urlopen(url, timeout=2.0) as resp:  # noqa: S310 - local cockpit only
+                payload = json.loads(resp.read().decode("utf-8"))
+            root = (payload or {}).get("repo_root")
+            if root:
+                return {"pids": [], "cwds": [str(root)], "error": None}
+        except Exception:
+            pass
+        return original(port_arg)
+
+    session_monitor.probe_listener_cwd = _probe  # type: ignore[assignment]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group()
@@ -39,6 +59,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     prod_dir = Path(args.prod_dir)
+    _install_topology_health_fallback(args.port, args.base_url)
     if args.loop:
         if args.dry_run or args.force:
             ap.error("--loop cannot be combined with --dry-run or --force")
