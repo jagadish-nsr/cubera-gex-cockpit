@@ -47,6 +47,11 @@ _INTERNAL_GAP_COOLDOWN_SEC = 600.0
 # minutes (Sensex 1 Dec: tick_age=0, trailing_gap=3, 34 resyncs) must not
 # reset that aggregator. A much larger lag means the writer itself is stuck.
 _GAP_RESYNC_STUCK_MINUTES = 8
+# While the tip is live, still heal mid-window holes that are large enough to
+# matter (10 Dec Sensex-FUT: 61 missing bars as 2–5 min skips while tip_owns
+# blocked every internal heal under 8). Keep the 2-minute thrash floor from
+# 7 Dec: only heal tip-owned holes from this size up, on the long cooldown.
+_INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES = 5
 # Tick silence: if no futures tick arrives for this long during session, resync
 # even when no bar completed (Sensex 9-Nov dropped 106 minutes while Nifty lived —
 # gap detection only ran on completed bars, so a silent feed never self-healed).
@@ -906,7 +911,7 @@ class LiveSentinelManager:
                 and trail_gap < _GAP_RESYNC_STUCK_MINUTES
             )
             if tip_owns:
-                need_internal = internal_gap >= _GAP_RESYNC_STUCK_MINUTES
+                need_internal = internal_gap >= _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES
             else:
                 need_internal = internal_gap >= _INTERNAL_GAP_RESYNC_MINUTES
             if tip_owns and not need_internal:

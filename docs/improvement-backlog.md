@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
+Status counts: REGRESSION 10, READY_FOR_PROMOTE 5, PLANNED 7, DEFERRED 2, VERIFIED 19
 
 ## REGRESSION
 
@@ -35,20 +35,6 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
 
-### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
-
-- Workflow: order_flow; category: completeness
-- Seen 2 time(s), first 2026-12-01, last 2026-12-03
-- Fingerprint: `185f236b86f8393f`
-- Root cause: SENSEX-FUT logged tick_age=0 and trailing_gap=3, and the silence watchdog resynced it 34 times up to 14:02. Each resync reset the live aggregator, so the tip never caught the clock.
-- Fix plan: When ticks are fresh and the aggregator is live, a tip lag under 8 minutes does not schedule a resync. A silent feed, a missing aggregator, or a tip lag of 8 minutes or more still resyncs.
-- Test plan: tests/test_sentinel.py::test_silence_watchdog_does_not_reset_a_live_aggregator_for_a_short_lag and test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck.
-- Target files: `sentinel/feed/live.py`
-- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.763, expect up, min sample 1)
-- Plan hash: `cb9afa14dc43`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
 ### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
 
 - Workflow: order_flow; category: reliability
@@ -66,7 +52,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0019 [P2] Burst of slow HTTP responses
 
 - Workflow: topology; category: live-PERFORMANCE
-- Seen 7 time(s), first 2026-11-30, last 2026-12-09
+- Seen 8 time(s), first 2026-11-30, last 2026-12-10
 - Fingerprint: `211ae4683a799215`
 - Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
 - Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
@@ -80,7 +66,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
 
 - Workflow: order_flow; category: live-DATA_TRUTH
-- Seen 3 time(s), first 2026-12-01, last 2026-12-09
+- Seen 4 time(s), first 2026-12-01, last 2026-12-10
 - Fingerprint: `d8bed0f1710f3203`
 - Root cause: on_tick held the non-reentrant feed lock and called _schedule_gap_resync, which takes the same lock. A completed bar whose tip was at least 3 minutes behind froze the ingest thread with no error, so the 1m tape stopped.
 - Fix plan: on_tick records that a resync is needed and calls _schedule_gap_resync only after the lock block exits. The lock stays a plain Lock.
@@ -146,6 +132,89 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Plan hash: `abcb1c9d8129`
 - Approved by admin at 2026-11-30T08:16:36+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.177 at 2026-11-30T08:27:14+05:30
+
+### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
+
+- Workflow: recommendations; category: coverage
+- Seen 2 time(s), first 2026-12-08, last 2026-12-10
+- Fingerprint: `4e32988d6b1e3742`
+- Root cause: E1’s dominant refuse string is emitted by analytics/trade_ideas.py when levels.atm_iv is missing/≤0.05. In gex/levels.py::compute_levels, vendor-missing IVs are already derived from live mids onto the working `usable` frame (so walls/flip/gamma still name), but ATM IV is then mean’d from `snapshot.contracts` — the pre-fill copy that still has NaN/zero IV. Result: ideas clear wall/VWAP gates and then refuse “Missing ATM IV” even though an authentic mid-implied ATM IV was already computed for the book. That is why one reason can dominate coverage refusals without inventing a 14% default.
+- Fix plan: In gex/levels.py::compute_levels step 8, compute atm_iv (near-expiry, nearest-to-spot mean with iv>0.01) from the post-_fill_missing_iv `usable` frame, not snapshot.contracts. Keep PCR OI maths on snapshot.contracts. Do not add a 0.14/VIX fill; keep refuse when usable still has no ATM IV. No trade_ideas/sentinel change required once levels.atm_iv is honest.
+- Test plan: Extend tests/test_nse_adapter.py: build the existing parity-consistent Nifty chain with vendor iv omitted/NaN but live mids present; compute_levels with lot_size 65 and short_call_short_put. Assert walls/flip are named and levels.atm_iv is a decimal >0.05 (≈ planted vol). Today atm_iv is None while walls exist — FAIL before, PASS after. Keep an existing vendor-IV path asserting atm_iv still works.
+- Target files: `gex/levels.py`, `tests/test_nse_adapter.py`
+- Success metric: recommendations.refused.top_reasons count for 'Missing ATM IV — ideas are not priced on a default 14% vol.' (baseline 94, expect down, min sample 2)
+- Plan hash: `59f8f113c87b`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
+
+## READY_FOR_PROMOTE
+
+### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
+
+- Workflow: order_flow; category: completeness
+- Seen 3 time(s), first 2026-12-01, last 2026-12-10
+- Fingerprint: `185f236b86f8393f`
+- Root cause: On 10 Dec, SENSEX-FUT finished 315/376 bars (last 15:30). Missing bars were mid-session 2–5 minute skips (61 holes, mostly 12:00–14:00), not a dead tip. Four silence_resync events had tick_age≈0 and trailing_gap=8. tip_owns required internal_gap>=8 before healing a live tip, so every 2–5 minute mid-window hole was ignored until the tip itself lagged 8 minutes. The 7 Dec floor that blocks a 2-minute thrash still stands.
+- Fix plan: In sentinel/feed/live.py, when tip_owns is true, set need_internal from _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES=5 (not the stuck tip size of 8). Keep the 7 Dec rule that a 2-minute hole on a live tip does not resync. Use the existing 600s internal cooldown. Trail stuck at 8 still resyncs. Do not change lot sizes or the GEX sign.
+- Test plan: tests/test_sentinel.py: keep test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole; add test_silence_watchdog_heals_a_five_minute_hole_while_the_tip_is_live (trail=1, internal=5, fresh tick → resync with internal cooldown).
+- Target files: `sentinel/feed/live.py`, `tests/test_sentinel.py`
+- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.838, expect up, min sample 1)
+- Plan hash: `1d744a435a0d`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 3 time(s), first 2026-12-03, last 2026-12-10
+- Fingerprint: `8f34d7708fa57a6b`
+- Root cause: On 10 Dec, SENSEX hit LIVE|readiness.lkgs-degraded for one tick at 14:54. Ingest logged gate_wait_cap_10.3s and published a ~37s book as LKGS-degraded. Same soft-skip path as CI-0042/CI-0043. The CI-0036 Sensex Dhan-retry plan already shipped as v5.3.208 and does not cover a gate yield.
+- Fix plan: Same as CI-0042/CI-0043: on DhanChainYield, serve _owner_published_book or _local_prior_book pristine (is_degraded false) when age <= 120s. live_fetcher keeps a fresh non-degraded prior instead of restamping a degraded copy. Exact symbol paths only.
+- Test plan: tests/test_session_start_contract.py::test_gate_yield_serves_local_prior_book_pristine and test_hard_chain_timeout_still_serves_degraded_lkgs cover the shared path for all three indexes.
+- Target files: `app/data_access.py`, `app/live_fetcher.py`, `tests/test_session_start_contract.py`
+- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
+- Plan hash: `94b196782d6c`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
+
+### CI-0042 [P1] NIFTY is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-10, last 2026-12-10
+- Fingerprint: `e682a9f118fa57f0`
+- Root cause: E1 is the session monitor seeing NIFTY briefly published as LIVE|readiness.lkgs-degraded (1 tick, then RESOLVED). In the live path, a Dhan /optionchain gate wait past the 8s cap raises DhanChainYield(gate_wait_cap_…); load_dashboard then falls through to LKGS get_degraded_snapshot when no fresh owner-published book is returned, and live_fetcher publishes that frozen copy. The loop/_persist_pickle also restamps fetched to wall-clock now, so probe age_s can look nearly live (E1 age_s) while the book content is last-known-good. Fail-loud tags mostly work; the defect is turning a brief owner gate yield into a DATA_TRUTH degraded publish instead of keeping the prior fresh live book.
+- Fix plan: Smallest change: in app/live_fetcher.py _loop (owner ingest), when load_dashboard returns is_degraded from a gate-yield/LKGS path and _STORE already holds a non-degraded book for that exact symbol whose fetched age is under CHAIN_STALE_S, keep the prior book—do not overwrite _STORE, do not write snap_meta degraded=true, do not restamp fetched. Emit a non-ok chain event for the yield. Only publish LKGS-degraded when there is no fresh prior live book. Optionally align app/data_access.py so owner DhanChainYield prefers the local prior publish before get_degraded_snapshot. Do not raise the gate limit, do not NSE-fallback on yield/429, do not change lot sizes or the GEX sign model.
+- Test plan: Add a regression (e.g. tests/test_live_fetcher_gate_yield.py or extend tests/test_session_start_contract.py) that seeds a fresh non-degraded NIFTY publish in the fetcher store, monkeypatches load_dashboard/dhan fetch to return/raise the gate_wait_cap yield→LKGS degraded path, runs one owner cycle, and asserts store/snap_meta stay degraded=false with fetched equal to the prior content time (not restamped to now). This fails today because the degraded LKGS copy is published and fetched is restamped. Second case: empty or older-than-CHAIN_STALE_S prior book still publishes is_degraded=True (fail loud). Existing tests test_chain_gate_yields_instead_of_waiting_past_the_cap and test_yield_serves_owner_book_without_tripping_the_breaker must stay green. Use exact symbol equality for NIFTY (never substring).
+- Target files: `app/data_access.py`, `app/live_fetcher.py`, `tests/test_session_start_contract.py`
+- Success metric: NIFTY LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
+- Plan hash: `508710fb012d`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+
+### CI-0043 [P1] BANKNIFTY is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-10, last 2026-12-10
+- Fingerprint: `ee7021b5534154c8`
+- Root cause: E1 is a real brief BANKNIFTY LKGS publish at 15:36:06 IST, not a false monitor tick. Prod ingest hit the 8s low-priority Dhan chain gate cap (DhanChainYield gate_wait_cap_9.3s), then load_dashboard treated that soft skip like a feed miss: _owner_published_book returned None on the owner self-yield path, so the except fell through to lkgs.get_degraded_snapshot + derivative freeze and republished the prior ~36s book as degraded (circuit stayed CLOSED). Fail-loud readiness/monitor behaved correctly on that tagged book; the defect is Yield fallthrough marking an intentional soft skip as DATA_TRUTH LKGS.
+- Fix plan: In app/data_access.py load_dashboard Yield branch only: after _owner_published_book misses, serve the local prior book (LKGS get or data/journal/latest_snap_{SYMBOL}.pkl) when age <= _OWNER_BOOK_MAX_AGE_S, returning it pristine (is_degraded false, no apply_derivative_freeze, breaker untouched). If no fresh prior book exists, keep today's degraded/disk/raise path. Do not scrape NSE on Yield, do not raise the 8s cap, do not retry like SENSEX CI-0036, exact-symbol paths only.
+- Test plan: Extend tests/test_session_start_contract.py next to test_yield_serves_owner_book_without_tripping_the_breaker: monkeypatch chain submit to raise DhanChainYield('gate_wait_cap_9.3s'), _owner_published_book to None, seed a fresh non-degraded BANKNIFTY prior book in LKGS/local pickle within 120s; assert load_dashboard returns is_degraded is False, breaker failures unchanged, and get_degraded_snapshot/freeze are not applied. Assert a hard non-Yield TimeoutError still returns degraded LKGS. Test must FAIL before the pristine Yield fallback and PASS after. Keep exact symbol BANKNIFTY (no substring checks).
+- Target files: `app/data_access.py`, `tests/test_session_start_contract.py`
+- Success metric: BANKNIFTY LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
+- Plan hash: `8f14a2c7d6e8`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+
+### CI-0041 [P2] Cannot verify which tree serves :8640
+
+- Workflow: topology; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-10, last 2026-12-10
+- Fingerprint: `59c7807135d1bc62`
+- Root cause: The live topology check for which tree serves :8640 depends only on an external lsof LISTEN probe. E1 shows that probe hit TimeoutExpired after 8 seconds, so the monitor raised LIVE|topology.unverified even though this was a probe failure (one tick, later RESOLVED), not proof of split-brain. There is no self-reported serve identity on /api/health to fall back to when lsof stalls.
+- Fix plan: In web_server.py /api/health, add a repo_root field set from Path(__file__).resolve().parent (the checkout that loaded the serve process, not getcwd). In scripts/run_ci_monitor.py, before run_tick/run_loop, wrap session_monitor.probe_listener_cwd so it first GETs http://127.0.0.1:<port>/api/health and, when repo_root is present, returns {pids:[], cwds:[repo_root], error:None}; only if that is missing does it call the original lsof probe. Do not edit app/ci_agent/.
+- Test plan: Add tests/test_ci_monitor_topology_probe.py: (1) health payload includes repo_root equal to the serve checkout path; (2) with the run_ci_monitor wrapper installed, monkeypatch the original lsof probe to raise TimeoutExpired and stub /api/health with a known repo_root — the wrapped probe must return that cwd with error None (fails today because only lsof is used; passes after the wrap + health field).
+- Target files: `scripts/run_ci_monitor.py`, `web_server.py`
+- Success metric: LIVE|topology.unverified live-incident ticks per session (baseline 1, expect down, min sample 1)
+- Plan hash: `795602638e74`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
 
 ## PLANNED
 
@@ -224,7 +293,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 ### CI-0018 [P3] SENSEX tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
-- Seen 5 time(s), first 2026-11-30, last 2026-12-04
+- Seen 6 time(s), first 2026-11-30, last 2026-12-10
 - Fingerprint: `1e5529fb58663605`
 - Root cause: E1 shows 1 stale row out of 45 captured on SENSEX. The flag itself is correct. It comes from build_row, where stale is oi_stale or is_degraded, and from the strike-level spot_stale check that capture_once ORs into row['stale']. The problem is that the capture path never says why the row is stale. The log line printed by capture_once, the 'timeseries.appended' event from _note_capture, and the published-book fallback all carry the same text for a stale row as for a clean one. The only trace is the stale CSV column. So the cause of the one stale row (OI staleness, degraded chain, stuck chain spot, or a reused published pickle up to 180s old) cannot be told from the evidence. E1 gives no reason and no per-row detail. E1 also shows a coverage gap: 45 rows against 76 expected, a max gap of 14 min, and a last row at 15:27. That gap is a separate issue and is not explained by the stale flag. This item is a visibility defect in the capture path, not wrong data. Stale data is already flagged in the CSV, but it is not announced loudly or attributed to a cause when it is captured.
 - Fix plan: Change only scripts/log_timeseries.py, and leave the flag logic untouched. Do not suppress, drop, or relabel any stale row. In capture_once, work out the reasons for a stale row from existing fields: levels.oi_stale, data.is_degraded, strike_rows[0].get('spot_stale'), and from_published. Then (1) add a visible 'STALE(<reasons>)' tag to the returned log line, in the same place as the existing published_tag, so a stale row is never printed like a live one. (2) Have _note_capture emit a WARNING 'timeseries.stale' event with the symbol and the reason list when the returned row or line is stale. Keep the 'skipped' and 'appended' events as they are. Reasons are plain strings, with no substring matching on symbol names. No change to the lot sizes, the GEX sign model, or the CSV schema.
@@ -246,22 +315,6 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Workflow: topology; category: latency
 - Seen 4 time(s), first 2026-11-26, last 2026-12-08
 - Fingerprint: `ed5b41d44d1b751f`
-
-## PROMOTED
-
-### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
-
-- Workflow: recommendations; category: coverage
-- Seen 1 time(s), first 2026-12-08, last 2026-12-08
-- Fingerprint: `4e32988d6b1e3742`
-- Root cause: E1’s dominant refuse string is emitted by analytics/trade_ideas.py when levels.atm_iv is missing/≤0.05. In gex/levels.py::compute_levels, vendor-missing IVs are already derived from live mids onto the working `usable` frame (so walls/flip/gamma still name), but ATM IV is then mean’d from `snapshot.contracts` — the pre-fill copy that still has NaN/zero IV. Result: ideas clear wall/VWAP gates and then refuse “Missing ATM IV” even though an authentic mid-implied ATM IV was already computed for the book. That is why one reason can dominate coverage refusals without inventing a 14% default.
-- Fix plan: In gex/levels.py::compute_levels step 8, compute atm_iv (near-expiry, nearest-to-spot mean with iv>0.01) from the post-_fill_missing_iv `usable` frame, not snapshot.contracts. Keep PCR OI maths on snapshot.contracts. Do not add a 0.14/VIX fill; keep refuse when usable still has no ATM IV. No trade_ideas/sentinel change required once levels.atm_iv is honest.
-- Test plan: Extend tests/test_nse_adapter.py: build the existing parity-consistent Nifty chain with vendor iv omitted/NaN but live mids present; compute_levels with lot_size 65 and short_call_short_put. Assert walls/flip are named and levels.atm_iv is a decimal >0.05 (≈ planted vol). Today atm_iv is None while walls exist — FAIL before, PASS after. Keep an existing vendor-IV path asserting atm_iv still works.
-- Target files: `gex/levels.py`, `tests/test_nse_adapter.py`
-- Success metric: recommendations.refused.top_reasons count for 'Missing ATM IV — ideas are not priced on a default 14% vol.' (baseline 94, expect down, min sample 2)
-- Plan hash: `59f8f113c87b`
-- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
 
 ## VERIFIED
 
@@ -390,20 +443,6 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 - Plan hash: `70500872ee14`
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0036 [P1] SENSEX is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 2 time(s), first 2026-12-03, last 2026-12-07
-- Fingerprint: `8f34d7708fa57a6b`
-- Root cause: E1 (LIVE|readiness.lkgs-degraded|SENSEX, ticks=3, flaps=2, first_seen 09:45:34 through last_seen 14:00:18, RESOLVED) is ingest publishing an LKGS copy after a failed live SENSEX Dhan pull. In app/data_access.py::_fetch_live_chain, any non-yield Dhan exception is caught and rewritten as an NSE-fallback note, then SENSEX hits a hard RuntimeError('No live SENSEX chain. This process does not substitute a synthetic book.') because SENSEX must not use the NSE scrape. That exception becomes the LKGS degraded serve (same reason on every E1 flap in prod ingest). NIFTY/BANKNIFTY can scrape NSE after a Dhan miss; SENSEX cannot, so a brief Dhan miss is uniquely fatal and the original Dhan error is discarded before LKGS. Fail-loud ready=false while degraded already works; the defect is the no-retry, opaque miss path that forces LKGS.
-- Fix plan: In app/data_access.py::_fetch_live_chain, for exact symbol SENSEX via config.get_index (no substring match): on a non-yield Dhan failure, retry dhan_live.fetch_chain once immediately (same max_expiries/force_live). If the retry succeeds, return that book. If it fails, raise RuntimeError that includes the underlying Dhan exception type/message (raise ... from exc) and never call data.nse.fetch_chain for SENSEX. Re-raise DhanChainYield unchanged with no retry. Keep the no-synthetic-book invariant and do not touch lot sizes or the GEX sign model.
-- Test plan: Add tests in tests/test_dhan_live.py (or tests/test_dashboard_data.py): (1) monkeypatch dhan_live.fetch_chain to fail once then succeed for SENSEX and assert _fetch_live_chain returns the successful dhan payload without raising; fails today because there is no retry. (2) monkeypatch fetch_chain to fail twice and nse.fetch_chain to fail the test if called; assert the raised error carries the underlying Dhan error text and NSE is never touched; fails today because the generic synthetic-book RuntimeError drops the cause. Existing DhanChainYield tests must still pass with no retry/NSE.
-- Target files: `app/data_access.py`, `tests/test_dhan_live.py`
-- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 3, expect down, min sample 1)
-- Plan hash: `d7b0dacf2313`
-- Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
 
 ### CI-0040 [P1] A book is coming from the NSE scrape, not Dhan
 

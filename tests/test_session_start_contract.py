@@ -242,6 +242,78 @@ def test_yield_serves_owner_book_without_tripping_the_breaker(monkeypatch):
     assert cb.consecutive_failures == before
 
 
+def test_gate_yield_serves_local_prior_book_pristine(monkeypatch, tmp_path):
+    """10 Dec: gate_wait_cap published a ~36s book as LKGS-degraded."""
+    from app import data_access
+    from resilience import get_circuit_breaker, get_lkgs_manager
+    import data.news as news_mod
+    import data.sectors as sectors_mod
+    import data.nse as nse_mod
+
+    monkeypatch.chdir(tmp_path)
+    prior = SimpleNamespace(
+        levels=SimpleNamespace(spot=25900.0),
+        source="dhan",
+        is_degraded=False,
+        symbol="BANKNIFTY",
+    )
+    _publish(tmp_path, "BANKNIFTY", datetime.now(timezone.utc) - timedelta(seconds=36))
+    # rewrite with our typed prior so assertions are exact
+    path = tmp_path / "data" / "journal" / "latest_snap_BANKNIFTY.pkl"
+    with open(path, "wb") as fh:
+        pickle.dump({"data": prior, "fetched_at": datetime.now(timezone.utc) - timedelta(seconds=36)}, fh)
+
+    monkeypatch.setattr(news_mod, "fetch_news", lambda *a, **k: None)
+    monkeypatch.setattr(sectors_mod, "fetch_sector_snap", lambda *a, **k: None)
+    monkeypatch.setattr(nse_mod, "fetch_india_vix", lambda *a, **k: None)
+    failed: cf.Future = cf.Future()
+    failed.set_exception(dhan_live.DhanChainYield("gate_wait_cap_9.3s"))
+    monkeypatch.setattr(data_access, "_submit_chain_once", lambda *a, **k: failed)
+    monkeypatch.setattr(data_access, "_owner_published_book", lambda *a, **k: None)
+    degraded = SimpleNamespace(levels=SimpleNamespace(spot=25900.0), is_degraded=True)
+    monkeypatch.setattr(
+        get_lkgs_manager(),
+        "get_degraded_snapshot",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("LKGS must not run")),
+    )
+    cb = get_circuit_breaker("BANKNIFTY")
+    before = cb.consecutive_failures
+    got = data_access.load_dashboard(symbol="BANKNIFTY", window="current_week")
+    assert float(got.levels.spot) == 25900.0
+    assert got.is_degraded is False
+    assert getattr(got, "status", "OK") == "OK"
+    assert cb.consecutive_failures == before
+
+
+def test_hard_chain_timeout_still_serves_degraded_lkgs(monkeypatch):
+    from app import data_access
+    from resilience import get_circuit_breaker, get_lkgs_manager
+    import data.news as news_mod
+    import data.sectors as sectors_mod
+    import data.nse as nse_mod
+
+    monkeypatch.setattr(news_mod, "fetch_news", lambda *a, **k: None)
+    monkeypatch.setattr(sectors_mod, "fetch_sector_snap", lambda *a, **k: None)
+    monkeypatch.setattr(nse_mod, "fetch_india_vix", lambda *a, **k: None)
+    failed: cf.Future = cf.Future()
+    failed.set_exception(TimeoutError("chain hung"))
+    monkeypatch.setattr(data_access, "_submit_chain_once", lambda *a, **k: failed)
+    monkeypatch.setattr(data_access, "_owner_published_book", lambda *a, **k: None)
+    monkeypatch.setattr(data_access, "_local_prior_book", lambda *a, **k: None)
+    degraded = SimpleNamespace(levels=SimpleNamespace(spot=1.0), is_degraded=True)
+    monkeypatch.setattr(
+        get_lkgs_manager(),
+        "get_degraded_snapshot",
+        lambda *a, **k: (degraded, True, 40.0, "timeout"),
+    )
+    monkeypatch.setattr(data_access, "apply_derivative_freeze", lambda d, force_freeze=False: d)
+    cb = get_circuit_breaker("NIFTY")
+    before = cb.consecutive_failures
+    got = data_access.load_dashboard(symbol="NIFTY", window="current_week")
+    assert got is degraded
+    assert cb.consecutive_failures == before + 1
+
+
 # ── Single-flight chain fetch ─────────────────────────────────────────────────────────────────
 
 def test_timed_out_chain_fetch_is_joined_not_requeued(monkeypatch):
