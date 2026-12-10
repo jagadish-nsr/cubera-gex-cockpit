@@ -43,6 +43,8 @@
     pendingAlertBellTime: 0,
     pendingTwinTempleBell: false,
     pendingTwinTempleBellTime: 0,
+    pendingStrikeSrWhistle: false,
+    pendingStrikeSrWhistleTime: 0,
     wallChaseNotifySeen: {},
     wallChaseNotifyLastPoll: 0,
     seenSentinelSignals: {},
@@ -848,6 +850,14 @@
       state.pendingTwinTempleBell = false;
       playTwinTempleBell();
     }
+    if (state.pendingStrikeSrWhistle && (Date.now() - state.pendingStrikeSrWhistleTime < 30000)) {
+      state.pendingStrikeSrWhistle = false;
+      // Stamp cooldown only when audio actually starts (Bugbot: suspended miss
+      // was burning the shared 3-min alert window with no sound).
+      if (playStrikeSrWhistle()) {
+        state.lastAlertSoundTime = Date.now();
+      }
+    }
   }
 
   function handleFirstInteractionUnlock() {
@@ -1042,19 +1052,23 @@
   /**
    * Strike S/R recommendation whistle — short rising peep then held chirp.
    * Distinct from temple bells (tape / wall-chase) and blast siren.
+   * Returns true only when oscillators are started (not when queued pending).
    */
   function playStrikeSrWhistle(force = false) {
-    if (!force && !(state.soundEnabled && state.alertBellEnabled)) return;
+    if (!force && !(state.soundEnabled && state.alertBellEnabled)) return false;
     try {
       const ctx = initAudioContext();
-      if (!ctx) return;
+      if (!ctx) return false;
       if (ctx.state === "suspended") {
         if (force) {
           ctx.resume().then(() => playStrikeSrWhistle(true)).catch(() => { });
         } else {
+          // Mirror temple-bell: queue until first gesture unlocks AudioContext.
+          state.pendingStrikeSrWhistle = true;
+          state.pendingStrikeSrWhistleTime = Date.now();
           ctx.resume().catch(() => { });
         }
-        return;
+        return false;
       }
       const t0 = ctx.currentTime;
       const master = ctx.createGain();
@@ -1097,8 +1111,10 @@
       osc.stop(t0 + 1.0);
       lfo.stop(t0 + 1.0);
       air.stop(t0 + 1.0);
+      return true;
     } catch (e) {
       console.warn("Error synthesizing Strike S/R whistle:", e);
+      return false;
     }
   }
 
@@ -4924,8 +4940,11 @@
         && isStrikeSrRecommendationAlert(a)
         && (now - (state.lastAlertSoundTime || 0)) >= ALERT_BELL_COOLDOWN_MS
       ) {
-        playStrikeSrWhistle();
-        state.lastAlertSoundTime = now;
+        // Only burn the shared cooldown when the whistle actually starts.
+        // A suspended AudioContext queues pendingStrikeSrWhistle instead.
+        if (playStrikeSrWhistle()) {
+          state.lastAlertSoundTime = now;
+        }
         whistled = true;
       }
     }

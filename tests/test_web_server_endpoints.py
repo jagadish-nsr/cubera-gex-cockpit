@@ -774,6 +774,10 @@ def test_sentinel_signals_endpoint_and_alert_audio_controls():
     assert "playIndiaTempleBell" in js
     assert "playStrikeSrWhistle" in js
     assert "testStrikeSrWhistle" in js
+    # Bugbot: suspended AudioContext must queue, not burn ALERT_BELL_COOLDOWN_MS silent.
+    assert "pendingStrikeSrWhistle" in js
+    assert "pendingStrikeSrWhistleTime" in js
+    assert "if (playStrikeSrWhistle())" in js
     assert "isStrikeSrRecommendationAlert" in js
     assert "pollWallChaseWatch" in js
     assert "processWallChaseWatches" in js

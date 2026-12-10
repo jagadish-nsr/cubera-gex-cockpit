@@ -37,6 +37,9 @@ def _iso_go_dbs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "is_market_open", lambda *a, **k: True)
     # The 15:30 entry cutoff reads the wall clock; keep these runs clock-independent.
     monkeypatch.setattr(web_server, "_GO_AUTO_STAGE_LAST_ENTRY_MIN", 24 * 60)
+    # Lunch auto-stage is a live clock gate; default off so CI in 11:00–13:30 IST
+    # does not skip FIREs that expect auto_staged.
+    monkeypatch.setattr(web_server, "_go_lunch_chop_now", lambda: False)
     monkeypatch.setattr(
         "sentinel.engine.efficiency.is_signal_type_suspended",
         lambda *a, **k: False,
@@ -1180,8 +1183,22 @@ def test_auto_stage_skips_during_lunch_chop(monkeypatch):
     """9-Dec: VOL_DISPERSION FIREs at 11:34/11:35 timed out — do not auto-paper lunch chop."""
     monkeypatch.setattr("analytics.go_desk.opening_auto_fire_blocked", lambda now=None: False)
     monkeypatch.setattr("analytics.go_desk.chain_book_is_nse_scrape", lambda sym: False)
+    monkeypatch.setattr(web_server, "_go_lunch_chop_now", lambda: True)
     d = _fire_decision().to_dict()
-    d["soft_flags"] = list(d.get("soft_flags") or []) + ["lunch_chop"]
+    # No soft_flags: clock alone must block (structure/writer never set lunch_chop).
+    out = web_server._go_auto_stage_fire_decide(d)
+    assert out["status"] == "skipped"
+    assert out["detail"] == "lunch_chop"
+
+
+@pytest.mark.parametrize("mode", ["structure", "writer"])
+def test_auto_stage_skips_lunch_chop_for_structure_and_writer(monkeypatch, mode):
+    """Bugbot v5.3.219: lunch gate must not depend on directional soft_flags."""
+    monkeypatch.setattr("analytics.go_desk.opening_auto_fire_blocked", lambda now=None: False)
+    monkeypatch.setattr("analytics.go_desk.chain_book_is_nse_scrape", lambda sym: False)
+    monkeypatch.setattr(web_server, "_go_lunch_chop_now", lambda: True)
+    d = _fire_decision(mode).to_dict()
+    assert "lunch_chop" not in (d.get("soft_flags") or [])
     out = web_server._go_auto_stage_fire_decide(d)
     assert out["status"] == "skipped"
     assert out["detail"] == "lunch_chop"
