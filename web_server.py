@@ -6080,8 +6080,15 @@ def _go_auto_stage_fire_decide(decision: dict) -> dict | None:
     # still confirm, but the desk does not stage into it.
     if "opening_no_book" in soft:
         return {"status": "skipped", "detail": "opening_no_book"}
-    # Lunch chop soft flag: human may still confirm; desk does not auto-paper into
-    # the 11:00–13:30 window (9-Dec: two VOL_DISPERSION stages timed out there).
+    # Lunch chop: live clock for every mode (directional soft-flag alone missed
+    # structure/writer — Bugbot on v5.3.219). Soft flag kept as belt-and-suspenders.
+    # Human may still confirm; desk does not auto-paper 11:00–13:30 IST.
+    try:
+        if _go_lunch_chop_now():
+            return {"status": "skipped", "detail": "lunch_chop"}
+    except Exception as exc:
+        log.warning("go lunch chop check failed closed: %s", exc)
+        return {"status": "skipped", "detail": "lunch_chop"}
     if "lunch_chop" in soft:
         return {"status": "skipped", "detail": "lunch_chop"}
     # NSE scrape book: usable map, not the primary feed — do not auto-paper on it.
