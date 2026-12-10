@@ -3,14 +3,14 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
+Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 1, VERIFIED 20
 
 ## REGRESSION
 
 ### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
 
 - Workflow: topology; category: latency
-- Seen 6 time(s), first 2026-11-26, last 2026-12-08
+- Seen 7 time(s), first 2026-11-26, last 2026-12-09
 - Fingerprint: `aedfdabb73cc79db`
 - Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
 - Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
@@ -52,7 +52,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 ### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
 
 - Workflow: order_flow; category: reliability
-- Seen 7 time(s), first 2026-11-26, last 2026-12-08
+- Seen 8 time(s), first 2026-11-26, last 2026-12-09
 - Fingerprint: `89562c25104b18c5`
 - Root cause: On 7 Dec, prod v5.3.204 logged tick_age 0-1s, trailing_gap 1-2m, and internal_gap 2m, then scheduled a SENSEX-FUT resync 38 times. A live tip was reset for a 2-minute hole inside the window. The tape still reached 15:30.
 - Fix plan: When ticks are fresh, the aggregator is live, and the trailing gap is under 8 minutes, an internal hole under 8 minutes does not schedule a resync. Silence, a missing aggregator, or a stuck tip still resyncs. This rule is the one in sentinel/feed/live.py on v5.3.207. The new test locks the 7 Dec numbers.
@@ -66,7 +66,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 ### CI-0019 [P2] Burst of slow HTTP responses
 
 - Workflow: topology; category: live-PERFORMANCE
-- Seen 6 time(s), first 2026-11-30, last 2026-12-08
+- Seen 7 time(s), first 2026-11-30, last 2026-12-09
 - Fingerprint: `211ae4683a799215`
 - Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
 - Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
@@ -80,7 +80,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 ### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
 
 - Workflow: order_flow; category: live-DATA_TRUTH
-- Seen 2 time(s), first 2026-12-01, last 2026-12-07
+- Seen 3 time(s), first 2026-12-01, last 2026-12-09
 - Fingerprint: `d8bed0f1710f3203`
 - Root cause: on_tick held the non-reentrant feed lock and called _schedule_gap_resync, which takes the same lock. A completed bar whose tip was at least 3 minutes behind froze the ingest thread with no error, so the 1m tape stopped.
 - Fix plan: on_tick records that a resync is needed and calls _schedule_gap_resync only after the lock block exits. The lock stays a plain Lock.
@@ -108,7 +108,7 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 ### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
 
 - Workflow: market_data; category: live-PERFORMANCE
-- Seen 2 time(s), first 2026-12-01, last 2026-12-08
+- Seen 3 time(s), first 2026-12-01, last 2026-12-09
 - Fingerprint: `c29bb666a3fc7b85`
 - Root cause: NIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
 - Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
@@ -248,34 +248,6 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 - Fingerprint: `ed5b41d44d1b751f`
 
 ## PROMOTED
-
-### CI-0040 [P1] A book is coming from the NSE scrape, not Dhan
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-08, last 2026-12-08
-- Fingerprint: `55905837a9acdc5f`
-- Root cause: On 8 Dec, prod v5.3.212 logged 152 NIFTY egress.nse_fallback events from 09:17 to 15:39, every one HTTP 429, and 64 readiness minutes stayed ready in mode BOOK_NSE_SCRAPE. Bank Nifty and Sensex stayed on Dhan. fetch_chain records a 429 and, when that is the only expiry, raises immediately. _fetch_live_chain then scrapes NSE. The gate has already backed the next slot off. The scrape is a different book and readiness stays ready.
-- Fix plan: In data/dhan_live.py fetch_chain, when every expiry miss is HTTP 429, retry those expiries once. The rate gate has already moved the next slot. If the retry returns rows, return that Dhan book. If it is 429 again, raise DhanRateLimit. A non-429 failure is not retried. In app/data_access.py::_fetch_live_chain, re-raise DhanRateLimit for Nifty, Bank Nifty, and Sensex with no NSE scrape and no extra Sensex retry. A missing token or any other Dhan failure still falls back to NSE for Nifty and Bank Nifty. Sensex still never scrapes NSE. Do not change the rate-gate interval, lot sizes, or the GEX sign.
-- Test plan: tests/test_dhan_live.py: test_fetch_chain_retries_one_http_429 (one 429 then a book, two posts); test_fetch_chain_second_429_is_a_rate_limit (two 429s raise DhanRateLimit); test_fetch_chain_does_not_retry_a_non_429 (HTTP 500 is one post and a plain RuntimeError); test_nifty_rate_limit_does_not_scrape_nse; test_nifty_other_dhan_miss_still_uses_nse; test_sensex_rate_limit_is_not_retried_outside_fetch_chain.
-- Target files: `app/data_access.py`, `data/dhan_live.py`, `tests/test_dhan_live.py`
-- Success metric: NIFTY egress.nse_fallback events caused by HTTP 429 in one session (baseline 152, expect down, min sample 1)
-- Plan hash: `fb37effd82be`
-- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
-
-### CI-0038 [P2] /api/liquidation logged 207 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 1 time(s), first 2026-12-08, last 2026-12-08
-- Fingerprint: `35ac120018057942`
-- Root cause: get_liquidation_map runs sync load_liquidation_map on the asyncio event loop with no TTL or single-flight, so every ~20s cockpit poll re-parses the local SPAN file and reloads the futures tape. Under concurrent cockpit traffic that work routinely exceeds the 1s http.slow threshold; E1 shows 207 slows for /api/liquidation against the topology limit of 200.
-- Fix plan: Mirror CI-0004 in web_server.py get_liquidation_map only: per-symbol TTL cache (~3–5s) plus single-flight lock, and await asyncio.to_thread(load_liquidation_map, sym) so SPAN/parquet I/O leaves the event loop. Keep empty/error payloads fail-loud; do not change map math, lot sizes, or GEX sign.
-- Test plan: Add tests/test_web_server_endpoints.py::test_liquidation_polls_share_one_build: monkeypatch load_liquidation_map to count calls and return a fixed dict; gather three concurrent get_liquidation_map(same symbol) and assert one underlying build and identical payloads; with TTL forced to 0 a fourth call increments the counter. Fails today (3 builds, loop-blocking sync call) and passes after the cache/to_thread change.
-- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
-- Success metric: http.slow count for route /api/liquidation in one session (baseline 207, expect down, min sample 1)
-- Plan hash: `894a098604b1`
-- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
 
 ### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
 
@@ -433,6 +405,20 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 - Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
 
+### CI-0040 [P1] A book is coming from the NSE scrape, not Dhan
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `55905837a9acdc5f`
+- Root cause: On 8 Dec, prod v5.3.212 logged 152 NIFTY egress.nse_fallback events from 09:17 to 15:39, every one HTTP 429, and 64 readiness minutes stayed ready in mode BOOK_NSE_SCRAPE. Bank Nifty and Sensex stayed on Dhan. fetch_chain records a 429 and, when that is the only expiry, raises immediately. _fetch_live_chain then scrapes NSE. The gate has already backed the next slot off. The scrape is a different book and readiness stays ready.
+- Fix plan: In data/dhan_live.py fetch_chain, when every expiry miss is HTTP 429, retry those expiries once. The rate gate has already moved the next slot. If the retry returns rows, return that Dhan book. If it is 429 again, raise DhanRateLimit. A non-429 failure is not retried. In app/data_access.py::_fetch_live_chain, re-raise DhanRateLimit for Nifty, Bank Nifty, and Sensex with no NSE scrape and no extra Sensex retry. A missing token or any other Dhan failure still falls back to NSE for Nifty and Bank Nifty. Sensex still never scrapes NSE. Do not change the rate-gate interval, lot sizes, or the GEX sign.
+- Test plan: tests/test_dhan_live.py: test_fetch_chain_retries_one_http_429 (one 429 then a book, two posts); test_fetch_chain_second_429_is_a_rate_limit (two 429s raise DhanRateLimit); test_fetch_chain_does_not_retry_a_non_429 (HTTP 500 is one post and a plain RuntimeError); test_nifty_rate_limit_does_not_scrape_nse; test_nifty_other_dhan_miss_still_uses_nse; test_sensex_rate_limit_is_not_retried_outside_fetch_chain.
+- Target files: `app/data_access.py`, `data/dhan_live.py`, `tests/test_dhan_live.py`
+- Success metric: NIFTY egress.nse_fallback events caused by HTTP 429 in one session (baseline 152, expect down, min sample 1)
+- Plan hash: `fb37effd82be`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
+
 ### CI-0004 [P2] /api/wall-chase-watch logged 1542 slow responses in one session
 
 - Workflow: topology; category: latency
@@ -544,3 +530,17 @@ Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 3, VERIFIED 18
 - Plan hash: `e3d68af32d4c`
 - Approved by admin at 2026-12-07T21:12:14+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
+
+### CI-0038 [P2] /api/liquidation logged 207 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 1 time(s), first 2026-12-08, last 2026-12-08
+- Fingerprint: `35ac120018057942`
+- Root cause: get_liquidation_map runs sync load_liquidation_map on the asyncio event loop with no TTL or single-flight, so every ~20s cockpit poll re-parses the local SPAN file and reloads the futures tape. Under concurrent cockpit traffic that work routinely exceeds the 1s http.slow threshold; E1 shows 207 slows for /api/liquidation against the topology limit of 200.
+- Fix plan: Mirror CI-0004 in web_server.py get_liquidation_map only: per-symbol TTL cache (~3–5s) plus single-flight lock, and await asyncio.to_thread(load_liquidation_map, sym) so SPAN/parquet I/O leaves the event loop. Keep empty/error payloads fail-loud; do not change map math, lot sizes, or GEX sign.
+- Test plan: Add tests/test_web_server_endpoints.py::test_liquidation_polls_share_one_build: monkeypatch load_liquidation_map to count calls and return a fixed dict; gather three concurrent get_liquidation_map(same symbol) and assert one underlying build and identical payloads; with TTL forced to 0 a fourth call increments the counter. Fails today (3 builds, loop-blocking sync call) and passes after the cache/to_thread change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: http.slow count for route /api/liquidation in one session (baseline 207, expect down, min sample 1)
+- Plan hash: `894a098604b1`
+- Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
