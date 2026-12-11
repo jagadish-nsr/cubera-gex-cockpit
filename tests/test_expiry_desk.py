@@ -136,6 +136,41 @@ def test_sign_flip_without_confirmation_gets_no_grade(desk):
     assert "sustain_grade" not in out
 
 
+def test_confirmed_cross_keeps_grading_after_opposite_flip(desk, tmp_path):
+    """Sensex 10 Dec: first persistence up, then chop flips down — keep grading the break.
+
+    Previously latest raw flip had to match the first break direction; after the
+    opposite flip, confirmed dropped and book.cross froze. Persistence is the
+    cross of record (same as the study FADE path).
+    """
+    import json
+
+    polls = [
+        _Dash(24520, 1000, 100, at(13, 46)),
+        _Dash(24570, 1000, 100, at(13, 47)),
+        _Dash(24580, 700, 120, at(13, 48)),
+        # Opposite raw flip back through K (chop) — must not drop confirmation.
+        _Dash(24530, 750, 110, at(13, 50)),
+        _Dash(24510, 800, 100, at(13, 52)),
+        _Dash(24490, 850, 90, at(14, 10)),
+    ]
+    out = None
+    for dash in polls:
+        out = desk.attach_expiry(
+            "NIFTY", dash, {"is_expiry": True, "score": 58, "state": "COILING"}, dash.fetched_at,
+        )
+    assert out["cross_state"] == "confirmed"
+    assert out["cross_direction"] == "up"
+    assert out["cross_hhmm"] == "13:47"
+    assert out.get("cross_score") is not None
+    assert out.get("cross_elapsed_min") is not None and out["cross_elapsed_min"] >= 20
+    book = json.loads((tmp_path / "NIFTY.json").read_text(encoding="utf-8"))
+    assert book["cross"]["direction"] == "up"
+    assert book["cross"]["cross_hhmm"] == "13:47"
+    assert str(book["cross"]["poll"]).startswith("14:10")
+    assert book["cross"]["elapsed_min"] >= 20
+
+
 def test_cross_falls_back_to_premiums_with_fewer_than_two_spot_prints(desk):
     # Call minus put: +10 then −15 at K. The latest sign change is down, read from premiums.
     points = {

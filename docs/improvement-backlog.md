@@ -3,7 +3,7 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 10, READY_FOR_PROMOTE 5, PLANNED 7, DEFERRED 2, VERIFIED 19
+Status counts: REGRESSION 10, PLANNED 7, DEFERRED 2, PROMOTED 5, VERIFIED 19
 
 ## REGRESSION
 
@@ -147,75 +147,6 @@ Status counts: REGRESSION 10, READY_FOR_PROMOTE 5, PLANNED 7, DEFERRED 2, VERIFI
 - Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
 
-## READY_FOR_PROMOTE
-
-### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
-
-- Workflow: order_flow; category: completeness
-- Seen 3 time(s), first 2026-12-01, last 2026-12-10
-- Fingerprint: `185f236b86f8393f`
-- Root cause: On 10 Dec, SENSEX-FUT finished 315/376 bars (last 15:30). Missing bars were mid-session 2–5 minute skips (61 holes, mostly 12:00–14:00), not a dead tip. Four silence_resync events had tick_age≈0 and trailing_gap=8. tip_owns required internal_gap>=8 before healing a live tip, so every 2–5 minute mid-window hole was ignored until the tip itself lagged 8 minutes. The 7 Dec floor that blocks a 2-minute thrash still stands.
-- Fix plan: In sentinel/feed/live.py, when tip_owns is true, set need_internal from _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES=5 (not the stuck tip size of 8). Keep the 7 Dec rule that a 2-minute hole on a live tip does not resync. Use the existing 600s internal cooldown. Trail stuck at 8 still resyncs. Do not change lot sizes or the GEX sign.
-- Test plan: tests/test_sentinel.py: keep test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole; add test_silence_watchdog_heals_a_five_minute_hole_while_the_tip_is_live (trail=1, internal=5, fresh tick → resync with internal cooldown).
-- Target files: `sentinel/feed/live.py`, `tests/test_sentinel.py`
-- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.838, expect up, min sample 1)
-- Plan hash: `1d744a435a0d`
-- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0036 [P1] SENSEX is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 3 time(s), first 2026-12-03, last 2026-12-10
-- Fingerprint: `8f34d7708fa57a6b`
-- Root cause: On 10 Dec, SENSEX hit LIVE|readiness.lkgs-degraded for one tick at 14:54. Ingest logged gate_wait_cap_10.3s and published a ~37s book as LKGS-degraded. Same soft-skip path as CI-0042/CI-0043. The CI-0036 Sensex Dhan-retry plan already shipped as v5.3.208 and does not cover a gate yield.
-- Fix plan: Same as CI-0042/CI-0043: on DhanChainYield, serve _owner_published_book or _local_prior_book pristine (is_degraded false) when age <= 120s. live_fetcher keeps a fresh non-degraded prior instead of restamping a degraded copy. Exact symbol paths only.
-- Test plan: tests/test_session_start_contract.py::test_gate_yield_serves_local_prior_book_pristine and test_hard_chain_timeout_still_serves_degraded_lkgs cover the shared path for all three indexes.
-- Target files: `app/data_access.py`, `app/live_fetcher.py`, `tests/test_session_start_contract.py`
-- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
-- Plan hash: `94b196782d6c`
-- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.208 at 2026-12-07T21:22:47+05:30
-
-### CI-0042 [P1] NIFTY is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-10, last 2026-12-10
-- Fingerprint: `e682a9f118fa57f0`
-- Root cause: E1 is the session monitor seeing NIFTY briefly published as LIVE|readiness.lkgs-degraded (1 tick, then RESOLVED). In the live path, a Dhan /optionchain gate wait past the 8s cap raises DhanChainYield(gate_wait_cap_…); load_dashboard then falls through to LKGS get_degraded_snapshot when no fresh owner-published book is returned, and live_fetcher publishes that frozen copy. The loop/_persist_pickle also restamps fetched to wall-clock now, so probe age_s can look nearly live (E1 age_s) while the book content is last-known-good. Fail-loud tags mostly work; the defect is turning a brief owner gate yield into a DATA_TRUTH degraded publish instead of keeping the prior fresh live book.
-- Fix plan: Smallest change: in app/live_fetcher.py _loop (owner ingest), when load_dashboard returns is_degraded from a gate-yield/LKGS path and _STORE already holds a non-degraded book for that exact symbol whose fetched age is under CHAIN_STALE_S, keep the prior book—do not overwrite _STORE, do not write snap_meta degraded=true, do not restamp fetched. Emit a non-ok chain event for the yield. Only publish LKGS-degraded when there is no fresh prior live book. Optionally align app/data_access.py so owner DhanChainYield prefers the local prior publish before get_degraded_snapshot. Do not raise the gate limit, do not NSE-fallback on yield/429, do not change lot sizes or the GEX sign model.
-- Test plan: Add a regression (e.g. tests/test_live_fetcher_gate_yield.py or extend tests/test_session_start_contract.py) that seeds a fresh non-degraded NIFTY publish in the fetcher store, monkeypatches load_dashboard/dhan fetch to return/raise the gate_wait_cap yield→LKGS degraded path, runs one owner cycle, and asserts store/snap_meta stay degraded=false with fetched equal to the prior content time (not restamped to now). This fails today because the degraded LKGS copy is published and fetched is restamped. Second case: empty or older-than-CHAIN_STALE_S prior book still publishes is_degraded=True (fail loud). Existing tests test_chain_gate_yields_instead_of_waiting_past_the_cap and test_yield_serves_owner_book_without_tripping_the_breaker must stay green. Use exact symbol equality for NIFTY (never substring).
-- Target files: `app/data_access.py`, `app/live_fetcher.py`, `tests/test_session_start_contract.py`
-- Success metric: NIFTY LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
-- Plan hash: `508710fb012d`
-- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
-
-### CI-0043 [P1] BANKNIFTY is serving a last-known-good book
-
-- Workflow: market_data; category: live-DATA_TRUTH
-- Seen 1 time(s), first 2026-12-10, last 2026-12-10
-- Fingerprint: `ee7021b5534154c8`
-- Root cause: E1 is a real brief BANKNIFTY LKGS publish at 15:36:06 IST, not a false monitor tick. Prod ingest hit the 8s low-priority Dhan chain gate cap (DhanChainYield gate_wait_cap_9.3s), then load_dashboard treated that soft skip like a feed miss: _owner_published_book returned None on the owner self-yield path, so the except fell through to lkgs.get_degraded_snapshot + derivative freeze and republished the prior ~36s book as degraded (circuit stayed CLOSED). Fail-loud readiness/monitor behaved correctly on that tagged book; the defect is Yield fallthrough marking an intentional soft skip as DATA_TRUTH LKGS.
-- Fix plan: In app/data_access.py load_dashboard Yield branch only: after _owner_published_book misses, serve the local prior book (LKGS get or data/journal/latest_snap_{SYMBOL}.pkl) when age <= _OWNER_BOOK_MAX_AGE_S, returning it pristine (is_degraded false, no apply_derivative_freeze, breaker untouched). If no fresh prior book exists, keep today's degraded/disk/raise path. Do not scrape NSE on Yield, do not raise the 8s cap, do not retry like SENSEX CI-0036, exact-symbol paths only.
-- Test plan: Extend tests/test_session_start_contract.py next to test_yield_serves_owner_book_without_tripping_the_breaker: monkeypatch chain submit to raise DhanChainYield('gate_wait_cap_9.3s'), _owner_published_book to None, seed a fresh non-degraded BANKNIFTY prior book in LKGS/local pickle within 120s; assert load_dashboard returns is_degraded is False, breaker failures unchanged, and get_degraded_snapshot/freeze are not applied. Assert a hard non-Yield TimeoutError still returns degraded LKGS. Test must FAIL before the pristine Yield fallback and PASS after. Keep exact symbol BANKNIFTY (no substring checks).
-- Target files: `app/data_access.py`, `tests/test_session_start_contract.py`
-- Success metric: BANKNIFTY LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
-- Plan hash: `8f14a2c7d6e8`
-- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
-
-### CI-0041 [P2] Cannot verify which tree serves :8640
-
-- Workflow: topology; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-10, last 2026-12-10
-- Fingerprint: `59c7807135d1bc62`
-- Root cause: The live topology check for which tree serves :8640 depends only on an external lsof LISTEN probe. E1 shows that probe hit TimeoutExpired after 8 seconds, so the monitor raised LIVE|topology.unverified even though this was a probe failure (one tick, later RESOLVED), not proof of split-brain. There is no self-reported serve identity on /api/health to fall back to when lsof stalls.
-- Fix plan: In web_server.py /api/health, add a repo_root field set from Path(__file__).resolve().parent (the checkout that loaded the serve process, not getcwd). In scripts/run_ci_monitor.py, before run_tick/run_loop, wrap session_monitor.probe_listener_cwd so it first GETs http://127.0.0.1:<port>/api/health and, when repo_root is present, returns {pids:[], cwds:[repo_root], error:None}; only if that is missing does it call the original lsof probe. Do not edit app/ci_agent/.
-- Test plan: Add tests/test_ci_monitor_topology_probe.py: (1) health payload includes repo_root equal to the serve checkout path; (2) with the run_ci_monitor wrapper installed, monkeypatch the original lsof probe to raise TimeoutExpired and stub /api/health with a known repo_root — the wrapped probe must return that cwd with error None (fails today because only lsof is used; passes after the wrap + health field).
-- Target files: `scripts/run_ci_monitor.py`, `web_server.py`
-- Success metric: LIVE|topology.unverified live-incident ticks per session (baseline 1, expect down, min sample 1)
-- Plan hash: `795602638e74`
-- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
-
 ## PLANNED
 
 ### CI-0030 [P0] Readiness is false during the session
@@ -315,6 +246,78 @@ Status counts: REGRESSION 10, READY_FOR_PROMOTE 5, PLANNED 7, DEFERRED 2, VERIFI
 - Workflow: topology; category: latency
 - Seen 4 time(s), first 2026-11-26, last 2026-12-08
 - Fingerprint: `ed5b41d44d1b751f`
+
+## PROMOTED
+
+### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
+
+- Workflow: order_flow; category: completeness
+- Seen 3 time(s), first 2026-12-01, last 2026-12-10
+- Fingerprint: `185f236b86f8393f`
+- Root cause: On 10 Dec, SENSEX-FUT finished 315/376 bars (last 15:30). Missing bars were mid-session 2–5 minute skips (61 holes, mostly 12:00–14:00), not a dead tip. Four silence_resync events had tick_age≈0 and trailing_gap=8. tip_owns required internal_gap>=8 before healing a live tip, so every 2–5 minute mid-window hole was ignored until the tip itself lagged 8 minutes. The 7 Dec floor that blocks a 2-minute thrash still stands.
+- Fix plan: In sentinel/feed/live.py, when tip_owns is true, set need_internal from _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES=5 (not the stuck tip size of 8). Keep the 7 Dec rule that a 2-minute hole on a live tip does not resync. Use the existing 600s internal cooldown. Trail stuck at 8 still resyncs. Do not change lot sizes or the GEX sign.
+- Test plan: tests/test_sentinel.py: keep test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole; add test_silence_watchdog_heals_a_five_minute_hole_while_the_tip_is_live (trail=1, internal=5, fresh tick → resync with internal cooldown).
+- Target files: `sentinel/feed/live.py`, `tests/test_sentinel.py`
+- Success metric: SENSEX-FUT in-session 1m bars present / expected (baseline 0.838, expect up, min sample 1)
+- Plan hash: `1d744a435a0d`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.223 at 2026-12-11T00:03:39+05:30
+
+### CI-0036 [P1] SENSEX is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 3 time(s), first 2026-12-03, last 2026-12-10
+- Fingerprint: `8f34d7708fa57a6b`
+- Root cause: On 10 Dec, SENSEX hit LIVE|readiness.lkgs-degraded for one tick at 14:54. Ingest logged gate_wait_cap_10.3s and published a ~37s book as LKGS-degraded. Same soft-skip path as CI-0042/CI-0043. The CI-0036 Sensex Dhan-retry plan already shipped as v5.3.208 and does not cover a gate yield.
+- Fix plan: Same as CI-0042/CI-0043: on DhanChainYield, serve _owner_published_book or _local_prior_book pristine (is_degraded false) when age <= 120s. live_fetcher keeps a fresh non-degraded prior instead of restamping a degraded copy. Exact symbol paths only.
+- Test plan: tests/test_session_start_contract.py::test_gate_yield_serves_local_prior_book_pristine and test_hard_chain_timeout_still_serves_degraded_lkgs cover the shared path for all three indexes.
+- Target files: `app/data_access.py`, `app/live_fetcher.py`, `tests/test_session_start_contract.py`
+- Success metric: SENSEX LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
+- Plan hash: `94b196782d6c`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.223 at 2026-12-11T00:03:39+05:30
+
+### CI-0042 [P1] NIFTY is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-10, last 2026-12-10
+- Fingerprint: `e682a9f118fa57f0`
+- Root cause: E1 is the session monitor seeing NIFTY briefly published as LIVE|readiness.lkgs-degraded (1 tick, then RESOLVED). In the live path, a Dhan /optionchain gate wait past the 8s cap raises DhanChainYield(gate_wait_cap_…); load_dashboard then falls through to LKGS get_degraded_snapshot when no fresh owner-published book is returned, and live_fetcher publishes that frozen copy. The loop/_persist_pickle also restamps fetched to wall-clock now, so probe age_s can look nearly live (E1 age_s) while the book content is last-known-good. Fail-loud tags mostly work; the defect is turning a brief owner gate yield into a DATA_TRUTH degraded publish instead of keeping the prior fresh live book.
+- Fix plan: Smallest change: in app/live_fetcher.py _loop (owner ingest), when load_dashboard returns is_degraded from a gate-yield/LKGS path and _STORE already holds a non-degraded book for that exact symbol whose fetched age is under CHAIN_STALE_S, keep the prior book—do not overwrite _STORE, do not write snap_meta degraded=true, do not restamp fetched. Emit a non-ok chain event for the yield. Only publish LKGS-degraded when there is no fresh prior live book. Optionally align app/data_access.py so owner DhanChainYield prefers the local prior publish before get_degraded_snapshot. Do not raise the gate limit, do not NSE-fallback on yield/429, do not change lot sizes or the GEX sign model.
+- Test plan: Add a regression (e.g. tests/test_live_fetcher_gate_yield.py or extend tests/test_session_start_contract.py) that seeds a fresh non-degraded NIFTY publish in the fetcher store, monkeypatches load_dashboard/dhan fetch to return/raise the gate_wait_cap yield→LKGS degraded path, runs one owner cycle, and asserts store/snap_meta stay degraded=false with fetched equal to the prior content time (not restamped to now). This fails today because the degraded LKGS copy is published and fetched is restamped. Second case: empty or older-than-CHAIN_STALE_S prior book still publishes is_degraded=True (fail loud). Existing tests test_chain_gate_yields_instead_of_waiting_past_the_cap and test_yield_serves_owner_book_without_tripping_the_breaker must stay green. Use exact symbol equality for NIFTY (never substring).
+- Target files: `app/data_access.py`, `app/live_fetcher.py`, `tests/test_session_start_contract.py`
+- Success metric: NIFTY LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
+- Plan hash: `508710fb012d`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.223 at 2026-12-11T00:03:39+05:30
+
+### CI-0043 [P1] BANKNIFTY is serving a last-known-good book
+
+- Workflow: market_data; category: live-DATA_TRUTH
+- Seen 1 time(s), first 2026-12-10, last 2026-12-10
+- Fingerprint: `ee7021b5534154c8`
+- Root cause: E1 is a real brief BANKNIFTY LKGS publish at 15:36:06 IST, not a false monitor tick. Prod ingest hit the 8s low-priority Dhan chain gate cap (DhanChainYield gate_wait_cap_9.3s), then load_dashboard treated that soft skip like a feed miss: _owner_published_book returned None on the owner self-yield path, so the except fell through to lkgs.get_degraded_snapshot + derivative freeze and republished the prior ~36s book as degraded (circuit stayed CLOSED). Fail-loud readiness/monitor behaved correctly on that tagged book; the defect is Yield fallthrough marking an intentional soft skip as DATA_TRUTH LKGS.
+- Fix plan: In app/data_access.py load_dashboard Yield branch only: after _owner_published_book misses, serve the local prior book (LKGS get or data/journal/latest_snap_{SYMBOL}.pkl) when age <= _OWNER_BOOK_MAX_AGE_S, returning it pristine (is_degraded false, no apply_derivative_freeze, breaker untouched). If no fresh prior book exists, keep today's degraded/disk/raise path. Do not scrape NSE on Yield, do not raise the 8s cap, do not retry like SENSEX CI-0036, exact-symbol paths only.
+- Test plan: Extend tests/test_session_start_contract.py next to test_yield_serves_owner_book_without_tripping_the_breaker: monkeypatch chain submit to raise DhanChainYield('gate_wait_cap_9.3s'), _owner_published_book to None, seed a fresh non-degraded BANKNIFTY prior book in LKGS/local pickle within 120s; assert load_dashboard returns is_degraded is False, breaker failures unchanged, and get_degraded_snapshot/freeze are not applied. Assert a hard non-Yield TimeoutError still returns degraded LKGS. Test must FAIL before the pristine Yield fallback and PASS after. Keep exact symbol BANKNIFTY (no substring checks).
+- Target files: `app/data_access.py`, `tests/test_session_start_contract.py`
+- Success metric: BANKNIFTY LIVE|readiness.lkgs-degraded tick_count per session (baseline 1, expect down, min sample 1)
+- Plan hash: `8f14a2c7d6e8`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.223 at 2026-12-11T00:03:39+05:30
+
+### CI-0041 [P2] Cannot verify which tree serves :8640
+
+- Workflow: topology; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-10, last 2026-12-10
+- Fingerprint: `59c7807135d1bc62`
+- Root cause: The live topology check for which tree serves :8640 depends only on an external lsof LISTEN probe. E1 shows that probe hit TimeoutExpired after 8 seconds, so the monitor raised LIVE|topology.unverified even though this was a probe failure (one tick, later RESOLVED), not proof of split-brain. There is no self-reported serve identity on /api/health to fall back to when lsof stalls.
+- Fix plan: In web_server.py /api/health, add a repo_root field set from Path(__file__).resolve().parent (the checkout that loaded the serve process, not getcwd). In scripts/run_ci_monitor.py, before run_tick/run_loop, wrap session_monitor.probe_listener_cwd so it first GETs http://127.0.0.1:<port>/api/health and, when repo_root is present, returns {pids:[], cwds:[repo_root], error:None}; only if that is missing does it call the original lsof probe. Do not edit app/ci_agent/.
+- Test plan: Add tests/test_ci_monitor_topology_probe.py: (1) health payload includes repo_root equal to the serve checkout path; (2) with the run_ci_monitor wrapper installed, monkeypatch the original lsof probe to raise TimeoutExpired and stub /api/health with a known repo_root — the wrapped probe must return that cwd with error None (fails today because only lsof is used; passes after the wrap + health field).
+- Target files: `scripts/run_ci_monitor.py`, `web_server.py`
+- Success metric: LIVE|topology.unverified live-incident ticks per session (baseline 1, expect down, min sample 1)
+- Plan hash: `795602638e74`
+- Approved by admin at 2026-12-10T23:45:55+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.223 at 2026-12-11T00:03:39+05:30
 
 ## VERIFIED
 
