@@ -29,12 +29,32 @@ PRELUDE = r"""
 const __NOW = Date.parse("%(now)s");
 Date.now = () => __NOW;
 function __mkEl(id) {
-  return {
+  const el = {
     id, textContent: "", innerHTML: "", hidden: false, className: "", dataset: {},
-    style: {}, classList: { add() {}, remove() {}, toggle() {} },
+    style: {},
     querySelector() { return null; }, querySelectorAll() { return []; },
-    addEventListener() {}, setAttribute() {}, getAttribute() { return null; },
+    addEventListener() {},
+    setAttribute(k, v) { el._attrs = el._attrs || {}; el._attrs[k] = String(v); },
+    getAttribute(k) { return (el._attrs || {})[k] || null; },
+    removeAttribute(k) { if (el._attrs) delete el._attrs[k]; },
   };
+  el.classList = {
+    add(c) {
+      const parts = String(el.className || "").split(/\s+/).filter(Boolean);
+      if (!parts.includes(c)) parts.push(c);
+      el.className = parts.join(" ");
+    },
+    remove(c) {
+      el.className = String(el.className || "").split(/\s+/).filter((x) => x && x !== c).join(" ");
+    },
+    toggle(c, force) {
+      const has = String(el.className || "").split(/\s+/).includes(c);
+      if (force === true || (!has && force !== false)) el.classList.add(c);
+      else el.classList.remove(c);
+    },
+    contains(c) { return String(el.className || "").split(/\s+/).includes(c); },
+  };
+  return el;
 }
 const __els = {};
 var document = {
@@ -46,6 +66,8 @@ var document = {
 var window = { confirm() { return false; } };
 var location = { hash: "" };
 var localStorage = { getItem() { return null; }, setItem() {} };
+var setTimeout = function () { return 0; };
+var clearTimeout = function () {};
 """ % {"now": NOW_ISO}
 
 EXPORT = """
@@ -53,6 +75,8 @@ EXPORT = """
     state, parseAlertTime, mergeHomeAlertRows, collectHomeAlertSnapshot,
     applySessionBoundary, goTargetsLine, fmtPct, pickStrikeSr,
     paintSessionMap, paintSentinel, paintExpiry, paintHomeIntel, paintCommentary,
+    maybeWatchAlertSound, processWallChaseSounds, processSentinelSounds,
+    setAudioEnabled, ALERT_BELL_COOLDOWN_MS, ALERT_FLASH_MS, flashCard,
   };
 })();
 """
@@ -291,3 +315,56 @@ def test_expiry_desk_uses_pro_card_shells():
     assert out["blast"] == "flex"
     assert "ARMED UP" in out["study"]
     assert "Call ₹55.0" in out["prem"]
+
+
+def test_watch_alert_sound_only_on_watch_entry():
+    out = run_js("""
+      L.setAudioEnabled(true);
+      L.state.lastAlertSoundTime = 0;
+      // Seed stance so the next CALL WATCH is a true rising edge.
+      out.first = L.maybeWatchAlertSound("NIFTY", { stance: "STAY OUT" });
+      out.enter = L.maybeWatchAlertSound("NIFTY", { stance: "CALL WATCH" });
+      out.again = L.maybeWatchAlertSound("NIFTY", { stance: "CALL WATCH" });
+      out.exit = L.maybeWatchAlertSound("NIFTY", { stance: "STAY OUT" });
+    """)
+    assert out["first"] is False
+    assert out["enter"] is True
+    assert out["again"] is False  # same WATCH, no re-ring
+    assert out["exit"] is False   # leaving WATCH is silent
+
+
+def test_wall_chase_sound_rising_edge():
+    out = run_js("""
+      L.setAudioEnabled(true);
+      L.state.lastAlertSoundTime = 0;
+      out.a = L.processWallChaseSounds([
+        { symbol: "NIFTY", notify: true, side: "CALL", stance: "CALL WATCH", n_events: 3 }
+      ]);
+      out.b = L.processWallChaseSounds([
+        { symbol: "NIFTY", notify: true, side: "CALL", stance: "CALL WATCH", n_events: 4 }
+      ]);
+      out.c = L.processWallChaseSounds([
+        { symbol: "NIFTY", notify: false, side: "CALL", stance: "STAY OUT" }
+      ]);
+    """)
+    assert out["a"] is True
+    assert out["b"] is False  # same fingerprint
+
+
+def test_alert_flash_marks_card_for_10s():
+    out = run_js("""
+      L.setAudioEnabled(true);
+      L.state.lastAlertSoundTime = 0;
+      L.maybeWatchAlertSound("NIFTY", { stance: "STAY OUT" });
+      L.maybeWatchAlertSound("NIFTY", { stance: "CALL WATCH" });
+      const tape = document.getElementById("NIFTY-alert-tape");
+      const home = document.getElementById("home-alert-log-card");
+      out.tapeFlash = !!(tape && tape.className.indexOf("lite-alert-flash") >= 0);
+      out.homeFlash = !!(home && home.className.indexOf("lite-alert-flash") >= 0);
+      out.until = Number(L.state.flashUntil["NIFTY-alert-tape"] || 0);
+      out.ms = L.ALERT_FLASH_MS;
+    """)
+    assert out["tapeFlash"] is True
+    assert out["homeFlash"] is True
+    assert out["ms"] == 10000
+    assert out["until"] > 0

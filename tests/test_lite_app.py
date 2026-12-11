@@ -44,6 +44,7 @@ def test_lite_static_assets_exist_and_contract():
     assert 'id="home-heavyweight-table"' in html
     assert 'id="home-news-feed"' in html
     assert 'id="lite-dhan-token-input"' in html
+    assert 'id="lite-audio-toggle"' in html
     assert "Documentation" in html
 
     js = LITE_JS.read_text(encoding="utf-8")
@@ -67,6 +68,10 @@ def test_lite_static_assets_exist_and_contract():
     assert "/api/options-analytics" not in js  # analytics cards removed from index tabs
     assert "paintPreMarket" in js
     assert "paintCommentary" in js
+    assert "cubera_audio_muted" in js
+    assert "maybeWatchAlertSound" in js
+    assert "processWallChaseSounds" in js
+    assert "playIndiaTempleBell" in js
     assert "paintRecommendations" in js
     assert "paintOptionsAnalytics" not in js
     assert "Weights unavailable on this read" in js  # no invented ignition weights

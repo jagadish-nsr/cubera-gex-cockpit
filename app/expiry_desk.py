@@ -357,18 +357,44 @@ def _cross(points: dict, k: float, *, symbol: str | None = None,
 
 def _cross_state(points: dict, k: float, *, step: float | None = None,
                  symbol: str | None = None, since: datetime | None = None) -> dict:
-    """A sign flip is not a cross until the study's persistence break fires (margin × 45 s).
-    Grade only on a confirmed cross in the same direction."""
+    """Confirm from the study persistence break; keep grading that break after chop.
+
+    A raw sign flip is only an unconfirmed hint. Once ``persistence_cross`` fires,
+    that break (time + direction) is the cross of record for the rest of the
+    session — matching ``hero_verdict_at`` / FADE on a failed first break.
+
+    Sensex 10 Dec: first persistence was up ~13:46; later flips went down while
+    chop hugged K. Requiring latest flip == first break dropped ``confirmed``,
+    froze ``book.cross`` at 13:54, and left afternoon ``cross_score`` blank even
+    though desk points kept writing through 15:40.
+    """
     from app.blast_study import persistence_cross, series_from_points, study_margin_pts
 
-    cross = _cross(points, k, symbol=symbol, since=since)
-    if cross.get("state") != "crossed":
-        return {**cross, "confirmed": False}
     frame = series_from_points(points, k)
     margin = study_margin_pts(step)
     brk = persistence_cross(frame, margin=margin) if frame is not None else None
-    confirmed = bool(brk) and brk["direction"] == cross["direction"]
-    return {**cross, "confirmed": confirmed}
+    if brk:
+        # Grade window starts when the break first cleared the margin (arm start),
+        # not when the 45s dwell completed.
+        hhmm = str(brk.get("time_ist") or "")
+        try:
+            arm_start = float(brk.get("mins"))
+            match = frame.loc[(frame["mins"] - arm_start).abs() < 1e-6]
+            if len(match):
+                hhmm = str(match.iloc[0]["time_ist"])
+        except (TypeError, ValueError, KeyError):
+            pass
+        return {
+            "state": "crossed",
+            "confirmed": True,
+            "basis": "persistence",
+            "hhmm": hhmm[:8] if len(hhmm) >= 5 else hhmm,
+            "direction": brk["direction"],
+        }
+    cross = _cross(points, k, symbol=symbol, since=since)
+    if cross.get("state") != "crossed":
+        return {**cross, "confirmed": False}
+    return {**cross, "confirmed": False}
 
 
 def _grade_cross(points: dict, cross: dict, k: float, oi_strikes, step: float) -> dict | None:

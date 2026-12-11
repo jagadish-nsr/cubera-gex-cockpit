@@ -1080,3 +1080,57 @@
   width: 100%;
   font-size: 0.72rem;
 }
+
+#lite-audio-toggle.is-muted {
+  opacity: 0.72;
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+/* Alert trigger: blink the responsible card for 10s */
+@keyframes lite-alert-card-blink {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0);
+    border-color: var(--line);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.55), 0 0 22px rgba(56, 189, 248, 0.35);
+    border-color: var(--spark);
+  }
+}
+@keyframes lite-alert-card-blink-stop {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0);
+    border-color: var(--line);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.55), 0 0 22px rgba(239, 68, 68, 0.35);
+    border-color: var(--stop);
+  }
+}
+@keyframes lite-alert-card-blink-go {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0);
+    border-color: var(--line);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.55), 0 0 22px rgba(34, 197, 94, 0.35);
+    border-color: var(--go);
+  }
+}
+
+.lite-body .lite-alert-flash {
+  animation: lite-alert-card-blink 0.7s ease-in-out 14; /* ~10s */
+  position: relative;
+  z-index: 2;
+}
+
+.lite-body .lite-alert-flash[data-flash-kind="wall-chase"],
+.lite-body .lite-alert-flash.alert-tape-stop {
+  animation-name: lite-alert-card-blink-stop;
+}
+
+.lite-body .lite-alert-flash[data-flash-kind="sentinel"],
+.lite-body .lite-alert-flash.alert-tape-go {
+  animation-name: lite-alert-card-blink-go;
+}

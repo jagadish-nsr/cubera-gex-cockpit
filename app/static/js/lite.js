@@ -17,6 +17,24 @@
     lastGo: {},
     timers: {},
     theme: document.documentElement.getAttribute("data-theme") || "dark",
+    /** Same mute key as Pro so Lite/Pro share the Audio ON/MUTE preference. */
+    soundEnabled: (function () { try { return localStorage.getItem("cubera_audio_muted") !== "true"; } catch (e) { return true; } })(),
+    audioCtx: null,
+    pendingAlertBell: false,
+    pendingAlertBellTime: 0,
+    pendingTwinTempleBell: false,
+    pendingTwinTempleBellTime: 0,
+    lastAlertSoundTime: 0,
+    lastAlertStanceSound: {},
+    wallChaseNotifySeen: {},
+    wallChaseNotifyBellAt: {},
+    wallChaseNotifyOffSince: {},
+    seenSentinelSignals: {},
+    sentinelInitialized: {},
+    lastSentinelSoundTime: 0,
+    lastSentinelSoundEventId: null,
+    /** elementId -> Date.now() deadline for lite-alert-flash blink */
+    flashUntil: {},
     /** Rolling Home alert log — live APIs are snapshots; this keeps a session history. */
     homeAlertHistory: [],
     /** Next live session open (epoch ms) last reported by /api/status, and whether its log clear ran. */
@@ -28,6 +46,12 @@
     inflight: {},
     lastGoodAt: {},
   };
+
+  const ALERT_BELL_COOLDOWN_MS = 180000; // 3 min shared — same as Pro
+  const WALL_CHASE_BELL_COOLDOWN_MS = 600000; // 10 min per index
+  const WALL_CHASE_OFF_CLEAR_MS = 180000;
+  const SENTINEL_SOUND_MAX_AGE_MS = 90 * 1000;
+  const ALERT_FLASH_MS = 10000;
 
   const HOME_ALERT_MAX = 80;
   const HOME_ALERT_VISIBLE = 10;
@@ -215,7 +239,7 @@
               </div>
             </div>
           </div>
-          <div class="cockpit-orderflow-tape">
+          <div class="cockpit-orderflow-tape" id="${id("sentinel-card")}">
             <div class="cockpit-orderflow-head">
               <span>OrderFlow sentinel tape</span>
               <span class="badge-active">Microstructure</span>
@@ -878,6 +902,415 @@
     }
   }
 
+
+  // -------------------------------------------------------------------------
+  // Alert audio (Pro-parity): temple bell, twin wall-chase bell, sentinel chimes
+  // -------------------------------------------------------------------------
+  function initAudioContext() {
+    if (!state.audioCtx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) state.audioCtx = new AudioCtx();
+    }
+    if (state.audioCtx && state.audioCtx.state === "suspended") {
+      state.audioCtx.resume().catch(() => {});
+    }
+    return state.audioCtx;
+  }
+
+  function flushPendingAlertBells() {
+    if (state.pendingAlertBell && (Date.now() - state.pendingAlertBellTime < 30000)) {
+      state.pendingAlertBell = false;
+      playTraderBellRing();
+    }
+    if (state.pendingTwinTempleBell && (Date.now() - state.pendingTwinTempleBellTime < 30000)) {
+      state.pendingTwinTempleBell = false;
+      playTwinTempleBell();
+    }
+  }
+
+  function handleFirstInteractionUnlock() {
+    const ctx = initAudioContext();
+    if (!ctx) return;
+    ctx.resume().then(() => flushPendingAlertBells()).catch(() => {});
+    if (ctx.state === "running") {
+      ["click", "keydown", "touchstart", "pointerdown"].forEach((evt) => {
+        window.removeEventListener(evt, handleFirstInteractionUnlock, { capture: true });
+      });
+    }
+  }
+
+  function installAudioUnlock() {
+    ["click", "keydown", "touchstart", "pointerdown"].forEach((evt) => {
+      window.addEventListener(evt, handleFirstInteractionUnlock, { capture: true, passive: true });
+    });
+  }
+
+  function isAudioEnabled() {
+    return Boolean(state.soundEnabled);
+  }
+
+  function updateAudioUI() {
+    const btn = document.getElementById("lite-audio-toggle");
+    if (!btn) return;
+    const on = isAudioEnabled();
+    btn.textContent = on ? "Audio: ON" : "Audio: MUTE";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.classList.toggle("is-muted", !on);
+  }
+
+  function setAudioEnabled(enabled) {
+    state.soundEnabled = Boolean(enabled);
+    try { localStorage.setItem("cubera_audio_muted", (!enabled).toString()); } catch (e) { /* ignore */ }
+    updateAudioUI();
+  }
+
+  function toggleAudio() {
+    const next = !isAudioEnabled();
+    setAudioEnabled(next);
+    initAudioContext();
+    if (next) playIndiaTempleBell(1, true);
+    toast(next ? "Audio ON" : "Audio MUTE");
+  }
+
+  /** Indian puja ghanti — same synthesis as Pro (strikes=1 tape, strikes=2 wall-chase). */
+  function playIndiaTempleBell(strikes, force) {
+    if (!force && !state.soundEnabled) return;
+    try {
+      const ctx = initAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "suspended") {
+        if (force) {
+          ctx.resume().then(() => playIndiaTempleBell(strikes, true)).catch(() => {});
+        } else {
+          state.pendingAlertBell = true;
+          state.pendingAlertBellTime = Date.now();
+          if (strikes >= 2) {
+            state.pendingTwinTempleBell = true;
+            state.pendingTwinTempleBellTime = Date.now();
+          }
+          ctx.resume().catch(() => {});
+        }
+        return;
+      }
+      const f0 = 784.0;
+      const partials = [
+        { ratio: 1.00, gain: 0.48, decay: 2.8, type: "sine" },
+        { ratio: 2.01, gain: 0.28, decay: 2.2, type: "sine" },
+        { ratio: 2.76, gain: 0.18, decay: 1.7, type: "sine" },
+        { ratio: 3.42, gain: 0.12, decay: 1.3, type: "triangle" },
+        { ratio: 4.15, gain: 0.08, decay: 1.0, type: "sine" },
+        { ratio: 5.40, gain: 0.05, decay: 0.7, type: "sine" },
+        { ratio: 6.80, gain: 0.03, decay: 0.45, type: "sine" },
+      ];
+      const nStrikes = Math.max(1, Math.min(2, Number(strikes) || 1));
+      const strikeAt = nStrikes >= 2 ? [0.0, 0.28] : [0.0];
+      strikeAt.forEach((at) => {
+        const t0 = ctx.currentTime + at;
+        try {
+          const dur = 0.035;
+          const buf = ctx.createBuffer(1, Math.max(1, Math.floor(ctx.sampleRate * dur)), ctx.sampleRate);
+          const data = buf.getChannelData(0);
+          for (let i = 0; i < data.length; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+          const noise = ctx.createBufferSource();
+          noise.buffer = buf;
+          const bp = ctx.createBiquadFilter();
+          bp.type = "bandpass";
+          bp.frequency.setValueAtTime(2400, t0);
+          bp.Q.setValueAtTime(4.5, t0);
+          const ng = ctx.createGain();
+          ng.gain.setValueAtTime(0.0001, t0);
+          ng.gain.linearRampToValueAtTime(0.35, t0 + 0.002);
+          ng.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.04);
+          noise.connect(bp); bp.connect(ng); ng.connect(ctx.destination);
+          noise.start(t0); noise.stop(t0 + dur + 0.02);
+        } catch (e) { /* noise optional */ }
+        partials.forEach((p) => {
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = p.type || "sine";
+          osc.frequency.setValueAtTime(f0 * p.ratio, t0);
+          osc.frequency.exponentialRampToValueAtTime(f0 * p.ratio * 0.997, t0 + 0.04);
+          g.gain.setValueAtTime(0.0001, t0);
+          g.gain.linearRampToValueAtTime(p.gain, t0 + 0.004);
+          g.gain.exponentialRampToValueAtTime(0.0001, t0 + p.decay);
+          osc.connect(g); g.connect(ctx.destination);
+          osc.start(t0); osc.stop(t0 + p.decay + 0.05);
+        });
+      });
+    } catch (e) { /* ignore synth errors */ }
+  }
+
+  function playTraderBellRing() { playIndiaTempleBell(1, false); }
+  function playTwinTempleBell(force) { playIndiaTempleBell(2, !!force); }
+
+  function playSentinelBullishSound(force) {
+    if (!force && !state.soundEnabled) return;
+    try {
+      const ctx = initAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "suspended") {
+        if (force) ctx.resume().then(() => playSentinelBullishSound(true)).catch(() => {});
+        return;
+      }
+      const now = ctx.currentTime;
+      const masterGain = ctx.createGain();
+      masterGain.gain.setValueAtTime(0.85, now);
+      masterGain.connect(ctx.destination);
+      const notes = [
+        { timeOffset: 0.00, freq: 698.46, gain: 0.22, decay: 0.18, type: "sine" },
+        { timeOffset: 0.00, freq: 1396.91, gain: 0.08, decay: 0.12, type: "sine" },
+        { timeOffset: 0.07, freq: 880.00, gain: 0.25, decay: 0.20, type: "sine" },
+        { timeOffset: 0.14, freq: 1046.50, gain: 0.28, decay: 0.25, type: "sine" },
+        { timeOffset: 0.21, freq: 1396.91, gain: 0.35, decay: 0.65, type: "triangle" },
+        { timeOffset: 0.21, freq: 2093.00, gain: 0.15, decay: 0.50, type: "sine" },
+        { timeOffset: 0.23, freq: 2793.83, gain: 0.08, decay: 0.40, type: "sine" },
+      ];
+      notes.forEach((n) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = n.type || "sine";
+        const t = now + n.timeOffset;
+        osc.frequency.setValueAtTime(n.freq, t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(n.gain, t + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + n.decay);
+        osc.connect(g); g.connect(masterGain);
+        osc.start(t); osc.stop(t + n.decay + 0.05);
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function playSentinelBearishSound(force) {
+    if (!force && !state.soundEnabled) return;
+    try {
+      const ctx = initAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "suspended") {
+        if (force) ctx.resume().then(() => playSentinelBearishSound(true)).catch(() => {});
+        return;
+      }
+      const now = ctx.currentTime;
+      const masterGain = ctx.createGain();
+      masterGain.gain.setValueAtTime(0.90, now);
+      masterGain.connect(ctx.destination);
+      const osc1 = ctx.createOscillator(); const g1 = ctx.createGain();
+      osc1.type = "sawtooth";
+      osc1.frequency.setValueAtTime(659.25, now);
+      osc1.frequency.exponentialRampToValueAtTime(587.33, now + 0.12);
+      g1.gain.setValueAtTime(0.0001, now);
+      g1.gain.linearRampToValueAtTime(0.20, now + 0.003);
+      g1.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+      osc1.connect(g1); g1.connect(masterGain); osc1.start(now); osc1.stop(now + 0.15);
+      const osc1b = ctx.createOscillator(); const g1b = ctx.createGain();
+      osc1b.type = "sine"; osc1b.frequency.setValueAtTime(329.63, now);
+      g1b.gain.setValueAtTime(0.0001, now);
+      g1b.gain.linearRampToValueAtTime(0.18, now + 0.003);
+      g1b.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+      osc1b.connect(g1b); g1b.connect(masterGain); osc1b.start(now); osc1b.stop(now + 0.17);
+      const t2 = now + 0.11;
+      const osc2 = ctx.createOscillator(); const g2 = ctx.createGain();
+      osc2.type = "triangle";
+      osc2.frequency.setValueAtTime(523.25, t2);
+      osc2.frequency.exponentialRampToValueAtTime(440.00, t2 + 0.13);
+      g2.gain.setValueAtTime(0.0001, t2);
+      g2.gain.linearRampToValueAtTime(0.24, t2 + 0.003);
+      g2.gain.exponentialRampToValueAtTime(0.0001, t2 + 0.18);
+      osc2.connect(g2); g2.connect(masterGain); osc2.start(t2); osc2.stop(t2 + 0.20);
+      const t3 = now + 0.20;
+      const osc3 = ctx.createOscillator(); const g3 = ctx.createGain();
+      osc3.type = "triangle";
+      osc3.frequency.setValueAtTime(130.81, t3);
+      osc3.frequency.exponentialRampToValueAtTime(110.00, t3 + 0.40);
+      g3.gain.setValueAtTime(0.0001, t3);
+      g3.gain.linearRampToValueAtTime(0.38, t3 + 0.005);
+      g3.gain.exponentialRampToValueAtTime(0.0001, t3 + 0.60);
+      osc3.connect(g3); g3.connect(masterGain); osc3.start(t3); osc3.stop(t3 + 0.65);
+      const osc3Sub = ctx.createOscillator(); const g3Sub = ctx.createGain();
+      osc3Sub.type = "sine"; osc3Sub.frequency.setValueAtTime(65.41, t3);
+      g3Sub.gain.setValueAtTime(0.0001, t3);
+      g3Sub.gain.linearRampToValueAtTime(0.32, t3 + 0.006);
+      g3Sub.gain.exponentialRampToValueAtTime(0.0001, t3 + 0.50);
+      osc3Sub.connect(g3Sub); g3Sub.connect(masterGain); osc3Sub.start(t3); osc3Sub.stop(t3 + 0.55);
+    } catch (e) { /* ignore */ }
+  }
+
+
+  function flashCard(nodeOrId, kind) {
+    const node = typeof nodeOrId === "string" ? document.getElementById(nodeOrId) : nodeOrId;
+    if (!node) return;
+    const id = node.id || "";
+    const until = Date.now() + ALERT_FLASH_MS;
+    if (id) state.flashUntil[id] = until;
+    node.classList.add("lite-alert-flash");
+    if (kind) node.setAttribute("data-flash-kind", kind);
+    if (node._liteFlashTimer && typeof clearTimeout === "function") clearTimeout(node._liteFlashTimer);
+    if (typeof setTimeout === "function") {
+      node._liteFlashTimer = setTimeout(() => {
+        const still = id && (state.flashUntil[id] || 0) > Date.now();
+        if (still) return;
+        node.classList.remove("lite-alert-flash");
+        node.removeAttribute("data-flash-kind");
+        if (id) delete state.flashUntil[id];
+      }, ALERT_FLASH_MS + 40);
+    }
+  }
+
+  function restoreFlashIfActive(node) {
+    if (!node || !node.id) return;
+    if ((state.flashUntil[node.id] || 0) > Date.now()) {
+      node.classList.add("lite-alert-flash");
+    }
+  }
+
+  function flashWatchAlertCard(sym) {
+    flashCard(`${String(sym).toUpperCase()}-alert-tape`, "watch");
+    flashCard("home-alert-log-card", "watch");
+  }
+
+  function flashWallChaseCard(sym) {
+    flashCard("home-alert-log-card", "wall-chase");
+    if (sym) flashCard(`${String(sym).toUpperCase()}-alert-tape`, "wall-chase");
+  }
+
+  function flashSentinelCard(sym) {
+    flashCard(`${String(sym).toUpperCase()}-sentinel-card`, "sentinel");
+    flashCard("home-alert-log-card", "sentinel");
+  }
+
+  /**
+   * Ring temple bell only when stance newly enters CALL/PUT WATCH (Pro tape rule).
+   * Returns true if a ring was requested (cooldown permitting).
+   */
+  function maybeWatchAlertSound(sym, alert) {
+    if (!alert) return false;
+    const key = String(sym || "").toUpperCase();
+    const stance = String(alert.stance || "STAY OUT");
+    const lastStance = state.lastAlertStanceSound[key];
+    const stanceChanged = lastStance != null && lastStance !== stance;
+    const enteringWatch = stanceChanged
+      && (stance === "CALL WATCH" || stance === "PUT WATCH")
+      && lastStance !== "CALL WATCH"
+      && lastStance !== "PUT WATCH";
+    state.lastAlertStanceSound[key] = stance;
+    if (!enteringWatch) return false;
+    const now = Date.now();
+    if (now - (state.lastAlertSoundTime || 0) <= ALERT_BELL_COOLDOWN_MS) return false;
+    if (!state.audioCtx || state.audioCtx.state === "suspended") {
+      state.pendingAlertBell = true;
+      state.pendingAlertBellTime = now;
+    }
+    playTraderBellRing();
+    state.lastAlertSoundTime = now;
+    flashWatchAlertCard(key);
+    return true;
+  }
+
+  function wallChaseNotifyFingerprint(w) {
+    return [String(w.side || ""), String(w.stance || "")].join("|");
+  }
+
+  function processWallChaseSounds(watches) {
+    const list = Array.isArray(watches) ? watches : [];
+    let firedBell = false;
+    const now = Date.now();
+    for (const w of list) {
+      const sym = String((w && w.symbol) || "").toUpperCase();
+      if (!sym) continue;
+      if (!w.notify) {
+        if (!state.wallChaseNotifyOffSince[sym]) state.wallChaseNotifyOffSince[sym] = now;
+        if (now - state.wallChaseNotifyOffSince[sym] >= WALL_CHASE_OFF_CLEAR_MS) {
+          delete state.wallChaseNotifySeen[sym];
+        }
+        continue;
+      }
+      delete state.wallChaseNotifyOffSince[sym];
+      const fp = wallChaseNotifyFingerprint(w);
+      if (state.wallChaseNotifySeen[sym] === fp) continue;
+      state.wallChaseNotifySeen[sym] = fp;
+      const lastBell = state.wallChaseNotifyBellAt[sym] || 0;
+      const allowBell = (now - lastBell) >= WALL_CHASE_BELL_COOLDOWN_MS
+        && (now - (state.lastAlertSoundTime || 0)) >= ALERT_BELL_COOLDOWN_MS;
+      if (!allowBell || firedBell) continue;
+      firedBell = true;
+      if (!state.audioCtx || state.audioCtx.state === "suspended") {
+        state.pendingTwinTempleBell = true;
+        state.pendingTwinTempleBellTime = now;
+      }
+      playTwinTempleBell();
+      state.wallChaseNotifyBellAt[sym] = now;
+      state.lastAlertSoundTime = now;
+      flashWallChaseCard(sym);
+    }
+    return firedBell;
+  }
+
+  function sentinelSignalAgeMs(s) {
+    const now = Date.now();
+    if (typeof s.ts === "number" && Number.isFinite(s.ts)) {
+      const ms = s.ts > 1e12 ? s.ts : s.ts * 1000;
+      return now - ms;
+    }
+    const raw = s.bar_start_ts || s.time;
+    if (!raw) return null;
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      const ms = raw > 1e12 ? raw : raw * 1000;
+      return now - ms;
+    }
+    const parsed = Date.parse(String(raw));
+    if (!Number.isNaN(parsed)) return now - parsed;
+    return null;
+  }
+
+  function isLiveAttentionSignal(s) {
+    const age = sentinelSignalAgeMs(s);
+    if (age == null) return false;
+    return age >= 0 && age <= SENTINEL_SOUND_MAX_AGE_MS;
+  }
+
+  function processSentinelSounds(sym, alerts, signals) {
+    const key = String(sym || "").toUpperCase();
+    const rows = [];
+    (alerts || []).concat(signals || []).forEach((a) => {
+      if (!a) return;
+      rows.push(a);
+    });
+    if (!state.seenSentinelSignals[key]) state.seenSentinelSignals[key] = {};
+    const seen = state.seenSentinelSignals[key];
+    const newSignals = [];
+    rows.forEach((s) => {
+      const id = s.event_id || `${s.type || ""}_${s.time || s.bar_start_ts || ""}`;
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      newSignals.push(s);
+    });
+    // First paint seeds the seen set silently (session catch-up).
+    if (!state.sentinelInitialized[key]) {
+      state.sentinelInitialized[key] = true;
+      return false;
+    }
+    if (!newSignals.length) return false;
+    const priorSeenCount = Object.keys(seen).length - newSignals.length;
+    if (priorSeenCount <= 0 && newSignals.length > 1) return false;
+    const only = newSignals[0];
+    if (!isLiveAttentionSignal(only)) return false;
+    const cat = String(only.category || "").toUpperCase();
+    const bias = String(only.bias || "").toUpperCase();
+    const isBull = cat.includes("BULL") || bias === "LONG";
+    const isBear = !isBull && (cat.includes("BEAR") || bias === "SHORT");
+    if (!isBull && !isBear) return false;
+    const onlyId = only.event_id || `${only.type}_${only.time || only.bar_start_ts}`;
+    if (onlyId && onlyId === state.lastSentinelSoundEventId) return false;
+    const now = Date.now();
+    if ((now - (state.lastSentinelSoundTime || 0)) < 2000) return false;
+    state.lastSentinelSoundTime = now;
+    state.lastSentinelSoundEventId = onlyId;
+    if (isBull) playSentinelBullishSound();
+    else playSentinelBearishSound();
+    flashSentinelCard(key);
+    return true;
+  }
+
+
   function paintAlertTape(sym, dash) {
     const alert = dash && dash.market_alert;
     const body = el(sym, "alert-body");
@@ -892,6 +1325,7 @@
     }
     if (badge) badge.textContent = alert.badge || alert.zone || alert.stance || "—";
     if (timeEl) timeEl.textContent = alert.timestamp || "--:--:-- IST";
+    maybeWatchAlertSound(sym, alert);
     if (tape) {
       const theme = String(alert.theme || "").toLowerCase();
       tape.className = "alert-tape " + (
@@ -900,6 +1334,7 @@
         : theme.includes("spark") ? "alert-tape-spark"
         : "alert-tape-warn"
       );
+      restoreFlashIfActive(tape);
     }
     const message = String(alert.message || alert.outcome || alert.body || "").trim();
     const parts = message.split("\n").map((p) => p.trim()).filter(Boolean);
@@ -1891,6 +2326,15 @@
         goAlerts,
         recAlerts: (recAlertPack && recAlertPack.alerts) || [],
       });
+      processWallChaseSounds((wallChase && wallChase.watches) || []);
+      // Home also seeds index market-alert WATCH bells (cross-index).
+      SYMBOLS.forEach((sym) => {
+        const dash = cockpitBySym[sym];
+        if (dash && dash.market_alert) maybeWatchAlertSound(sym, dash.market_alert);
+      });
+      (sentinelBySym || []).forEach(({ sym, signals }) => {
+        processSentinelSounds(sym, null, signals || []);
+      });
       if (st) {
         paintTokenStatus(st.dhan_token);
         const clock = document.getElementById("lite-clock");
@@ -1932,7 +2376,9 @@
       paintConfluence(sym, cockpit.direction_confluence);
       paintAlertTape(sym, cockpit);
       const sigs = sentinel.signals || sentinel.alerts || sentinel.items || [];
-      paintSentinel(sym, cockpit.orderflow_alerts, Array.isArray(sigs) ? sigs : []);
+      const sigList = Array.isArray(sigs) ? sigs : [];
+      paintSentinel(sym, cockpit.orderflow_alerts, sigList);
+      processSentinelSounds(sym, cockpit.orderflow_alerts, sigList);
       paintGo(sym, go && (go.decision || go.primary || go));
       paintCommentary(sym, commentary);
       paintRecommendations(sym, cockpit);
@@ -2052,6 +2498,9 @@
     });
     document.getElementById("lite-btn-save-token")?.addEventListener("click", saveToken);
     document.getElementById("lite-theme-toggle")?.addEventListener("click", toggleTheme);
+    document.getElementById("lite-audio-toggle")?.addEventListener("click", toggleAudio);
+    updateAudioUI();
+    installAudioUnlock();
     document.getElementById("lite-main")?.addEventListener("click", (ev) => {
       const stage = ev.target.closest("[data-lite-go-stage]");
       if (stage) { stageGo(stage.getAttribute("data-lite-go-stage")); return; }
