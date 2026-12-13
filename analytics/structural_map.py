@@ -733,6 +733,18 @@ def _build_chase_ladder(
         tpo_shape = str(developing_tpo["shape"])
     basis_val = vp_prior.get("basis") if vp_prior.get("basis") is not None else svp.get("basis")
     basis_adj = bool(vp_prior.get("basis_adjusted") or svp.get("basis_adjusted"))
+    basis_status = None
+    basis_note = None
+    if isinstance(chase_state, dict):
+        basis_status = chase_state.get("basis_status")
+        basis_note = chase_state.get("basis_note")
+    # Prefer explicit status from volume_profile meta if present
+    if vp_prior.get("basis_status"):
+        basis_status = vp_prior.get("basis_status")
+    if svp.get("basis_status"):
+        basis_status = svp.get("basis_status") or basis_status
+    if basis_adj and basis_val is not None:
+        basis_status = "ok"
 
     return {
         "spot": round(spot_f, 1),
@@ -758,6 +770,8 @@ def _build_chase_ladder(
         "tpo_shape": tpo_shape,
         "basis": basis_val,
         "basis_adjusted": basis_adj,
+        "basis_status": basis_status or ("ok" if basis_adj else None),
+        "basis_note": basis_note,
         "rule": (
             "Map state only — not a trade cue or forecast. Names the next unmitigated level "
             "in the last mitigation's direction. 15m cash mitigation: SWEPT = wick & close "
@@ -787,6 +801,8 @@ def build_structural_map(
     developing_tpo: dict | None = None,
     session_vp: dict | None = None,
     chase_state: dict | None = None,
+    basis_status: str | None = None,
+    basis_note: str | None = None,
     strike_step: float = 50.0,
     overlap_tol: float | None = None,
 ) -> dict:
@@ -803,6 +819,8 @@ def build_structural_map(
             "volume_profile": None,
             "supply_demand": [],
             "chase_ladder": None,
+            "basis_status": basis_status,
+            "basis_note": basis_note,
         }
 
     tol = float(overlap_tol if overlap_tol is not None else max(float(strike_step), 1.0))
@@ -862,6 +880,19 @@ def build_structural_map(
     chips = [_chip_for(lv, spot_f, overlap_ids) for lv in levels]
     chips.sort(key=lambda row: float(row["price"]), reverse=True)
 
+    cs = dict(chase_state or {})
+    if basis_status:
+        cs["basis_status"] = basis_status
+    if basis_note:
+        cs["basis_note"] = basis_note
+    vp_meta = dict(volume_profile) if isinstance(volume_profile, dict) else {}
+    svp_meta = dict(session_vp) if isinstance(session_vp, dict) else {}
+    if basis_status:
+        if vp_meta:
+            vp_meta["basis_status"] = basis_status
+        if svp_meta:
+            svp_meta["basis_status"] = basis_status
+
     chase_ladder = _build_chase_ladder(
         spot_f,
         float(strike_step),
@@ -869,11 +900,16 @@ def build_structural_map(
         levels,
         value_area=va,
         developing_tpo=developing_tpo,
-        volume_profile=volume_profile,
-        session_vp=session_vp,
+        volume_profile=vp_meta or volume_profile,
+        session_vp=svp_meta or session_vp,
         session_vpoc=session_vpoc,
-        chase_state=chase_state,
+        chase_state=cs,
     )
+    if chase_ladder is not None:
+        if basis_note and not chase_ladder.get("basis_note"):
+            chase_ladder["basis_note"] = basis_note
+        if basis_status and not chase_ladder.get("basis_status"):
+            chase_ladder["basis_status"] = basis_status
 
     return {
         "spot": round(spot_f, 1),
@@ -894,6 +930,8 @@ def build_structural_map(
         "session_vp": session_vp,
         "supply_demand": list(supply_demand or []),
         "chase_ladder": chase_ladder,
+        "basis_status": (chase_ladder or {}).get("basis_status") or basis_status,
+        "basis_note": (chase_ladder or {}).get("basis_note") or basis_note,
     }
 
 

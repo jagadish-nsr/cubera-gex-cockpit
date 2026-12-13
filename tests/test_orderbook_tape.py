@@ -228,3 +228,65 @@ def test_atm_window_isolation_and_failed_sub_retry(monkeypatch):
     assert res_ok == 25600.0
     assert ws._ATM_SUB_STATE[("NIFTY", "2026-12-29")] == 25600.0
     assert ("NIFTY", "2026-12-29") not in ws._ATM_RETRY_AT
+
+
+def test_atm_full_demotes_prior_strike_on_roll(monkeypatch):
+    """Rolling ATM Full must demote the previous CE/PE Full legs to Quote."""
+    import app.orderbook_tape as ob
+    import app.ws_spot_feed as ws
+
+    ob._ATM_PAIR.clear()
+    ws._ATM_SUB_STATE.clear()
+    ws._ATM_RETRY_AT.clear()
+    ws._OPT_MAP.clear()
+    ws._SUBSCRIBED_OPT_TIERS.clear()
+    ws._PENDING_OPT_SUBS.clear()
+    ws._ACTIVE_WINDOW.clear()
+
+    def fake_contracts(symbol, expiry_iso=None):
+        return {
+            "seg": "NSE_FNO",
+            "expiry": "2026-12-15",
+            "by_strike": {
+                25450.0: {"CE": 80001, "PE": 80002},
+                25500.0: {"CE": 80003, "PE": 80004},
+            },
+        }
+
+    monkeypatch.setattr("data.dhan_live._option_contracts", fake_contracts)
+    monkeypatch.setattr(ws, "_sync_depth20_instruments", lambda: None)
+
+    assert ws.subscribe_atm_options_full("NIFTY", 25450.0, expiry_iso="2026-12-15") == 25450.0
+    assert int(ws._OPT_MAP[80001]["tier"]) == ws._SUB_FULL
+    assert int(ws._OPT_MAP[80002]["tier"]) == ws._SUB_FULL
+
+    assert ws.subscribe_atm_options_full("NIFTY", 25500.0, expiry_iso="2026-12-15") == 25500.0
+    assert int(ws._OPT_MAP[80003]["tier"]) == ws._SUB_FULL
+    assert int(ws._OPT_MAP[80004]["tier"]) == ws._SUB_FULL
+    # Prior ATM Full legs demoted to Quote
+    assert int(ws._OPT_MAP[80001]["tier"]) == ws._SUB_QUOTE
+    assert int(ws._OPT_MAP[80002]["tier"]) == ws._SUB_QUOTE
+
+
+def test_orderflow_handoff_replace_rule():
+    """Pure handoff rule: prefill or session mismatch → replace (never mix days)."""
+    def must_replace(prefill, cur_day, tip_day):
+        return bool(prefill) or (bool(cur_day) and bool(tip_day) and cur_day != tip_day)
+
+    assert must_replace(True, "2026-12-11", "2026-12-12") is True
+    assert must_replace(True, "2026-12-12", "2026-12-12") is True
+    assert must_replace(False, "2026-12-11", "2026-12-12") is True
+    assert must_replace(False, "2026-12-12", "2026-12-12") is False
+    assert must_replace(False, None, "2026-12-12") is False
+
+
+def test_prune_old_tape_and_footprints_smoke(tmp_path, monkeypatch):
+    import app.orderbook_tape as ob
+    import app.footprint as fp
+
+    monkeypatch.setattr(ob, "_DB_PATH", tmp_path / "orderflow_tape.db")
+    monkeypatch.setattr(ob, "_SCHEMA_READY", False)
+    monkeypatch.setattr(fp, "_DB_PATH", tmp_path / "orderflow_tape.db")
+    monkeypatch.setattr(fp, "_SCHEMA_READY", False)
+    assert ob.prune_old_tape(retain_days=5) == 0
+    assert fp.prune_old_footprints(retain_days=10) == 0

@@ -443,6 +443,14 @@ def evaluate_symbol_cash_sr(
         store.prune_old_sessions()
     except Exception:
         log.debug("strike_sr prune failed", exc_info=True)
+    try:
+        from app.orderbook_tape import prune_old_tape
+        from app.footprint import prune_old_footprints
+
+        prune_old_tape()
+        prune_old_footprints()
+    except Exception:
+        log.debug("orderflow tape/footprint prune failed", exc_info=True)
 
     return {
         "symbol": sym,

@@ -270,6 +270,8 @@ def subscribe_atm_options_full(
             _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
             _ATM_RETRY_AT[state_key] = time.time() + _ATM_RETRY_COOLDOWN_S
             return None
+        # Hard-bound Full options: demote prior ATM Full legs for this symbol to Quote.
+        _demote_stale_full_options(sym, keep_sids=set(leg_ids))
         _ATM_SUB_STATE[state_key] = atm
         if exp:
             _ATM_SUB_STATE[(sym, exp)] = atm
@@ -280,6 +282,37 @@ def subscribe_atm_options_full(
     except Exception:
         _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
         return None
+
+
+def _demote_stale_full_options(symbol: str, *, keep_sids: set[int]) -> int:
+    """Downgrade Full-tier option legs for ``symbol`` that are not in ``keep_sids`` to Quote.
+
+    Keeps ATM Full subscription count bounded (~2 per index) when spot rolls to a new strike.
+    """
+    sym = str(symbol or "").upper()
+    demoted = 0
+    with _OPT_MAP_LOCK:
+        for sid, info in list(_OPT_MAP.items()):
+            if str(info.get("symbol") or "").upper() != sym:
+                continue
+            if int(info.get("tier") or _SUB_QUOTE) != _SUB_FULL:
+                continue
+            if int(sid) in keep_sids:
+                continue
+            info["tier"] = _SUB_QUOTE
+            seg = info.get("segment")
+            if seg:
+                _PENDING_OPT_SUBS.append(
+                    (_SUB_QUOTE, {"ExchangeSegment": seg, "SecurityId": str(sid)})
+                )
+            _SUBSCRIBED_OPT_TIERS.pop(int(sid), None)
+            demoted += 1
+    if demoted:
+        try:
+            _sync_depth20_instruments()
+        except Exception:
+            pass
+    return demoted
 
 
 # ── Packet decoder (same binary layout as data/dhan_feed.decode_packet) ─────────────────────────

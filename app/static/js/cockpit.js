@@ -6013,10 +6013,18 @@
       }
     }
     if (basisPill) {
+      const st = (cl && cl.basis_status) || map.basis_status || null;
+      const note = (cl && cl.basis_note) || map.basis_note || "";
       if (cl && cl.basis != null) {
         const b = Number(cl.basis);
         basisPill.textContent = `Basis ${b >= 0 ? "+" : ""}${Math.round(b)}`;
-        basisPill.title = "Futures minus cash basis applied to VP levels";
+        basisPill.title = note || "Futures minus cash basis applied to VP levels";
+        basisPill.className = "structural-map-meta-pill is-inside";
+        basisPill.hidden = false;
+      } else if (st === "rejected" || st === "unavailable") {
+        basisPill.textContent = st === "rejected" ? "Basis rejected" : "Basis unavailable";
+        basisPill.title = note || "VP/S/D not painted as cash — basis fail-loud";
+        basisPill.className = "structural-map-meta-pill is-outside";
         basisPill.hidden = false;
       } else {
         basisPill.hidden = true;

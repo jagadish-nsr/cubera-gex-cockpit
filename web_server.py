@@ -3895,6 +3895,8 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             developing_tpo=developing_tpo,
             chase_state=chase_state,
             supply_demand=tape_struct.get("supply_demand") or [],
+            basis_status=tape_struct.get("basis_status"),
+            basis_note=tape_struct.get("basis_note"),
             strike_step=step,
         )
         mark_ladder_structural(ladder, structural_map, step)
@@ -6965,6 +6967,8 @@ def _go_structural_map(sym: str, dash) -> dict | None:
             developing_tpo=developing_tpo,
             chase_state=chase_state,
             supply_demand=tape_struct.get("supply_demand") or [],
+            basis_status=tape_struct.get("basis_status"),
+            basis_note=tape_struct.get("basis_note"),
             strike_step=step,
         )
     except Exception as exc:
