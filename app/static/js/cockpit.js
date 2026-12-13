@@ -4285,6 +4285,141 @@
     }
   }
 
+  /** IST stamp for wall migration edges: DDMMM-HH:MM (e.g. 13Dec-21:30). */
+  function _wallSparkWhen(ts) {
+    if (!ts) return "";
+    const d = new Date(String(ts).replace(/Z$/, "Z"));
+    if (!Number.isFinite(d.getTime())) return "";
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(d);
+    const pick = (type) => {
+      const p = parts.find((x) => x.type === type);
+      return p ? p.value : "";
+    };
+    const day = pick("day");
+    const month = (pick("month") || "").replace(/\./g, "");
+    const hour = pick("hour");
+    const minute = pick("minute");
+    if (!day || !month || !hour || !minute) return "";
+    return `${day}${month}-${hour}:${minute}`;
+  }
+
+  function _wallSparkEsc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]
+    ));
+  }
+
+  function _wallSparkStateKey(state) {
+    const s = String(state || "").toUpperCase();
+    if (s === "DOMINANT") return "dominant";
+    if (s === "CONTESTED") return "contested";
+    if (s === "WEAKENING") return "weakening";
+    if (s === "MIGRATING") return "migrating";
+    if (s === "EXPIRED") return "expired";
+    return "";
+  }
+
+  function _wallSparkLineHtml(label, points, mig) {
+    const curState = (mig && mig.state) || "";
+    const curKey = _wallSparkStateKey(curState);
+    if (!points || !points.length) {
+      const chal = mig && mig.challenger_strike
+        ? ` · next ${_wallSparkEsc(Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN"))}`
+        : "";
+      const stHtml = curKey
+        ? `<span class="wall-spark-st wall-spark-st-${curKey}">${_wallSparkEsc(curState)}</span>`
+        : _wallSparkEsc(curState || "—");
+      return `<span class="wall-spark-label">${_wallSparkEsc(label)}</span> ${stHtml}${chal}`;
+    }
+    const n = points.length;
+    const edgeHtml = points.map((p, i) => {
+      const k = Math.round(Number(p.strike)).toLocaleString("en-IN");
+      const when = _wallSparkWhen(p.migrated_at || p.since || p.ts);
+      const text = when ? `${k}@${when}` : k;
+      // Last edge uses live state; earlier edges use the state stored at that title.
+      const edgeState = (i === n - 1 && curState) ? curState : (p.state || "");
+      const key = _wallSparkStateKey(edgeState) || curKey;
+      const cls = key ? `wall-spark-edge wall-spark-edge-${key}` : "wall-spark-edge";
+      const tip = edgeState ? ` title="${_wallSparkEsc(edgeState)}"` : "";
+      return `<span class="${cls}"${tip}>${_wallSparkEsc(text)}</span>`;
+    }).join('<span class="wall-spark-arrow">→</span>');
+
+    const last = points[n - 1] || {};
+    const st = curState || last.state || "";
+    const stKey = _wallSparkStateKey(st);
+    const stHtml = stKey
+      ? `<span class="wall-spark-st wall-spark-st-${stKey}">${_wallSparkEsc(st)}</span>`
+      : (st ? _wallSparkEsc(st) : "");
+    const meta = [];
+    if (mig && mig.dominance != null) {
+      meta.push(`dom ${Math.round(Number(mig.dominance) * 100)}%`);
+    } else if (last.dom != null) {
+      meta.push(`dom ${Math.round(Number(last.dom) * 100)}%`);
+    }
+    if (mig && mig.challenger_strike) {
+      meta.push(`next ${Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN")}`);
+    }
+    if (mig && mig.migrated_at) {
+      meta.push(`migrated ${_wallSparkWhen(mig.migrated_at)}`);
+    }
+    const metaHtml = meta.length
+      ? ` <span class="wall-spark-meta">· ${_wallSparkEsc(meta.join(" · "))}</span>`
+      : "";
+    return `<span class="wall-spark-label">${_wallSparkEsc(label)}</span> ${edgeHtml}`
+      + (stHtml ? ` · ${stHtml}` : "")
+      + metaHtml;
+  }
+
+  function _paintWallKpiStateClass(subId, migration) {
+    const el = document.getElementById(subId);
+    if (!el) return;
+    el.classList.remove(
+      "wall-kpi-dominant", "wall-kpi-contested", "wall-kpi-weakening",
+      "wall-kpi-migrating", "wall-kpi-expired",
+    );
+    const key = _wallSparkStateKey(migration && migration.state);
+    if (key) el.classList.add(`wall-kpi-${key}`);
+  }
+
+  function paintWallExpirySpark(pack) {
+    const root = document.getElementById("wall-expiry-spark");
+    if (!root) return;
+    if (!pack || (!pack.active_expiry && !(pack.spark && (pack.spark.call || []).length))) {
+      root.style.display = "none";
+      return;
+    }
+    root.style.display = "";
+    const expEl = document.getElementById("wall-expiry-label");
+    if (expEl) expEl.textContent = pack.active_expiry || "active expiry";
+    const priorEl = document.getElementById("wall-expiry-prior");
+    if (priorEl) {
+      const pr = pack.prior_carry;
+      if (pr && (pr.final_call_wall || pr.high_dwell_call)) {
+        const bits = [`Prior ${pr.expiry || ""} sealed`];
+        if (pr.high_dwell_call) bits.push(`CW dwell@${Math.round(Number(pr.high_dwell_call)).toLocaleString("en-IN")}`);
+        if (pr.final_put_wall) bits.push(`PW ${Math.round(Number(pr.final_put_wall)).toLocaleString("en-IN")}`);
+        bits.push("context only");
+        priorEl.textContent = bits.join(" · ");
+      } else {
+        priorEl.textContent = "";
+      }
+    }
+    const cwEl = document.getElementById("wall-expiry-cw-spark");
+    const pwEl = document.getElementById("wall-expiry-pw-spark");
+    const spark = pack.spark || {};
+    if (cwEl) cwEl.innerHTML = _wallSparkLineHtml("CW", spark.call || [], pack.call);
+    if (pwEl) pwEl.innerHTML = _wallSparkLineHtml("PW", spark.put || [], pack.put);
+    _paintWallKpiStateClass("kpi-call-wall-sub", pack.call);
+    _paintWallKpiStateClass("kpi-put-wall-sub", pack.put);
+  }
+
   function paintWallKpisFromTick(tick) {
     if (!tick) return;
     const tickSym = (tick.symbol || "").toUpperCase();
@@ -7122,20 +7257,24 @@
       syncCockpitPreBellCard(data.is_pre_bell_ephemeral);
       paintStrikeKpi("kpi-call-wall", data.kpis.call_wall, "kpi-call-wall-sub");
       paintStrikeKpi("kpi-put-wall", data.kpis.put_wall, "kpi-put-wall-sub");
+      paintWallExpirySpark(data.wall_expiry);
 
+      // Walls / flip / max-pain remain in kpis payload + structural map; KPI DOM cards removed.
       if (data.kpis.gamma_flip) {
         const gfEl = document.getElementById("kpi-gamma-flip");
         const gfSubEl = document.getElementById("kpi-gamma-flip-sub");
         const rawGf = data.kpis.gamma_flip.raw !== undefined ? data.kpis.gamma_flip.raw : data.kpis.gamma_flip.val;
         const numGf = Number(rawGf);
-        if (numGf > 0) {
-          gfEl.textContent = `₹${Math.round(numGf).toLocaleString("en-IN")}`;
-        } else if (typeof data.kpis.gamma_flip.val === "string" && data.kpis.gamma_flip.val.startsWith("₹")) {
-          gfEl.textContent = data.kpis.gamma_flip.val;
-        } else if (data.kpis.gamma_flip.val && data.kpis.gamma_flip.val !== "None" && data.kpis.gamma_flip.val !== 0) {
-          gfEl.textContent = String(data.kpis.gamma_flip.val);
-        } else {
-          gfEl.textContent = "None (Unbounded)";
+        if (gfEl) {
+          if (numGf > 0) {
+            gfEl.textContent = `₹${Math.round(numGf).toLocaleString("en-IN")}`;
+          } else if (typeof data.kpis.gamma_flip.val === "string" && data.kpis.gamma_flip.val.startsWith("₹")) {
+            gfEl.textContent = data.kpis.gamma_flip.val;
+          } else if (data.kpis.gamma_flip.val && data.kpis.gamma_flip.val !== "None" && data.kpis.gamma_flip.val !== 0) {
+            gfEl.textContent = String(data.kpis.gamma_flip.val);
+          } else {
+            gfEl.textContent = "None (Unbounded)";
+          }
         }
         if (gfSubEl && data.kpis.gamma_flip.sub) {
           gfSubEl.textContent = data.kpis.gamma_flip.sub;
@@ -7554,6 +7693,11 @@
           let badgeHtml = "";
           if (row.is_call_wall) badgeHtml += '<span class="ladder-badge" style="background:rgba(239,68,68,.15);color:var(--stop)">CALL WALL</span>';
           if (row.is_put_wall) badgeHtml += '<span class="ladder-badge" style="background:rgba(34,197,94,.15);color:var(--go)">PUT WALL</span>';
+          if (row.is_call_challenger) badgeHtml += '<span class="ladder-badge" title="Same-side near-band Δ|gex| challenger this expiry — forming, not named wall yet." style="background:rgba(239,68,68,.08);color:var(--stop)">NEXT CALL</span>';
+          if (row.is_put_challenger) badgeHtml += '<span class="ladder-badge" title="Same-side near-band Δ|gex| challenger this expiry — forming, not named wall yet." style="background:rgba(34,197,94,.08);color:var(--go)">NEXT PUT</span>';
+          if (row.is_ex_call_wall) badgeHtml += '<span class="ladder-badge" title="Previous call-wall title this expiry (just migrated).">EX CALL</span>';
+          if (row.is_ex_put_wall) badgeHtml += '<span class="ladder-badge" title="Previous put-wall title this expiry (just migrated).">EX PUT</span>';
+          if (row.is_prior_expiry_wall) badgeHtml += '<span class="ladder-badge" title="Sealed prior-expiry wall / high-dwell — context only, not a live wall." style="background:rgba(148,163,184,.15);color:var(--ink-faint)">PRIOR EXP</span>';
           if (row.is_call_delta_wall) badgeHtml += '<span class="ladder-badge" style="background:rgba(249,115,22,.15);color:#f97316">CALL δ-WALL</span>';
           if (row.is_put_delta_wall) badgeHtml += '<span class="ladder-badge" style="background:rgba(14,165,233,.15);color:#0ea5e9">PUT δ-WALL</span>';
           if (row.is_gamma_flip) badgeHtml += '<span class="ladder-badge" title="Spot-profile zero crossing of call−put GEX, shown on the nearest listed strike. The per-strike balance can change sign elsewhere." style="background:rgba(56,189,248,.15);color:var(--spark)">GAMMA FLIP</span>';

@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.71">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.72">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -524,28 +524,8 @@
             </details>
           </div>
 
-          <!-- KPI cards: 2 rows, 5 columns. Breadth sits on the second row. -->
+          <!-- KPI cards: walls / flip / max-pain stay in API + structural map; not shown here. -->
           <div class="kpi-grid">
-            <div class="kpi-card go">
-              <small title="Call-gamma concentration">Call-gamma concentration</small>
-              <b id="kpi-call-wall">—</b>
-              <span id="kpi-call-wall-sub">Call-gamma concentration</span>
-            </div>
-            <div class="kpi-card stop">
-              <small title="Put-gamma concentration">Put-gamma concentration</small>
-              <b id="kpi-put-wall">—</b>
-              <span id="kpi-put-wall-sub">Put-gamma concentration</span>
-            </div>
-            <div class="kpi-card spark">
-              <small title="Call−put balance">Call−put balance</small>
-              <b id="kpi-gamma-flip">—</b>
-              <span id="kpi-gamma-flip-sub">Call−put balance</span>
-            </div>
-            <div class="kpi-card warn">
-              <small title="Max Pain Strike">Max Pain Strike</small>
-              <b id="kpi-max-pain">—</b>
-              <span id="kpi-max-pain-sub">—</span>
-            </div>
             <div class="kpi-card" id="card-directional-bias">
               <small title="Directional Bias (IOAS): only skew and India VIX move this score">Directional Bias (Skew + VIX only)</small>
               <b id="kpi-directional-bias">—</b>
@@ -570,6 +550,26 @@
               <small title="Market breadth">Market breadth</small>
               <b id="cockpit-breadth-val">—</b>
               <span id="cockpit-breadth-sub">Sector breadth</span>
+            </div>
+          </div>
+
+          <!-- Expiry-scoped wall migration spark (concentration map; prior expiry = context only) -->
+          <div id="wall-expiry-spark" class="ladder-card" style="margin-bottom:14px;padding:10px 14px;display:none"
+               aria-label="Expiry wall migration path">
+            <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline">
+              <div style="font-size:0.72rem;font-weight:750;text-transform:uppercase;color:var(--ink-mute)">
+                Wall path · <span id="wall-expiry-label">—</span>
+              </div>
+              <div id="wall-expiry-prior" style="font-size:0.72rem;color:var(--ink-faint)"></div>
+            </div>
+            <div id="wall-expiry-cw-spark" class="wall-spark-line"></div>
+            <div id="wall-expiry-pw-spark" class="wall-spark-line"></div>
+            <div style="font-size:0.68rem;color:var(--ink-mute);margin-top:6px;display:flex;flex-wrap:wrap;gap:10px">
+              <span><span style="color:var(--go)">●</span> Dominant</span>
+              <span><span style="color:var(--warn)">●</span> Contested</span>
+              <span><span style="color:var(--stop)">●</span> Weakening</span>
+              <span><span style="color:var(--spark)">●</span> Migrating</span>
+              <span>OI lags · not a defend claim</span>
             </div>
           </div>
 
@@ -3598,7 +3598,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=7.07"></script>
+  <script src="/static/js/cockpit.js?v=7.08"></script>
 </body>
 
 </html>

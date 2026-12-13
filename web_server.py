@@ -3999,6 +3999,114 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         log.warning("session desk failed: %s", exc)
         session_desk = {"error": str(exc)}
 
+    # Wall migration / strength (expiry-scoped). Concentration map only.
+    wall_expiry_pack: dict = {}
+    try:
+        from analytics.wall_migration import (
+            active_expiry_from_contracts,
+            compute_wall_expiry_pack,
+            format_kpi_sub,
+        )
+        from app.timeseries import load_strikes_day, oistrikes_dir_for
+
+        active_exp = active_expiry_from_contracts(getattr(dash, "contracts", None))
+        if not active_exp:
+            strikes_live = getattr(dash, "oi_strikes", None) or []
+            exps = sorted({
+                str(s.get("expiry") or "") for s in strikes_live if s.get("expiry")
+            })
+            active_exp = exps[0] if exps else None
+        oi_asof = None
+        try:
+            oi_ts = getattr(dash.levels, "oi_timestamp", None)
+            if oi_ts is not None:
+                oi_asof = str(oi_ts)
+        except Exception:
+            oi_asof = None
+        day_ist = _get_ist_now().strftime("%Y-%m-%d")
+        strike_frames = []
+        try:
+            src = getattr(dash, "source", None)
+            fr = load_strikes_day(day_ist, sym, directory=oistrikes_dir_for(src))
+            if fr is not None and not fr.empty:
+                strike_frames.append(fr)
+        except Exception as sf_exc:
+            log.debug("wall migration strike tape: %s", sf_exc)
+        wall_expiry_pack = compute_wall_expiry_pack(
+            symbol=sym,
+            spot=spot,
+            step=float(idx.strike_step),
+            per_strike=getattr(dash.levels, "per_strike", None),
+            call_wall=None if expired_book else call_wall_px,
+            put_wall=None if expired_book else put_wall_px,
+            magnet=None if expired_book else magnet_val,
+            near_book_expired=expired_book,
+            active_expiry=active_exp,
+            oi_asof=oi_asof,
+            strike_frames=strike_frames,
+            persist=True,
+            in_blast_window=bool(gamma_blast.get("in_blast_window")),
+        )
+        call_m = wall_expiry_pack.get("call") or {}
+        put_m = wall_expiry_pack.get("put") or {}
+        if not expired_book:
+            kpis["call_wall"]["sub"] = format_kpi_sub(
+                str(call_m.get("state") or ""),
+                call_m.get("dominance"),
+                float(call_m.get("dwell_min") or 0),
+                challenger_strike=call_m.get("challenger_strike"),
+                base_sub=call_sub,
+            )
+            kpis["put_wall"]["sub"] = format_kpi_sub(
+                str(put_m.get("state") or ""),
+                put_m.get("dominance"),
+                float(put_m.get("dwell_min") or 0),
+                challenger_strike=put_m.get("challenger_strike"),
+                base_sub=put_sub,
+            )
+        kpis["call_wall"]["migration"] = call_m
+        kpis["put_wall"]["migration"] = put_m
+        # Tag ladder: challenger / ex-wall / prior-expiry context.
+        ex_walls = wall_expiry_pack.get("ex_wall") or {}
+        prior = wall_expiry_pack.get("prior_carry") or {}
+        chal_c = call_m.get("challenger_strike")
+        chal_p = put_m.get("challenger_strike")
+        prior_marks_wall = [
+            prior.get("final_call_wall"),
+            prior.get("final_put_wall"),
+            prior.get("high_dwell_call"),
+            prior.get("high_dwell_put"),
+        ]
+        for row in ladder:
+            stk = float(row.get("strike") or 0)
+            row["is_call_challenger"] = bool(
+                chal_c and _same_strike(stk, float(chal_c), step)
+            )
+            row["is_put_challenger"] = bool(
+                chal_p and _same_strike(stk, float(chal_p), step)
+            )
+            row["is_ex_call_wall"] = bool(
+                ex_walls.get("call") and _same_strike(stk, float(ex_walls["call"]), step)
+            )
+            row["is_ex_put_wall"] = bool(
+                ex_walls.get("put") and _same_strike(stk, float(ex_walls["put"]), step)
+            )
+            row["is_prior_expiry_wall"] = any(
+                p and _same_strike(stk, float(p), step) for p in prior_marks_wall if p
+            )
+        # Attach migration clause onto the view for the book line (gated).
+        clause = wall_expiry_pack.get("clause")
+        if clause and getattr(dash, "view", None) is not None:
+            try:
+                dash.view.wall_migration_clause = clause
+                from regime.playbook import one_sentence
+                dash.view.headline = one_sentence(dash.view, migration_clause=clause)
+            except Exception as clause_exc:
+                log.debug("wall migration clause: %s", clause_exc)
+    except Exception as wm_exc:
+        log.debug("wall migration pack: %s", wm_exc)
+        wall_expiry_pack = {}
+
     # ── Collect Cockpit Recommendations (Pinned + Fresh within 10m) ────
     pinned_records = list_bookmarked_records(sym)
     bm_ids = {r.get("rec_id") for r in pinned_records if r.get("rec_id")}
@@ -4265,6 +4373,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         "standing_oi": standing_oi,
         "structural_map": structural_map,
         "value_area": value_area,
+        "wall_expiry": wall_expiry_pack,
     }
     try:
         from data.journal.strike_sr_store import cockpit_payload as _strike_sr_payload

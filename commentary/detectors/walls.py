@@ -67,6 +67,13 @@ class WallGexShiftDetector(BaseDetector):
 
         # 1. Wall Migration Check (from the wall last shown, to the new wall)
         if self._shown_cw is not None and _wall_near_spot(spot, cw) and cw != self._shown_cw:
+            try:
+                from analytics.wall_migration import migration_character
+                cw_character = migration_character(
+                    old_strike=self._shown_cw, new_strike=cw, spot=spot, side="CALL",
+                )
+            except Exception:
+                cw_character = None
             events.append(
                 Event(
                     id=f"evt_{int(pit_view.as_of.timestamp())}_CW_MIGRATION",
@@ -77,12 +84,23 @@ class WallGexShiftDetector(BaseDetector):
                         "old_strike": self._shown_cw,
                         "new_strike": cw,
                         "spot": spot,
+                        "character": cw_character,
+                        "dominance_before": getattr(pit_view, "cw_dom", None),
+                        "challenger_was": getattr(pit_view, "cw_challenger", None),
+                        "expiry": getattr(pit_view, "active_expiry", None),
                     },
                     magnitude_sigma=0.7,
                 )
             )
             self._shown_cw = cw
         if self._shown_pw is not None and _wall_near_spot(spot, pw) and pw != self._shown_pw:
+            try:
+                from analytics.wall_migration import migration_character
+                pw_character = migration_character(
+                    old_strike=self._shown_pw, new_strike=pw, spot=spot, side="PUT",
+                )
+            except Exception:
+                pw_character = None
             events.append(
                 Event(
                     id=f"evt_{int(pit_view.as_of.timestamp())}_PW_MIGRATION",
@@ -93,6 +111,10 @@ class WallGexShiftDetector(BaseDetector):
                         "old_strike": self._shown_pw,
                         "new_strike": pw,
                         "spot": spot,
+                        "character": pw_character,
+                        "dominance_before": getattr(pit_view, "pw_dom", None),
+                        "challenger_was": getattr(pit_view, "pw_challenger", None),
+                        "expiry": getattr(pit_view, "active_expiry", None),
                     },
                     magnitude_sigma=0.7,
                 )

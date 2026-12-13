@@ -227,6 +227,55 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
                 raise
             from_published = True
     ist = data.fetched_at + timedelta(hours=5, minutes=30)
+    # Expiry-scoped wall migration scalars on the dashboard → timeseries row.
+    try:
+        import config as _cfg
+        from analytics.wall_migration import (
+            active_expiry_from_contracts,
+            compute_wall_expiry_pack,
+        )
+        from app.timeseries import load_strikes_day, oistrikes_dir_for as _oidir
+
+        _idx = _cfg.INDICES.get(sym) or _cfg.INDICES[_cfg.DEFAULT_INDEX]
+        _exp = active_expiry_from_contracts(getattr(data, "contracts", None))
+        _frames = []
+        try:
+            _day = (data.fetched_at + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+            _fr = load_strikes_day(_day, sym, directory=_oidir(getattr(data, "source", None)))
+            if _fr is not None and not _fr.empty:
+                _frames.append(_fr)
+        except Exception:
+            pass
+        _lv = data.levels
+        _pack = compute_wall_expiry_pack(
+            symbol=sym,
+            spot=float(_lv.spot),
+            step=float(_idx.strike_step),
+            per_strike=getattr(_lv, "per_strike", None),
+            call_wall=getattr(_lv, "call_wall", None),
+            put_wall=getattr(_lv, "put_wall", None),
+            magnet=getattr(_lv, "magnet", None),
+            near_book_expired=bool(getattr(_lv, "near_book_expired", False)),
+            active_expiry=_exp,
+            strike_frames=_frames,
+            persist=True,
+            in_blast_window=_in_blast_window(ist),
+        )
+        data.active_expiry = _pack.get("active_expiry")
+        _cm, _pm = _pack.get("call") or {}, _pack.get("put") or {}
+        data.cw_dom = _cm.get("dominance")
+        data.pw_dom = _pm.get("dominance")
+        data.cw_runner = _cm.get("runner_strike")
+        data.pw_runner = _pm.get("runner_strike")
+        data.cw_challenger = _cm.get("challenger_strike")
+        data.pw_challenger = _pm.get("challenger_strike")
+        data.cw_state = _cm.get("state")
+        data.pw_state = _pm.get("state")
+        data.cw_mag = _cm.get("wall_mag")
+        data.pw_mag = _pm.get("wall_mag")
+    except Exception as _wm_exc:
+        print(f"wall migration capture skipped: {_wm_exc}", file=sys.stderr)
+
     row = build_row(data)
     from app.timeseries import (
         annotate_spot_check, last_strike_snapshot, oistrikes_dir_for, strikes_path_for,

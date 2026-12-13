@@ -12,7 +12,7 @@ Duck-typed on the view (no import of RegimeView) to avoid a circular import.
 from __future__ import annotations
 
 
-def one_sentence(view) -> str:
+def one_sentence(view, *, migration_clause: str | None = None) -> str:
     if view.regime == "POSITIVE":
         regime_word = "Call-heavy book"
     elif view.regime == "NEGATIVE":
@@ -28,7 +28,11 @@ def one_sentence(view) -> str:
     cd = view.call_wall_dist_pts
     call_part = f"call wall {abs(cd)} {'above' if cd >= 0 else 'below'}"
 
-    return f"{regime_word}, {flip_part}, {call_part} — {view.bias}"
+    base = f"{regime_word}, {flip_part}, {call_part} — {view.bias}"
+    clause = (migration_clause or getattr(view, "wall_migration_clause", None) or "").strip()
+    if clause:
+        return f"{base} {clause}"
+    return base
 
 
 def hedge_pressure_sentence(
