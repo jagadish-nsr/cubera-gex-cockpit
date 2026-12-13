@@ -6,8 +6,8 @@
   <title>Cubera GEX Lite — Nifty · Bank Nifty · Sensex</title>
   <meta name="description" content="Lighter Cubera GEX surface: Home boards plus per-index cockpit for NIFTY, BANKNIFTY, and SENSEX. Decision support only — no auto-execution.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=lite-1">
-  <link rel="stylesheet" href="/static/css/lite.css?v=11">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=lite-2">
+  <link rel="stylesheet" href="/static/css/lite.css?v=14">
   <script>
     (function () {
       try {
@@ -53,6 +53,42 @@
               <span id="home-alert-meta" class="session-desk-meta">All indexes</span>
             </div>
             <div id="home-alert-log" class="lite-alert-log">Loading alerts…</div>
+          </article>
+
+          <article class="ladder-card lite-card" id="home-session-qa-panel" aria-label="Session Desk Ask">
+            <div class="session-desk-head">
+              <div>
+                <span class="session-desk-title">Session Desk Ask</span>
+                <div class="session-desk-sub" style="margin-top:2px">Grounded on this session’s book — you confirm</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <label class="session-desk-meta" for="home-session-qa-symbol" style="display:inline-flex;align-items:center;gap:6px">
+                  Book
+                  <select id="home-session-qa-symbol" class="form-control" style="width:auto;min-width:7.5rem;font-size:0.78rem;padding:3px 8px">
+                    <option value="NIFTY" selected>NIFTY</option>
+                    <option value="BANKNIFTY">BANKNIFTY</option>
+                    <option value="SENSEX">SENSEX</option>
+                  </select>
+                </label>
+                <span id="home-session-qa-meta" class="session-desk-meta"></span>
+                <button id="home-session-qa-clear-btn" class="btn btn-secondary" type="button"
+                  style="font-size:0.72rem;padding:3px 9px;white-space:nowrap">Clear chat</button>
+              </div>
+            </div>
+            <div class="lite-session-qa-ask-row">
+              <input id="home-session-qa-input" class="form-control" type="text"
+                placeholder="Ask about walls, stance, GO, catalysts…"
+                autocomplete="off" />
+              <button id="home-session-qa-ask-btn" class="btn btn-primary" type="button">Ask</button>
+            </div>
+            <details id="home-session-qa-more" class="session-qa-more">
+              <summary class="session-qa-more-summary">FAQ chips &amp; chat history</summary>
+              <div id="home-session-qa-faqs" class="lite-session-qa-faqs"></div>
+              <div id="home-session-qa-thread" class="lite-session-qa-thread"></div>
+              <div class="session-desk-sub" style="margin-top:10px">
+                Decision support from stamped session facts — you confirm; chat never stages orders.
+              </div>
+            </details>
           </article>
 
           <article class="ladder-card lite-card" id="home-kpi-card" aria-label="KPIs across indexes">
@@ -144,6 +180,6 @@
 
     <div id="lite-toast" class="lite-toast" hidden role="status"></div>
   </div>
-  <script src="/static/js/lite.js?v=17"></script>
+  <script src="/static/js/lite.js?v=21"></script>
 </body>
 </html>

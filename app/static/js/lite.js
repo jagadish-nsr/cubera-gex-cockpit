@@ -47,6 +47,10 @@
     lastGoodAt: {},
     smFilter: {},
     lastStructuralMap: {},
+    sessionQaFaqs: null,
+    sessionQaThread: [],
+    sessionQaBusy: false,
+    sessionQaSymbol: "NIFTY",
   };
 
   const ALERT_BELL_COOLDOWN_MS = 180000; // 3 min shared — same as Pro
@@ -572,9 +576,18 @@
     if (desk.error) return `<div class="session-desk-sub" style="color:var(--warn)">Session map unavailable: ${esc(desk.error)}. Not a fresh read.</div>`;
     const lv = desk.levels || {};
     const va = desk.value || {};
+    const vol = desk.volume || {};
     const bm = desk.big_money || {};
     const fl = desk.flow || {};
     const fut = desk.futures || {};
+    const fmtVol = (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return "—";
+      if (n >= 1e7) return `${(n / 1e7).toFixed(1)} Cr`;
+      if (n >= 1e5) return `${(n / 1e5).toFixed(1)} L`;
+      if (n >= 1e3) return `${(n / 1e3).toFixed(1)} K`;
+      return String(Math.round(n));
+    };
 
     // 1. Big-money profile card (dominant futures contract, single prints >= ₹1 cr, bursts stay out)
     let bmHtml = "";
@@ -614,13 +627,76 @@
         </div>`;
     }
 
-    // 2. Three-column shared-axis Value map (Minutes at price + Today's candle + Book levels rail)
+    // 2. Value map: Minutes at price (TPO) + Volume profile side by side + Book levels rail
+    // Today's candle moves to the flow row (between rupees added and aggregate OI).
     let vmapHtml = "";
+    let candleHtml = "";
+    const spotForVp = Number(va.live_spot || va.close || 0);
+    const renderVpPanel = (spotPx) => {
+      if (vol.waiting || !(vol.bins || []).length) {
+        return `
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Volume at each price (VP)</span><span>${vol.n_bars || 0}/20 bars</span></div>
+            <div class="session-desk-sub">Waiting for futures volume bars (${vol.n_bars || 0}/20). Map only — not a direction call.</div>
+          </div>`;
+      }
+      const vpBins = vol.bins || [];
+      const maxVol = Math.max(1, ...vpBins.map((b) => Number(b.volume || 0)));
+      const vpocPx = Number(vol.vpoc || 0);
+      const vpVal = Number(vol.val || 0);
+      const vpVah = Number(vol.vah || 0);
+      const vpRows = vpBins.map((b) => {
+        const inVa = b.hi >= vpVal && b.lo <= vpVah;
+        const isSpot = spotPx >= b.lo && spotPx <= b.hi;
+        const isVpoc = vpocPx >= b.lo && vpocPx <= b.hi;
+        const role = isSpot ? "spot" : isVpoc ? "vpoc" : inVa ? "value" : "outside";
+        const tags = [];
+        if (isSpot) tags.push("Spot");
+        if (isVpoc) tags.push("VPOC");
+        const w = Math.max(3, (Number(b.volume || 0) / maxVol) * 100);
+        const volLbl = fmtVol(b.volume);
+        return `
+          <div class="sd-tpo-row">
+            <span class="sd-tpo-px">${fmt(b.price)}</span>
+            <div class="sd-tpo-track"><div class="sd-vp-fill is-${role}" style="width:${w.toFixed(1)}%"></div></div>
+            <span class="sd-tpo-lbl" title="${volLbl}${tags.length ? ` · ${tags.join(" · ")}` : ""}">${volLbl}${tags.length ? ` · ${tags.join(" · ")}` : ""}</span>
+          </div>`;
+      }).join("");
+      const basisTxt = vol.basis != null
+        ? ` Futures basis ${vol.basis >= 0 ? "+" : ""}${fmt(vol.basis)} pts → cash.`
+        : "";
+      return `
+        <div class="session-desk-panel">
+          <div class="session-desk-panel-label">
+            <span>Volume at each price (VP)</span>
+            <span>${vol.n_bars || 0} bars · ${esc(vol.bin_pts || 5)}-pt bins</span>
+          </div>
+          <div class="session-desk-kpis">
+            <span>VAL <b>${fmt(vol.val)}</b></span>
+            <span>VPOC <b>${fmt(vol.vpoc)}</b></span>
+            <span>VAH <b>${fmt(vol.vah)}</b></span>
+          </div>
+          <div class="sd-tpo-list">${vpRows || `<div class="session-desk-sub">No volume bins.</div>`}</div>
+          <div class="session-desk-sub" style="margin-top:6px">Futures volume · total ${fmtVol(vol.total_volume)}.${basisTxt} Map only.</div>
+        </div>`;
+    };
     if (va.waiting) {
       vmapHtml = `
-        <div class="session-desk-panel">
-          <div class="session-desk-panel-label"><span>Value map (TPO)</span><span>${va.n_bars || 0}/30 bars</span></div>
-          <div class="session-desk-sub">Under 30 one-minute bars this map waits (${va.n_bars || 0}/30).</div>
+        <div class="sd-vmap-grid">
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Minutes at each price (TPO)</span><span>${va.n_bars || 0}/30 bars</span></div>
+            <div class="session-desk-sub">Under 30 one-minute bars this map waits (${va.n_bars || 0}/30).</div>
+          </div>
+          ${renderVpPanel(spotForVp)}
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
+            <div class="session-desk-sub">Waiting for the cash TPO path before the book rail paints.</div>
+          </div>
+        </div>`;
+      candleHtml = `
+        <div class="session-desk-panel sd-candle-panel">
+          <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+          <div class="session-desk-sub">Waiting for the cash session path (${va.n_bars || 0}/30).</div>
         </div>`;
     } else {
       const bins = va.bins || [];
@@ -649,6 +725,8 @@
           </div>`;
       }).join("");
 
+      const vpPanel = renderVpPanel(spotPx);
+
       // Today's vertical candle on the floored axis (0.4% half-range) so off-scale pins match.
       const sessHi = Number(va.high || 0), sessLo = Number(va.low || 0);
       const hi = Number(va.axis_high != null ? va.axis_high : sessHi);
@@ -665,6 +743,17 @@
         const above = Number(o.price) >= midPx;
         return `<div class="sd-off-scale is-${above ? "top" : "bot"}"><b>${fmt(o.price)}</b> ${esc(o.label)} · ${above ? "↑" : "↓"} off scale</div>`;
       }).join("");
+      candleHtml = `
+        <div class="session-desk-panel sd-candle-panel">
+          <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+          <div class="session-desk-sub">Open ${fmt(op)} · Close ${fmt(cl)}</div>
+          <div class="sd-candle-stage" style="height:${cH}px">
+            <div class="sd-candle-wick" style="top:${cy(hi).toFixed(1)}px;height:${Math.max(2, cy(lo) - cy(hi)).toFixed(1)}px"></div>
+            <div class="sd-candle-body ${up ? "is-up" : "is-down"}" style="top:${bTop.toFixed(1)}px;height:${bH.toFixed(1)}px"></div>
+          </div>
+          <div class="session-desk-sub" style="font-family:var(--mono)">H ${fmt(hi)} · L ${fmt(lo)}</div>
+          ${offItems}
+        </div>`;
 
       const bl = va.book_levels || {};
       const railList = [
@@ -701,27 +790,25 @@
             <div class="sd-tpo-list">${tpoRows || `<div class="session-desk-sub">No histogram bins.</div>`}</div>
             <div class="session-desk-sub" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
               <span>${esc(va.shape)} · time-at-POC ${esc(va.concentration)}</span>
-              ""
             </div>
           </div>
-          <div class="session-desk-panel sd-candle-panel">
-            <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
-            <div class="session-desk-sub">Open ${fmt(op)} · Close ${fmt(cl)}</div>
-            <div class="sd-candle-stage" style="height:${cH}px">
-              <div class="sd-candle-wick" style="top:${cy(hi).toFixed(1)}px;height:${Math.max(2, cy(lo) - cy(hi)).toFixed(1)}px"></div>
-              <div class="sd-candle-body ${up ? "is-up" : "is-down"}" style="top:${bTop.toFixed(1)}px;height:${bH.toFixed(1)}px"></div>
-            </div>
-            <div class="session-desk-sub" style="font-family:var(--mono)">H ${fmt(hi)} · L ${fmt(lo)}</div>
-            ${offItems}
-          </div>
+          ${vpPanel}
           <div class="session-desk-panel">
             <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
             <div class="sd-rail-list">${railList}</div>
             <div class="session-desk-sub" style="margin-top:6px">
               Top put OI ${fmt(lv.support_top)} · Top call OI ${fmt(lv.resistance_top)}. ${priorTxt}${weekTxt}${bl.expired_note ? " Near-expiry walls that print as zero are shown as —." : ""}
             </div>
-            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC · purple prior POC · light blue value area.</div>
+            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC/VPOC · purple prior POC · light blue value area · green VP.</div>
           </div>
+        </div>`;
+    }
+
+    if (!candleHtml) {
+      candleHtml = `
+        <div class="session-desk-panel sd-candle-panel">
+          <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+          <div class="session-desk-sub">Candle unavailable.</div>
         </div>`;
     }
 
@@ -789,13 +876,14 @@
             <div class="session-desk-panel-label"><span>Rupees added, nearest expiry</span><span>Additions only · ≥20% share</span></div>
             ${flowHtml}
           </div>
+          ${candleHtml}
           <div class="session-desk-panel">
             <div class="session-desk-panel-label"><span>Futures, aggregate OI</span><span>Near px · All serial OI</span></div>
             ${futHtml}
           </div>
         </div>
       </div>
-      <div class="session-desk-foot">Map of big-money prints, time, standing OI, flow, and futures inventory · Sign model: ${esc(desk.sign || "short_call_short_put")} · Not a forecast.</div>`;
+      <div class="session-desk-foot">Map of big-money prints, time, volume, standing OI, flow, and futures inventory · Sign model: ${esc(desk.sign || "short_call_short_put")} · Not a forecast.</div>`;
   }
 
   function paintSessionMap(sym, desk) {
@@ -2295,6 +2383,147 @@
     }
   }
 
+  function renderSessionQaThread() {
+    const thread = document.getElementById("home-session-qa-thread");
+    const meta = document.getElementById("home-session-qa-meta");
+    if (!thread) return;
+    const rows = state.sessionQaThread || [];
+    if (!rows.length) {
+      thread.innerHTML = '<div class="session-desk-sub">Pick an FAQ chip or type a question about this session.</div>';
+      if (meta) meta.textContent = "";
+      return;
+    }
+    thread.innerHTML = rows.map((r) => {
+      if (r.role === "user") {
+        return `<div style="align-self:flex-end;max-width:92%;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:0.82rem">${esc(r.text)}</div>`;
+      }
+      const badge = r.source === "genai" ? "GenAI" : (r.source === "refuse" ? "Refuse" : "Heuristic");
+      const badgeColor = r.source === "genai" ? "var(--spark)" : (r.source === "refuse" ? "var(--stop)" : "var(--ink-mute)");
+      return `<div style="align-self:flex-start;max-width:96%;background:rgba(0,0,0,0.18);border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;font-size:0.68rem;color:var(--ink-mute)">
+          <span style="font-weight:800;color:${badgeColor}">${badge}</span>
+          ${r.faq_id ? `<span>FAQ · ${esc(r.faq_id)}</span>` : ""}
+          ${r.model ? `<span>${esc(r.model)}</span>` : ""}
+          ${r.context_as_of ? `<span>as-of ${esc(r.context_as_of)}</span>` : ""}
+        </div>
+        <div style="font-size:0.82rem;line-height:1.5;color:var(--ink);white-space:pre-wrap">${esc(r.text)}</div>
+      </div>`;
+    }).join("");
+    thread.scrollTop = thread.scrollHeight;
+    const last = [...rows].reverse().find((r) => r.role === "assistant");
+    if (meta && last) {
+      meta.textContent = `${last.source || ""}${last.context_as_of ? " · " + last.context_as_of : ""}`;
+    }
+  }
+
+  async function ensureSessionQaFaqs(force) {
+    const host = document.getElementById("home-session-qa-faqs");
+    if (!host) return;
+    if (force) state.sessionQaFaqs = null;
+    if (!state.sessionQaFaqs) {
+      try {
+        const res = await fetch(`/api/session-qa/faqs?_=${Date.now()}`);
+        const data = await res.json().catch(() => ({}));
+        state.sessionQaFaqs = Array.isArray(data.faqs) ? data.faqs : [];
+      } catch (e) {
+        console.warn("lite session-qa faqs:", e);
+        state.sessionQaFaqs = [];
+      }
+    }
+    host.innerHTML = (state.sessionQaFaqs || []).map((f) => {
+      const genai = f.genai
+        ? ' <span class="session-qa-chip-genai" title="LLM rephrases this answer">GenAI</span>'
+        : "";
+      return `<button type="button" class="btn btn-secondary session-qa-chip" data-faq-id="${esc(f.id)}"
+        style="font-size:0.7rem;padding:4px 9px;display:inline-flex;align-items:center;gap:6px">${esc(f.label)}${genai}</button>`;
+    }).join("");
+    host.querySelectorAll(".session-qa-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-faq-id");
+        const faq = (state.sessionQaFaqs || []).find((x) => x.id === id);
+        askSessionQa({ faq_id: id, question: faq ? faq.question : "" });
+      });
+    });
+  }
+
+  function clearSessionQa() {
+    state.sessionQaThread = [];
+    const input = document.getElementById("home-session-qa-input");
+    if (input) input.value = "";
+    renderSessionQaThread();
+  }
+
+  function openSessionQaMore() {
+    const more = document.getElementById("home-session-qa-more");
+    if (more) more.open = true;
+  }
+
+  async function askSessionQa({ question, faq_id } = {}) {
+    if (state.sessionQaBusy) return;
+    const input = document.getElementById("home-session-qa-input");
+    const symSel = document.getElementById("home-session-qa-symbol");
+    const sym = ((symSel && symSel.value) || state.sessionQaSymbol || "NIFTY").toUpperCase();
+    state.sessionQaSymbol = SYMBOLS.includes(sym) ? sym : "NIFTY";
+    const q = (question != null ? String(question) : (input ? input.value : "")).trim();
+    if (!q && !faq_id) return;
+    state.sessionQaBusy = true;
+    const askBtn = document.getElementById("home-session-qa-ask-btn");
+    if (askBtn) askBtn.disabled = true;
+    const displayQ = q || (faq_id ? `FAQ: ${faq_id}` : "…");
+    state.sessionQaThread.push({ role: "user", text: displayQ });
+    openSessionQaMore();
+    renderSessionQaThread();
+    if (input && question == null) input.value = "";
+    try {
+      const history = (state.sessionQaThread || [])
+        .filter((r) => r.role === "user" || r.role === "assistant")
+        .slice(-6)
+        .map((r) => ({ role: r.role, content: r.text }));
+      if (history.length && history[history.length - 1].role === "user") history.pop();
+      const res = await fetch("/api/session-qa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: state.sessionQaSymbol,
+          question: q || undefined,
+          faq_id: faq_id || undefined,
+          history,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        state.sessionQaThread.push({
+          role: "assistant",
+          text: data.detail || data.error || `Ask failed (${res.status})`,
+          source: "refuse",
+        });
+      } else {
+        state.sessionQaThread.push({
+          role: "assistant",
+          text: data.answer || "(empty)",
+          source: data.source || "heuristic",
+          faq_id: data.faq_id || null,
+          model: data.model || null,
+          context_as_of: data.context_as_of || null,
+        });
+      }
+      if (state.sessionQaThread.length > 24) {
+        state.sessionQaThread = state.sessionQaThread.slice(-24);
+      }
+    } catch (e) {
+      state.sessionQaThread.push({
+        role: "assistant",
+        text: e.message || "network error",
+        source: "refuse",
+      });
+    } finally {
+      state.sessionQaBusy = false;
+      if (askBtn) askBtn.disabled = false;
+      openSessionQaMore();
+      renderSessionQaThread();
+    }
+  }
+
   async function loadHome() {
     // One Home poll at a time: a slow cockpit-data must not let an older response
     // repaint over a newer one.
@@ -2588,6 +2817,8 @@
   function refreshActive() {
     clearTimers();
     if (state.tab === "home") {
+      ensureSessionQaFaqs();
+      renderSessionQaThread();
       loadHome();
       state.timers.home = setInterval(loadHome, HOME_POLL_MS);
     } else if (SYMBOLS.includes(state.tab)) {
@@ -2691,6 +2922,31 @@
       const freeze = ev.target.closest("[data-lite-freeze]");
       if (freeze) { freezeLiteExpiry(freeze.getAttribute("data-lite-freeze")); return; }
     });
+
+    const qaAsk = document.getElementById("home-session-qa-ask-btn");
+    if (qaAsk) qaAsk.addEventListener("click", () => askSessionQa());
+    const qaInput = document.getElementById("home-session-qa-input");
+    if (qaInput) {
+      qaInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          askSessionQa();
+        }
+      });
+    }
+    const qaClear = document.getElementById("home-session-qa-clear-btn");
+    if (qaClear) {
+      qaClear.addEventListener("click", () => clearSessionQa());
+    }
+    const qaSym = document.getElementById("home-session-qa-symbol");
+    if (qaSym) {
+      qaSym.addEventListener("change", () => {
+        const next = (qaSym.value || "NIFTY").toUpperCase();
+        state.sessionQaSymbol = SYMBOLS.includes(next) ? next : "NIFTY";
+      });
+    }
+    ensureSessionQaFaqs(true);
+    renderSessionQaThread();
 
     const hash = (location.hash || "").replace(/^#/, "").toUpperCase();
     if (SYMBOLS.includes(hash)) switchTab(hash);

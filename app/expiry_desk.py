@@ -1110,6 +1110,84 @@ def session_off_scale(levels, mid: float, half: float) -> list[dict]:
     return off
 
 
+def _bucket_histogram_bins(
+    centers,
+    weights,
+    bin_pts: float,
+    *,
+    weight_key: str,
+    max_rungs: int = 14,
+) -> list[dict]:
+    """Collapse raw histogram centers into ≤ max_rungs visual rungs (same as TPO)."""
+    raw = list(centers or [])
+    wts = list(weights or [])
+    if not raw or len(raw) != len(wts):
+        return []
+    bp = float(bin_pts)
+    group = max(1, (len(raw) + max_rungs - 1) // max_rungs)
+    bins: list[dict] = []
+    for i in range(0, len(raw), group):
+        px_slice = raw[i : i + group]
+        wt_slice = wts[i : i + group]
+        bins.append({
+            "price": round(float(sum(px_slice) / len(px_slice)), 1),
+            "lo": round(float(min(px_slice)) - bp / 2.0, 1),
+            "hi": round(float(max(px_slice)) + bp / 2.0, 1),
+            weight_key: round(float(sum(wt_slice)), 1),
+        })
+    bins.sort(key=lambda r: r["price"], reverse=True)
+    return bins
+
+
+def _session_volume_desk(symbol: str, day: str, *, allow_basis: bool = True) -> dict:
+    """Today's futures volume-at-price histogram for the session map card."""
+    from analytics.structural_tape import load_futures_bars
+    from analytics.volume_profile import bin_pts_for, volume_histogram
+
+    key = _key(symbol)
+    step = float(config.strike_step_for(symbol))
+    bp = bin_pts_for(key, step)
+    bars = load_futures_bars(key, day)
+    n_bars = 0 if bars is None else int(len(bars))
+    if bars is None or n_bars < 20:
+        return {"waiting": True, "n_bars": n_bars, "bin_pts": bp}
+    hist = volume_histogram(bars, bin_pts=bp)
+    if not hist:
+        return {"waiting": True, "n_bars": n_bars, "bin_pts": bp}
+
+    basis = None
+    if allow_basis:
+        try:
+            from analytics.level_ledger import _day_basis
+
+            basis = _day_basis(key, day)
+        except Exception:
+            basis = None
+    shift = float(basis) if basis is not None else 0.0
+    centers = [float(c) - shift for c in hist["centers"]]
+    volumes = [float(v) for v in hist["volumes"]]
+    bins = _bucket_histogram_bins(centers, volumes, bp, weight_key="volume")
+
+    def _shift(px):
+        if px is None:
+            return None
+        return round(float(px) - shift, 1)
+
+    return {
+        "waiting": False,
+        "n_bars": int(hist.get("n_bars") or n_bars),
+        "bin_pts": bp,
+        "vpoc": _shift(hist.get("vpoc")),
+        "vah": _shift(hist.get("vah")),
+        "val": _shift(hist.get("val")),
+        "total_volume": hist.get("total_volume"),
+        "basis": round(float(basis), 1) if basis is not None else None,
+        "basis_adjusted": basis is not None,
+        "source": "futures_volume",
+        "bins": bins,
+    }
+
+
 def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> dict:
     """Every-day strip: big-money profile, value map, standing OI + flow, futures board."""
     dt = _ist(now or getattr(dash, "fetched_at", None))
@@ -1168,19 +1246,11 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
             bins = []
             if prof and prof.get("centers") is not None and prof.get("counts") is not None:
                 # Bucket into at most ~14 visual rungs (preserving POC / VAL / VAH / spot visibility)
-                raw_bins = list(prof["centers"])
-                raw_counts = list(prof["counts"])
-                group = max(1, (len(raw_bins) + 13) // 14)
-                for i in range(0, len(raw_bins), group):
-                    px_slice = raw_bins[i:i + group]
-                    cnt_slice = raw_counts[i:i + group]
-                    bins.append({
-                        "price": round(float(sum(px_slice) / len(px_slice)), 1),
-                        "lo": round(float(min(px_slice)) - bp / 2.0, 1),
-                        "hi": round(float(max(px_slice)) + bp / 2.0, 1),
-                        "minutes": int(sum(cnt_slice)),
-                    })
-                bins.sort(key=lambda r: r["price"], reverse=True)
+                bins = _bucket_histogram_bins(
+                    prof["centers"], prof["counts"], bp, weight_key="minutes",
+                )
+                for row in bins:
+                    row["minutes"] = int(round(float(row.pop("minutes", 0))))
             def _level_px(raw):
                 try:
                     val = float(raw)
@@ -1243,6 +1313,10 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
         or getattr(dash, "replay_mode", False)
         or str(getattr(dash, "mode", "") or "").lower() == "replay"
     )
+    try:
+        out["volume"] = _session_volume_desk(symbol, day, allow_basis=allow_basis)
+    except Exception:
+        out["volume"] = {"waiting": True, "n_bars": 0}
     out["big_money"] = _big_money_profile(symbol, day, spot, allow_basis=allow_basis)
     out["flow"] = _flow_windows(symbol, day, spot, band, lot, is_expiry, source)
     out["futures"] = _futures_windows(symbol, day, dt, is_expiry, source)

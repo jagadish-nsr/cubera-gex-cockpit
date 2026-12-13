@@ -38,6 +38,10 @@ def test_lite_static_assets_exist_and_contract():
 
     html = LITE_HTML.read_text(encoding="utf-8")
     assert 'id="home-alert-log"' in html
+    assert 'id="home-session-qa-panel"' in html
+    assert 'id="home-session-qa-ask-btn"' in html
+    assert 'id="home-session-qa-clear-btn"' in html
+    assert 'id="home-session-qa-more"' in html
     assert 'id="home-strike-sr-grid"' in html
     assert 'id="home-preopen-narrative"' in html
     assert 'id="home-sector-table"' in html
@@ -57,6 +61,10 @@ def test_lite_static_assets_exist_and_contract():
     assert "homeAlertHistory" in js
     assert "mergeHomeAlertRows" in js
     assert "isHomeAlertNoise" in js
+    assert "/api/session-qa" in js
+    assert "askSessionQa" in js
+    assert "clearSessionQa" in js
+    assert "ensureSessionQaFaqs" in js
     assert "parseAlertTime" in js and "sortHomeAlerts" in js  # newest-first log
     assert "HOME_ALERT_VISIBLE" in js
     assert "paintHomeKpis" in js and "homeKpiPairs" in js
