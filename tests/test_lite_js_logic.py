@@ -214,7 +214,8 @@ def test_session_map_binds_book_levels():
         value: { waiting: false, n_bars: 40, bin_pts: 5, poc: 24550, val: 24500, vah: 24600,
           open: 24500, high: 24650, low: 24480, close: 24550, live_spot: 24550, shape: "balanced",
           concentration: "mid", bins: [{ price: 24550, lo: 24545, hi: 24555, minutes: 12 }],
-          book_levels: { call_wall: 24700, put_wall: 24400, flip: 24520, magnet: 24600, max_pain: 24550,
+          book_levels: { call_wall: 24700, put_wall: 24400, flip: 24520, dex_flip: 24510, magnet: 24600, max_pain: 24550,
+            call_delta_wall: 24650, put_delta_wall: 24450,
             support_w: 24400, resistance_w: 24700 } },
         big_money: { waiting: false, heaviest: { price: 24610, spot_equiv: 24560, total: 312.4, buy: 100, sell: 100, mid: 112.4 },
           step: 25, n_print: 12, sum_cr: 312.4 },
@@ -227,7 +228,8 @@ def test_session_map_binds_book_levels():
     """)
     html = out["html"]
     # Pro sessionDeskHtml panels: walls on the levels rail, flow leader, futures quadrant.
-    for needle in ("Call wall", "24,700", "Put wall", "24,400", "Flip", "24,520",
+    for needle in ("Call wall", "24,700", "Put wall", "24,400", "Gamma flip", "24,520",
+                   "DEX flip", "24,510", "Call δ-wall", "24,650", "Put δ-wall", "24,450",
                    "POC", "24,550", "spot-equivalent", "24,560",
                    "Day leader", "24,500", "Long Build-Up", "sd-stack", "session-desk-panel"):
         assert needle in html, needle

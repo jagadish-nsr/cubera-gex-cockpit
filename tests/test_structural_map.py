@@ -9,6 +9,9 @@ def test_build_structural_map_lists_known_levels_and_spot_distance():
         call_wall=25300,
         put_wall=25050,
         gamma_flip=25140,
+        dex_flip=25120,
+        call_delta_wall=25250,
+        put_delta_wall=25000,
         prior_marks={"high": 25280, "low": 25040, "close": 25120, "date": "2026-11-14"},
         day_ohlc={"high": 25268, "low": 25092, "open": 25100},
         value_area={"poc": 25170, "vah": 25210, "val": 25120, "inside": True, "date": "2026-11-14"},
@@ -18,6 +21,9 @@ def test_build_structural_map_lists_known_levels_and_spot_distance():
     assert "call_wall" in ids
     assert "put_wall" in ids
     assert "gamma_flip" in ids
+    assert "dex_flip" in ids
+    assert "call_delta_wall" in ids
+    assert "put_delta_wall" in ids
     assert "prior_high" in ids
     assert "prior_low" in ids
     assert "value_area" in ids
@@ -26,6 +32,7 @@ def test_build_structural_map_lists_known_levels_and_spot_distance():
     chips = {c["id"]: c for c in out["chips"]}
     assert chips["call_wall"]["dist_pts"] == 150.0
     assert chips["call_wall"]["dist_text"] == "+150 pts"
+    assert chips["dex_flip"]["dist_pts"] == -30.0
     assert "inside prior value area" in out["summary"].lower()
     assert "Reaction candidates only" in out["summary"]
 

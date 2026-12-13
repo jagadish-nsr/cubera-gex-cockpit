@@ -169,8 +169,8 @@ def _find_overlaps(levels: list[dict], tol: float) -> list[dict]:
             continue
         prices = [p for m in members for p in _member_prices(m)]
         lo, hi = min(prices), max(prices)
-        # Prefer GEX / session labels first for a readable chip title.
-        kind_rank = {"gex": 0, "session": 1, "tpo": 2, "vp": 3, "sd": 4, "oi": 5}
+        # Prefer GEX / DEX / session labels first for a readable chip title.
+        kind_rank = {"gex": 0, "dex": 1, "session": 2, "tpo": 3, "vp": 4, "sd": 5, "oi": 6}
         members_sorted = sorted(
             members,
             key=lambda m: (kind_rank.get(m.get("kind"), 9), m["label"]),
@@ -320,7 +320,10 @@ def _sd_levels(supply_demand: list[dict] | None) -> list[dict]:
 _BASE_TAG = {
     "call_wall": ("CW", "stop"),
     "put_wall": ("PW", "go"),
-    "gamma_flip": ("Flip", "spark"),
+    "gamma_flip": ("G-Flip", "spark"),
+    "dex_flip": ("D-Flip", "spark"),
+    "call_delta_wall": ("CδW", "stop"),
+    "put_delta_wall": ("PδW", "go"),
     "magnet": ("Mag", "purple"),
     "max_pain": ("MP", "mute"),
     "prior_high": ("PDH", "warn"),
@@ -769,6 +772,9 @@ def build_structural_map(
     call_wall: float | None = None,
     put_wall: float | None = None,
     gamma_flip: float | None = None,
+    dex_flip: float | None = None,
+    call_delta_wall: float | None = None,
+    put_delta_wall: float | None = None,
     magnet: float | None = None,
     max_pain: float | None = None,
     prior_marks: dict | None = None,
@@ -812,6 +818,9 @@ def build_structural_map(
         _point("call_wall", "Call wall", "gex", _f(call_wall), source="GEX"),
         _point("put_wall", "Put wall", "gex", _f(put_wall), source="GEX"),
         _point("gamma_flip", "Call−put balance", "gex", _f(gamma_flip), source="GEX"),
+        _point("dex_flip", "DEX inventory balance", "dex", _f(dex_flip), source="DEX"),
+        _point("call_delta_wall", "Call δ-wall", "dex", _f(call_delta_wall), source="DEX"),
+        _point("put_delta_wall", "Put δ-wall", "dex", _f(put_delta_wall), source="DEX"),
         _point("magnet", "Magnet", "gex", _f(magnet), source="GEX"),
         _point("max_pain", "Max pain", "gex", _f(max_pain), source="GEX"),
         _point("prior_high", "Prior high", "session", _f(prior.get("high")), source="PDH", date=prior_day),

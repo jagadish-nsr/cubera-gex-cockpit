@@ -366,6 +366,41 @@ def test_bucket_histogram_bins_caps_rungs_and_preserves_order():
     assert bins[-1]["hi"] == pytest.approx(105.0 + 2.5)
 
 
+def test_bucket_histogram_bins_accepts_numpy_arrays():
+    """TPO profile returns ndarray centers/counts — must not truth-test them."""
+    import numpy as np
+    from app.expiry_desk import _bucket_histogram_bins
+
+    centers = np.array([100.0 + i * 5.0 for i in range(10)], dtype=float)
+    counts = np.arange(1, 11, dtype=float)
+    bins = _bucket_histogram_bins(centers, counts, 5.0, weight_key="minutes")
+    assert len(bins) >= 1
+    assert bins[0]["price"] > bins[-1]["price"]
+    assert bins[-1]["minutes"] == pytest.approx(1.0)
+
+
+def test_shared_session_bins_align_tpo_and_vp_on_one_ladder():
+    """Cash TPO + basis-shifted VP snap onto the same visual rungs."""
+    import numpy as np
+    from app.expiry_desk import _shared_session_bins
+
+    # Real TPO centers are bin midpoints (… + 0.5 * bin_pts).
+    tpo_c = np.array([102.5, 107.5, 112.5, 117.5], dtype=float)
+    tpo_m = np.array([4.0, 8.0, 2.0, 1.0], dtype=float)
+    # Off-grid after a 1.2-pt basis shift — must snap back onto 5-pt centers.
+    vp_c = [101.3, 106.3, 111.3]  # → 102.5, 107.5, 112.5
+    vp_v = [1000.0, 500.0, 200.0]
+    bins = _shared_session_bins(tpo_c, tpo_m, vp_c, vp_v, 5.0, max_rungs=14)
+    assert len(bins) == 4
+    by_px = {b["price"]: b for b in bins}
+    assert by_px[102.5]["minutes"] == 4
+    assert by_px[102.5]["volume"] == pytest.approx(1000.0)
+    assert by_px[107.5]["minutes"] == 8
+    assert by_px[107.5]["volume"] == pytest.approx(500.0)
+    assert by_px[117.5]["minutes"] == 1
+    assert by_px[117.5]["volume"] == pytest.approx(0.0)
+
+
 def test_study_live_emits_trade_action(desk):
     """_study surfaces the replay action (ENTER/HOLD/EXIT/—) as study_trade."""
     from app.expiry_desk import _study
