@@ -36,6 +36,13 @@ BASIS_MAX_FRAC = 0.02  # |futures - cash| / spot above this is implausible -> re
 MAX_FUT_LAG_MIN = 30  # today's futures bars older than this vs the cash tape -> no developing VPOC
 MIN_FULL_DAY_15M = 20  # a regular session has 25 completed 15m bars; fewer = partial coverage
 _LAST_CAPTURE: dict[str, str] = {}
+_LAST_STRUCT_CAPTURE: dict[str, str] = {}
+
+STRUCTURAL_TARGET_ELIGIBLE = frozenset({
+    "TPO_POC", "TPO_VAH", "TPO_VAL",
+    "VPOC", "VP_VAH", "VP_VAL",
+    "VP_HVN_1", "VP_HVN_2", "VP_HVN_3",
+})
 
 
 # ── pure logic ──────────────────────────────────────────────────────────────
@@ -237,23 +244,31 @@ def _day_basis(sym: str, day: str) -> float | None:
 
 
 def _vpoc_for_day(sym: str, day: str, step: float) -> float | None:
+    prof = _vp_profile_for_day(sym, day, step)
+    return float(prof["vpoc"]) if prof and prof.get("vpoc") else None
+
+
+def _vp_profile_for_day(sym: str, day: str, step: float) -> dict | None:
     from analytics.structural_tape import load_futures_bars
     from analytics.volume_profile import bin_pts_for, profile_from_bars
 
     bars = load_futures_bars(sym, day)
     if bars is None:
         return None
-    prof = profile_from_bars(
+    return profile_from_bars(
         bars, symbol=sym, bin_pts=bin_pts_for(sym, step), strike_step=step, day=day
     )
-    return float(prof["vpoc"]) if prof and prof.get("vpoc") else None
 
 
 def _tpo_poc(closes: Any, sym: str) -> float | None:
-    from app.market_profile import BIN_PTS, tpo_histogram
-
-    h = tpo_histogram(closes, BIN_PTS.get(sym, 5.0))
+    h = _tpo_profile(closes, sym)
     return float(h["poc"]) if h and h.get("poc") else None
+
+
+def _tpo_profile(closes: Any, sym: str) -> dict | None:
+    from app.market_profile import BIN_PTS, day_profile
+
+    return day_profile(closes, BIN_PTS.get(sym, 5.0))
 
 
 def _bar_day(b: Any) -> str:
@@ -758,3 +773,400 @@ def ladder_payload(sym: str, spot: float | None) -> dict[str, Any]:
         float(spot) if spot else None, step, sr_rows, poc_rows, today=today,
         fvg_rows=fvg_rows, ob_rows=ob_rows, covered_days=covered,
     )
+
+
+# ── Structural Map 10-session chase ledger & daily snapshots ────────────────
+
+
+def _vp_entries_from_profile(prof: dict | None, basis: float | None) -> list[tuple[str, float, float, bool]]:
+    """Extract (level_type, cash_price, raw_price, target_eligible) from a VP profile."""
+    if not prof or basis is None:
+        return []
+    b = float(basis)
+    out: list[tuple[str, float, float, bool]] = []
+    for key, ltype in (("vpoc", "VPOC"), ("vah", "VP_VAH"), ("val", "VP_VAL")):
+        raw = prof.get(key)
+        if raw is not None and float(raw) > 0:
+            r = float(raw)
+            out.append((ltype, round(r - b, 1), round(r, 1), True))
+    for i, node in enumerate((prof.get("hvns") or [])[:3], start=1):
+        raw = node.get("price")
+        if raw is not None and float(raw) > 0:
+            r = float(raw)
+            out.append((f"VP_HVN_{i}", round(r - b, 1), round(r, 1), True))
+    for i, node in enumerate((prof.get("lvns") or [])[:2], start=1):
+        raw = node.get("price")
+        if raw is not None and float(raw) > 0:
+            r = float(raw)
+            out.append((f"VP_LVN_{i}", round(r - b, 1), round(r, 1), False))
+    return out
+
+
+_ALL_VP_TYPES = (
+    "VPOC", "VP_VAH", "VP_VAL",
+    "VP_HVN_1", "VP_HVN_2", "VP_HVN_3",
+    "VP_LVN_1", "VP_LVN_2",
+)
+_ALL_TPO_TYPES = ("TPO_POC", "TPO_VAH", "TPO_VAL")
+
+
+def capture_structural_levels(
+    sym: str,
+    spot: float,
+    *,
+    today: str | None = None,
+    snapshot_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist today's developing TPO/VP levels, seal prior day's as ACTIVE, and archive daily snapshot."""
+    from analytics.structural_tape import prior_futures_day
+    from data.journal import strike_sr_store as store
+
+    sym_u = config.index_key(sym)
+    today = today or datetime.now(IST).strftime("%Y-%m-%d")
+    step = float(config.strike_step_for(sym_u))
+    now_iso = datetime.now(IST).isoformat()
+    out: dict[str, Any] = {"developing": [], "sealed": [], "skipped": []}
+    prior_day = prior_futures_day(sym_u, today)
+
+    # ── Today TPO (POC, VAH, VAL) ──
+    tpo_today = None
+    try:
+        closes = _today_cash_closes(sym_u, today)
+        tpo_today = _tpo_profile(closes, sym_u) if len(closes) >= 30 else None
+        if tpo_today and tpo_today.get("poc"):
+            for key, ltype in (("poc", "TPO_POC"), ("vah", "TPO_VAH"), ("val", "TPO_VAL")):
+                px = tpo_today.get(key)
+                if px is not None and float(px) > 0:
+                    store.upsert_developing_structural_level(
+                        symbol=sym_u,
+                        level_type=ltype,
+                        session_date=today,
+                        price=float(px),
+                        target_eligible=True,
+                        meta={"source": "cash_1m_tpo", "n_bars": len(closes)},
+                    )
+                    out["developing"].append((ltype, float(px)))
+        else:
+            for ltype in _ALL_TPO_TYPES:
+                store.delete_developing_structural_level(sym_u, ltype, today)
+            out["skipped"].append("TPO_today:not_enough_today_bars")
+    except Exception:
+        log.debug("level_ledger structural today TPO failed", exc_info=True)
+        out["skipped"].append("TPO_today")
+
+    # ── Prior sealed TPO (POC, VAH, VAL) ──
+    tpo_prior = None
+    prior_close: float | None = None
+    if prior_day:
+        try:
+            cf = _cash_frame(sym_u, prior_day)
+            tpo_prior = _tpo_profile(cf["close"], sym_u) if cf is not None else None
+            prior_close = _last_close(cf) if cf is not None else None
+            if not tpo_prior or prior_close is None:
+                out["skipped"].append(f"TPO_prior:no_cash_day_{prior_day}")
+            else:
+                for key, ltype in (("poc", "TPO_POC"), ("vah", "TPO_VAH"), ("val", "TPO_VAL")):
+                    px = tpo_prior.get(key)
+                    if px is not None and float(px) > 0:
+                        px_f = float(px)
+                        if store.seal_structural_level(
+                            symbol=sym_u,
+                            level_type=ltype,
+                            session_date=prior_day,
+                            price=px_f,
+                            origin=origin_vs_spot(px_f, prior_close),
+                            anchor_ts=_prior_session_end(prior_day),
+                            target_eligible=True,
+                            meta={"source": "cash_1m_tpo", "sealed_at": now_iso, "prior_close": prior_close},
+                        ):
+                            out["sealed"].append((ltype, prior_day, px_f))
+        except Exception:
+            log.debug("level_ledger structural prior TPO failed", exc_info=True)
+            out["skipped"].append("TPO_prior")
+
+    # ── Prior sealed VP & Today developing VP (cash-basis adjusted; fail loud if no basis) ──
+    vp_prior = None
+    basis_prior: float | None = None
+    vp_today = None
+    basis_today: float | None = None
+    try:
+        if prior_day:
+            vp_prior = _vp_profile_for_day(sym_u, prior_day, step)
+            basis_prior = _day_basis(sym_u, prior_day) if vp_prior else None
+            if vp_prior and prior_close is None:
+                prior_close = _last_close(_cash_frame(sym_u, prior_day))
+            if vp_prior and basis_prior is not None and prior_close is not None:
+                for ltype, px, raw_px, elig in _vp_entries_from_profile(vp_prior, basis_prior):
+                    if store.seal_structural_level(
+                        symbol=sym_u,
+                        level_type=ltype,
+                        session_date=prior_day,
+                        price=px,
+                        raw_price=raw_px,
+                        basis=basis_prior,
+                        origin=origin_vs_spot(px, prior_close),
+                        anchor_ts=_prior_session_end(prior_day),
+                        target_eligible=elig,
+                        meta={"source": "futures_volume", "basis_day": prior_day,
+                              "sealed_at": now_iso, "prior_close": prior_close},
+                    ):
+                        out["sealed"].append((ltype, prior_day, px))
+            elif vp_prior:
+                out["skipped"].append("VP_prior:no_basis_or_prior_close")
+
+        vp_today = _vp_profile_for_day(sym_u, today, step)
+        basis_today = _day_basis(sym_u, today) if vp_today else None
+        if vp_today and basis_today is not None:
+            seen_types: set[str] = set()
+            for ltype, px, raw_px, elig in _vp_entries_from_profile(vp_today, basis_today):
+                seen_types.add(ltype)
+                store.upsert_developing_structural_level(
+                    symbol=sym_u,
+                    level_type=ltype,
+                    session_date=today,
+                    price=px,
+                    raw_price=raw_px,
+                    basis=basis_today,
+                    target_eligible=elig,
+                    meta={"source": "futures_volume", "basis_day": today},
+                )
+                out["developing"].append((ltype, px))
+            for ltype in _ALL_VP_TYPES:
+                if ltype not in seen_types:
+                    store.delete_developing_structural_level(sym_u, ltype, today)
+        else:
+            for ltype in _ALL_VP_TYPES:
+                store.delete_developing_structural_level(sym_u, ltype, today)
+            out["skipped"].append("VP_today:no_fresh_futures_or_basis")
+    except Exception:
+        log.debug("level_ledger structural VP capture failed", exc_info=True)
+        out["skipped"].append("VP")
+
+    try:
+        n_stale = store.delete_stale_developing_structural_levels(sym_u, today)
+        if n_stale:
+            out["skipped"].append(f"stale_developing_structural_dropped:{n_stale}")
+    except Exception:
+        log.debug("level_ledger stale structural cleanup failed", exc_info=True)
+
+    # ── Daily snapshot archive (permanent record in structural_daily_snapshots) ──
+    try:
+        spot_f = float(spot) if spot and float(spot) > 0 else None
+        inside_tpo = (
+            bool(float(tpo_prior["val"]) <= spot_f <= float(tpo_prior["vah"]))
+            if (spot_f and tpo_prior and tpo_prior.get("val") is not None and tpo_prior.get("vah") is not None)
+            else None
+        )
+        inside_vp = None
+        if spot_f and vp_prior and basis_prior is not None and vp_prior.get("val") and vp_prior.get("vah"):
+            vp_lo = float(vp_prior["val"]) - float(basis_prior)
+            vp_hi = float(vp_prior["vah"]) - float(basis_prior)
+            inside_vp = bool(vp_lo <= spot_f <= vp_hi)
+
+        shape_str = None
+        if tpo_today:
+            from app.market_profile import profile_regime
+            reg = profile_regime(tpo_today)
+            if reg:
+                shape_str = f"{reg['shape']} · {reg['pin']}"
+
+        snap_payload: dict[str, Any] = {
+            "symbol": sym_u,
+            "session_date": today,
+            "prior_day": prior_day,
+            "tpo_today": tpo_today,
+            "tpo_prior": tpo_prior,
+            "vp_today": vp_today,
+            "vp_today_basis": basis_today,
+            "vp_prior": vp_prior,
+            "vp_prior_basis": basis_prior,
+        }
+        if isinstance(snapshot_context, dict):
+            snap_payload.update(snapshot_context)
+        store.upsert_structural_daily_snapshot(
+            symbol=sym_u,
+            session_date=today,
+            spot=spot_f,
+            basis=basis_today if basis_today is not None else basis_prior,
+            inside_tpo_va=inside_tpo,
+            inside_vp_va=inside_vp,
+            tpo_shape=shape_str,
+            payload=snap_payload,
+        )
+    except Exception:
+        log.debug("level_ledger structural daily snapshot failed", exc_info=True)
+
+    return out
+
+
+def capture_structural_levels_throttled(
+    sym: str,
+    spot: float,
+    tip: str,
+    *,
+    snapshot_context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """One structural capture per closed-5m tip per symbol."""
+    if _LAST_STRUCT_CAPTURE.get(sym) == tip:
+        return None
+    _LAST_STRUCT_CAPTURE[sym] = tip
+    return capture_structural_levels(sym, spot, snapshot_context=snapshot_context)
+
+
+def heal_out_of_session_structural_mitigations(sym: str) -> list[dict[str, Any]]:
+    """Reopen structural levels whose swept/run stamp came from an out-of-session bar."""
+    from data.journal import strike_sr_store as store
+
+    healed: list[dict[str, Any]] = []
+    for row in store.list_structural_levels(sym, statuses=("swept", "run")):
+        ts = _parse_iso(row.get("mitigated_ts"))
+        if ts is None or in_session(ts):
+            continue
+        store.reopen_structural_level(int(row["id"]))
+        healed.append({
+            "id": row["id"], "type": row["level_type"], "price": row["price"],
+            "was": row["status"], "mitigated_ts": row.get("mitigated_ts"),
+        })
+    return healed
+
+
+def apply_structural_mitigation(sym: str, bars_15m: Sequence[Any]) -> list[dict[str, Any]]:
+    """Sweep/run check on every ACTIVE structural level using completed 15m cash bars."""
+    from data.journal import strike_sr_store as store
+
+    heal_out_of_session_structural_mitigations(sym)
+    step = float(config.strike_step_for(sym))
+    events: list[dict[str, Any]] = []
+    for row in store.list_structural_levels(sym, statuses=("active",)):
+        origin = row.get("origin")
+        if origin not in ("BELOW", "ABOVE"):
+            continue
+        res = classify_mitigation(
+            float(row["price"]), origin, bars_15m, step, after_ts=_parse_iso(row.get("anchor_ts"))
+        )
+        if res and res["status"] in ("run", "swept"):
+            store.mark_structural_level(int(row["id"]), res["status"], res["ts"])
+            events.append({"type": row["level_type"], "price": row["price"], **res})
+        else:
+            want = res["ts"] if res else None
+            if (row.get("pending_run_ts") or None) != want:
+                store.set_structural_level_pending(int(row["id"]), want)
+    return events
+
+
+_STRUCT_LABEL = {
+    "TPO_POC": "TPO POC",
+    "TPO_VAH": "TPO VAH",
+    "TPO_VAL": "TPO VAL",
+    "VPOC": "VPOC",
+    "VP_VAH": "VP VAH",
+    "VP_VAL": "VP VAL",
+    "VP_HVN_1": "HVN 1",
+    "VP_HVN_2": "HVN 2",
+    "VP_HVN_3": "HVN 3",
+    "VP_LVN_1": "LVN 1",
+    "VP_LVN_2": "LVN 2",
+}
+
+
+def structural_chase_state(
+    sym: str,
+    spot: float | None,
+    *,
+    today: str | None = None,
+    covered_days: set[str] | None = None,
+) -> dict[str, Any]:
+    """Return 10-session carried/developing/mitigated TPO+VP levels and NEXT/CHASE state."""
+    from data.journal import strike_sr_store as store
+
+    sym_u = config.index_key(sym)
+    today = today or datetime.now(IST).strftime("%Y-%m-%d")
+    step = float(config.strike_step_for(sym_u))
+    rows = store.list_structural_levels(sym_u, statuses=("developing", "active", "swept", "run"))
+    if covered_days is None:
+        try:
+            covered_days = covered_session_days(sym_u)
+        except Exception:
+            log.warning("level_ledger: structural coverage read failed for %s", sym_u, exc_info=True)
+            covered_days = set()
+
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        status = str(r.get("status") or "")
+        sd = str(r.get("session_date") or "")
+        if status == "developing" and sd != today:
+            continue
+        if status in ("swept", "run") and str(r.get("mitigated_ts") or "")[:10] != today:
+            continue
+        ltype = str(r.get("level_type") or "")
+        is_dev = status == "developing"
+        when = "today" if sd == today else "prior"
+        base_lbl = _STRUCT_LABEL.get(ltype, ltype)
+        if is_dev:
+            tag = (
+                "dPOC" if ltype == "TPO_POC" else
+                "dVAH" if ltype == "TPO_VAH" else
+                "dVAL" if ltype == "TPO_VAL" else
+                "sVPOC" if ltype == "VPOC" else
+                "sVAH" if ltype == "VP_VAH" else
+                "sVAL" if ltype == "VP_VAL" else
+                base_lbl.replace("HVN", "sHVN").replace("LVN", "sLVN")
+            )
+        else:
+            tag = base_lbl
+        miss: list[str] = []
+        if status == "active" and sd and sd < today and covered_days is not None:
+            miss = unchecked_days(sd, today, covered_days, include_anchor=False)
+        px = float(r["price"])
+        items.append({
+            "id": f"ledger_{ltype.lower()}_{sd}",
+            "level_type": ltype,
+            "tag": tag,
+            "label": f"{base_lbl} ({when}{', developing' if is_dev else ''})",
+            "kind": "tpo" if ltype.startswith("TPO_") else "vp",
+            "price": round(px, 1),
+            "raw_price": r.get("raw_price"),
+            "basis": r.get("basis"),
+            "origin": r.get("origin"),
+            "status": status,
+            "target_eligible": bool(r.get("target_eligible", 1)) and status == "active",
+            "map_only": ltype.startswith("VP_LVN") or is_dev,
+            "session_date": sd,
+            "mitigated_ts": r.get("mitigated_ts") if status in ("swept", "run") else None,
+            "pending_run_ts": r.get("pending_run_ts") if status == "active" else None,
+            "unchecked_days": miss,
+            "unverified": bool(miss),
+            "distance_pts": round(px - float(spot), 1) if (spot and float(spot) > 0) else None,
+            "distance_steps": round((px - float(spot)) / step, 1) if (spot and float(spot) > 0) else None,
+        })
+
+    items.sort(key=lambda x: -float(x["price"]))
+    nxt_up = nxt_dn = None
+    chase = None
+    if spot and float(spot) > 0:
+        spot_f = float(spot)
+        eligible = [it for it in items if it["status"] == "active" and it["target_eligible"]]
+        above = [it for it in eligible if it["price"] >= spot_f]
+        below = [it for it in eligible if it["price"] < spot_f]
+        nxt_up = min(above, key=lambda x: x["price"]) if above else None
+        nxt_dn = max(below, key=lambda x: x["price"]) if below else None
+        events = [it for it in items if it["status"] in ("swept", "run") and it.get("origin")]
+        if events:
+            last = max(events, key=lambda x: str(x.get("mitigated_ts") or ""))
+            d = chase_direction(last["origin"], last["status"])
+            if d:
+                target = nxt_up if d == "UP" else nxt_dn
+                hhmm = str(last.get("mitigated_ts") or "")[11:16]
+                chase = {
+                    "direction": d,
+                    "because": f"{last['status'].upper()} of {last['price']:.0f} {last['tag']} ({hhmm})",
+                    "target": target,
+                }
+    return {
+        "spot": float(spot) if spot else None,
+        "step": step,
+        "items": items,
+        "next_above": nxt_up,
+        "next_below": nxt_dn,
+        "chase": chase,
+    }

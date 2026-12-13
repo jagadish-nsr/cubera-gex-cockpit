@@ -160,3 +160,137 @@ def test_mark_ladder_structural_tags_nearest_rows():
     assert by_strike[25200.0]["is_vah"] is True or by_strike[25200.0]["is_day_high"] is True
     assert by_strike[25100.0]["is_val"] is True or by_strike[25100.0]["is_prior_close"] is True
     assert by_strike[25050.0]["is_day_low"] is True
+
+
+def test_chase_ladder_includes_distinct_tpo_vp_points_and_lvn_map_only():
+    out = build_structural_map(
+        25420,
+        call_wall=25650,
+        put_wall=25200,
+        gamma_flip=25335,
+        value_area={"poc": 25365, "vah": 25575, "val": 25310, "inside": True, "date": "2026-12-11"},
+        developing_tpo={"poc": 25390, "vah": 25465, "val": 25360, "shape": "single-print · tight"},
+        volume_profile={
+            "day": "2026-12-11",
+            "vpoc": 25365,
+            "vah": 25515,
+            "val": 25335,
+            "basis": 42.0,
+            "basis_adjusted": True,
+            "hvns": [{"price": 25515, "volume": 100}],
+            "lvns": [{"price": 25440, "volume": 15}],
+        },
+        session_vp={
+            "day": "2026-12-12",
+            "vpoc": 25390,
+            "vah": 25455,
+            "val": 25375,
+            "basis": 42.0,
+            "basis_adjusted": True,
+        },
+        strike_step=50,
+    )
+    cl = out["chase_ladder"]
+    assert cl is not None
+    assert cl["inside_tpo_va"] is True
+    assert cl["inside_vp_va"] is True
+    assert cl["basis"] == 42.0
+    assert cl["basis_adjusted"] is True
+    all_tags = {t["text"] for z in cl["zones"] for t in z["tags"]}
+    assert {"TPO VAH", "TPO POC", "TPO VAL", "VP VAH", "VPOC", "VP VAL", "HVN 1", "LVN 1", "dPOC", "sVPOC"} <= all_tags
+
+    # LVN at 25440 sits >50 pts below VP VAH (25515), so it stays an isolated MAP-only zone
+    lvn_zone = next(z for z in cl["zones"] if any(t["text"] == "LVN 1" for t in z["tags"]))
+    assert lvn_zone["role"] == "map"
+    assert lvn_zone["badge"] == "MAP"
+    assert cl["next_above"]["price"] == 25515.0
+    assert cl["next_below"]["price"] == 25365.0
+
+
+def test_structural_ledger_persists_daily_snapshots_and_mitigates_across_sessions(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import data.journal.strike_sr_store as s
+    from analytics.level_ledger import (
+        apply_structural_mitigation,
+        structural_chase_state,
+    )
+
+    monkeypatch.setattr(s, "_DB_PATH", tmp_path / "strike_sr.db")
+    monkeypatch.setattr(s, "_SCHEMA_READY", False)
+    ist = timezone(timedelta(hours=5, minutes=30))
+
+    # Seed sealed prior-session levels (2026-12-10)
+    s.seal_structural_level(
+        symbol="NIFTY",
+        level_type="TPO_POC",
+        session_date="2026-12-10",
+        price=25365.0,
+        origin="ABOVE",
+        anchor_ts="2026-12-10T15:30:00+05:30",
+        target_eligible=True,
+    )
+    s.seal_structural_level(
+        symbol="NIFTY",
+        level_type="VP_VAH",
+        session_date="2026-12-10",
+        price=25495.0,
+        raw_price=25537.0,
+        basis=42.0,
+        origin="BELOW",
+        anchor_ts="2026-12-10T15:30:00+05:30",
+        target_eligible=True,
+    )
+    s.seal_structural_level(
+        symbol="NIFTY",
+        level_type="VP_LVN_1",
+        session_date="2026-12-10",
+        price=25445.0,
+        raw_price=25487.0,
+        basis=42.0,
+        origin="BELOW",
+        anchor_ts="2026-12-10T15:30:00+05:30",
+        target_eligible=False,
+    )
+    s.upsert_structural_daily_snapshot(
+        symbol="NIFTY",
+        session_date="2026-12-11",
+        spot=25420.0,
+        basis=42.0,
+        inside_tpo_va=True,
+        inside_vp_va=True,
+        tpo_shape="single-print · tight",
+        payload={"tpo_prior": {"poc": 25365.0}},
+    )
+    snaps = s.list_structural_daily_snapshots("NIFTY", limit=10)
+    assert len(snaps) == 1
+    assert snaps[0]["inside_tpo_va"] is True
+    assert snaps[0]["basis"] == 42.0
+
+    # Completed 15m bar on 2026-12-11 wicks below 25365 and closes back above -> SWEPT from ABOVE -> CHASE UP
+    bar = SimpleNamespace(
+        start_ts=datetime(2026, 12, 11, 10, 30, tzinfo=ist),
+        open=25390.0,
+        high=25410.0,
+        low=25350.0,
+        close=25385.0,
+    )
+    events = apply_structural_mitigation("NIFTY", [bar])
+    assert any(ev["type"] == "TPO_POC" and ev["status"] == "swept" for ev in events)
+
+    st = structural_chase_state("NIFTY", 25420.0, today="2026-12-11", covered_days={"2026-12-10"})
+    assert st["chase"] is not None
+    assert st["chase"]["direction"] == "UP"
+    assert st["chase"]["target"]["level_type"] == "VP_VAH"
+    assert st["chase"]["target"]["price"] == 25495.0
+    # LVN stays MAP-only even though it sits closer (25445)
+    assert st["next_above"]["level_type"] == "VP_VAH"
+
+    from analytics.structural_map import _build_chase_ladder
+    ladder = _build_chase_ladder(
+        25420.0, 50.0, 12.5, [],
+        value_area={}, developing_tpo=None, volume_profile=None,
+        session_vp=None, session_vpoc=None, chase_state=st,
+    )
+    rule_low = ladder["rule"].lower()
+    assert "not a trade cue" in rule_low and "map state only" in rule_low

@@ -58,6 +58,8 @@ class Tick:
     low: float | None = None
     bid: float | None = None          # best bid price (Full)
     ask: float | None = None          # best ask price (Full)
+    depth_bids: list[dict] | None = None   # up to 5 bid levels [{px, qty, orders}, ...]
+    depth_asks: list[dict] | None = None   # up to 5 ask levels [{px, qty, orders}, ...]
 
 
 _IST_OFFSET_S = 19800
@@ -107,9 +109,23 @@ def decode_packet(frame: bytes) -> Tick | None:
         if code == 8:                                          # Full: 3× OI ints, then OCHL, then depth
             t.oi = struct.unpack_from("<i", frame, 34)[0]      # (38=OI-day-high, 42=OI-day-low: unused)
             t.open, t.close, t.high, t.low = struct.unpack_from("<4f", frame, 46)
-            if len(frame) >= _DEPTH_OFF + _DEPTH_LEVEL:        # best bid/ask = depth level 1
-                t.bid = struct.unpack_from("<f", frame, _DEPTH_OFF + 12)[0]
-                t.ask = struct.unpack_from("<f", frame, _DEPTH_OFF + 16)[0]
+            bids: list[dict] = []
+            asks: list[dict] = []
+            for lvl in range(5):
+                off = _DEPTH_OFF + lvl * _DEPTH_LEVEL
+                if len(frame) < off + _DEPTH_LEVEL:
+                    break
+                b_qty, a_qty, b_ord, a_ord, b_px, a_px = struct.unpack_from("<iiHHff", frame, off)
+                if b_px > 0 and b_qty > 0:
+                    bids.append({"px": round(float(b_px), 2), "qty": int(b_qty), "orders": int(b_ord)})
+                if a_px > 0 and a_qty > 0:
+                    asks.append({"px": round(float(a_px), 2), "qty": int(a_qty), "orders": int(a_ord)})
+            if bids:
+                t.bid = float(bids[0]["px"])
+                t.depth_bids = bids
+            if asks:
+                t.ask = float(asks[0]["px"])
+                t.depth_asks = asks
         if code == 5:                                          # OI-only packet
             t.oi = struct.unpack_from("<i", frame, 8)[0]
     except struct.error:

@@ -3067,6 +3067,59 @@ def _reset_liquidation_cache() -> None:
         _LIQUIDATION_INFLIGHT.clear()
 
 
+@app.get("/api/footprint-5m")
+async def get_footprint_5m(
+    symbol: Optional[str] = None,
+    instrument: str = "FUT",
+    bin_pts: Optional[float] = None,
+    bars: int = 10,
+    day: Optional[str] = None,
+    window: Optional[str] = None,
+):
+    """5-Minute Footprint Candles (Bid x Ask cells, Bar POC, Delta, CVD, 3x imbalances)."""
+    sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    win = window or _ACTIVE_STATE["window"]
+    try:
+        from app.footprint import get_footprint_payload
+        lim = max(1, min(30, int(bars)))
+        return await asyncio.to_thread(
+            get_footprint_payload, sym, instrument=instrument, bin_pts=bin_pts, n_bars=lim, day=day, window=win,
+        )
+    except Exception as exc:
+        log.warning("footprint 5m: %s", exc)
+        return JSONResponse(status_code=500, content={
+            "symbol": sym,
+            "instrument": str(instrument or "FUT").upper(),
+            "bars": [],
+            "error": str(exc),
+        })
+
+
+@app.get("/api/orderbook-heatmap")
+async def get_orderbook_heatmap(
+    symbol: Optional[str] = None,
+    instrument: str = "FUT",
+    limit: int = 90,
+    window: Optional[str] = None,
+):
+    """Live Orderbook (20-level NSE / 5-level fallback) DOM + Price x Time slices."""
+    sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    win = window or _ACTIVE_STATE["window"]
+    try:
+        from app.orderbook_tape import get_heatmap_payload
+        lim = max(10, min(180, int(limit)))
+        return await asyncio.to_thread(get_heatmap_payload, sym, instrument=instrument, limit=lim, window=win)
+    except Exception as exc:
+        log.warning("orderbook heatmap: %s", exc)
+        return JSONResponse(status_code=500, content={
+            "symbol": sym,
+            "instrument": str(instrument or "FUT").upper(),
+            "slices": [],
+            "dom": None,
+            "error": str(exc),
+        })
+
+
 @app.get("/api/liquidation")
 async def get_liquidation_map(symbol: Optional[str] = None):
     """Margin-stress bins for the latest local futures session. No network."""
@@ -3197,6 +3250,11 @@ async def select_index(payload: dict = Body(...)):
         _ACTIVE_STATE["symbol"] = sym
     if win:
         _ACTIVE_STATE["window"] = win
+    try:
+        from app.ws_spot_feed import set_active_window
+        set_active_window(_ACTIVE_STATE["symbol"], _ACTIVE_STATE["window"])
+    except Exception:
+        pass
     if config.is_market_open():
         _ensure_chain_ingest(_ACTIVE_STATE["symbol"], _ACTIVE_STATE["window"])
     return {"status": "ok", "symbol": _ACTIVE_STATE["symbol"], "window": _ACTIVE_STATE["window"]}
@@ -3572,9 +3630,12 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     except Exception as exc:
         log.debug("prior session marks: %s", exc)
         prior_marks = None
+    developing_tpo = None
     try:
-        from analytics.position_context import value_area_for
-        value_area = value_area_for(sym, session_day, spot, getattr(dash, "source", None))
+        from analytics.position_context import tpo_context_for
+        tpo_ctx = tpo_context_for(sym, session_day, spot, getattr(dash, "source", None))
+        value_area = tpo_ctx.get("value_area") or {"text": "No prior value area.", "inside": None}
+        developing_tpo = tpo_ctx.get("developing_tpo")
     except Exception as exc:
         log.debug("value area: %s", exc)
         value_area = {"text": "No prior value area.", "inside": None}
@@ -3585,6 +3646,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         log.debug("structural tape: %s", exc)
         tape_struct = {
             "volume_profile": None,
+            "session_vp": None,
             "session_vpoc": None,
             "supply_demand": [],
             "prior_day": None,
@@ -3753,6 +3815,29 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
                 nearest[flag] = True
     try:
         from analytics.structural_map import build_structural_map, mark_ladder_structural
+        from analytics.level_ledger import capture_structural_levels_throttled, structural_chase_state
+        from sentinel.storage.db import sentinel_writes_allowed
+
+        if sentinel_writes_allowed() and spot and float(spot) > 0:
+            now_ist_dt = _get_ist_now()
+            tip_5m = now_ist_dt.replace(minute=(now_ist_dt.minute // 5) * 5, second=0, microsecond=0).isoformat()
+            capture_structural_levels_throttled(
+                sym,
+                float(spot),
+                tip_5m,
+                snapshot_context={
+                    "gex": {
+                        "call_wall": None if expired_book else float(dash.levels.call_wall or 0) or None,
+                        "put_wall": None if expired_book else float(dash.levels.put_wall or 0) or None,
+                        "gamma_flip": flip_val,
+                        "magnet": magnet_val or None,
+                        "max_pain": mp_val,
+                    },
+                    "prior_marks": prior_marks,
+                    "day_ohlc": day_ohlc,
+                },
+            )
+        chase_state = structural_chase_state(sym, spot, today=session_day)
         structural_map = build_structural_map(
             spot,
             call_wall=None if expired_book else float(dash.levels.call_wall or 0) or None,
@@ -3766,6 +3851,9 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             standing_oi=standing_oi,
             volume_profile=tape_struct.get("volume_profile"),
             session_vpoc=tape_struct.get("session_vpoc"),
+            session_vp=tape_struct.get("session_vp"),
+            developing_tpo=developing_tpo,
+            chase_state=chase_state,
             supply_demand=tape_struct.get("supply_demand") or [],
             strike_step=step,
         )
@@ -3781,6 +3869,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             "overlap_tol": step,
             "volume_profile": None,
             "supply_demand": [],
+            "chase_ladder": None,
         }
     magnet_path = []
     watch = {"anchors": []}
@@ -6771,7 +6860,8 @@ def _go_structural_map(sym: str, dash) -> dict | None:
         from analytics.structural_map import build_structural_map
         from analytics.structural_tape import vp_and_zones_for
         from analytics.session_map import load_prior_marks
-        from analytics.position_context import value_area_for
+        from analytics.position_context import tpo_context_for
+        from analytics.level_ledger import structural_chase_state
 
         levels = getattr(dash, "levels", None)
         if levels is None:
@@ -6788,8 +6878,11 @@ def _go_structural_map(sym: str, dash) -> dict | None:
         except Exception:
             prior_marks = None
         value_area = {"text": "No prior value area.", "inside": None}
+        developing_tpo = None
         try:
-            value_area = value_area_for(sym, session_day, spot, getattr(dash, "source", None))
+            tpo_ctx = tpo_context_for(sym, session_day, spot, getattr(dash, "source", None))
+            value_area = tpo_ctx.get("value_area") or value_area
+            developing_tpo = tpo_ctx.get("developing_tpo")
         except Exception:
             pass
         try:
@@ -6797,6 +6890,7 @@ def _go_structural_map(sym: str, dash) -> dict | None:
         except Exception:
             tape_struct = {
                 "volume_profile": None,
+                "session_vp": None,
                 "session_vpoc": None,
                 "supply_demand": [],
             }
@@ -6806,6 +6900,10 @@ def _go_structural_map(sym: str, dash) -> dict | None:
             standing_oi = _standing_oi(dash, spot, float(idx.band_pts))
         except Exception:
             standing_oi = {}
+        try:
+            chase_state = structural_chase_state(sym, spot, today=session_day)
+        except Exception:
+            chase_state = None
         return build_structural_map(
             spot,
             call_wall=float(getattr(levels, "call_wall", 0) or 0) or None,
@@ -6819,6 +6917,9 @@ def _go_structural_map(sym: str, dash) -> dict | None:
             standing_oi=standing_oi,
             volume_profile=tape_struct.get("volume_profile"),
             session_vpoc=tape_struct.get("session_vpoc"),
+            session_vp=tape_struct.get("session_vp"),
+            developing_tpo=developing_tpo,
+            chase_state=chase_state,
             supply_demand=tape_struct.get("supply_demand") or [],
             strike_step=step,
         )
@@ -11382,7 +11483,19 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
     
     active_sym_box = [client_sym]
     active_win_box = [client_win]
+    ob_inst_box = ["FUT"]
+    fp_inst_box = ["FUT"]
+    fp_bin_box: list[float | None] = [None]
     sym_changed_event = asyncio.Event()
+
+    async def _sync_ws_window():
+        try:
+            from app.ws_spot_feed import set_active_window
+            set_active_window(active_sym_box[0], active_win_box[0])
+        except Exception:
+            pass
+
+    await _sync_ws_window()
 
     async def listen_for_client_messages():
         try:
@@ -11403,7 +11516,26 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                             if active_win_box[0] != norm:
                                 active_win_box[0] = norm
                                 changed = True
+                        new_ob = data.get("ob_instrument")
+                        if new_ob and str(new_ob).upper() in ("FUT", "ATM_CE", "ATM_PE"):
+                            if ob_inst_box[0] != str(new_ob).upper():
+                                ob_inst_box[0] = str(new_ob).upper()
+                                changed = True
+                        new_fp = data.get("fp_instrument")
+                        if new_fp and str(new_fp).upper() in ("FUT", "ATM_CE", "ATM_PE"):
+                            if fp_inst_box[0] != str(new_fp).upper():
+                                fp_inst_box[0] = str(new_fp).upper()
+                                changed = True
+                        if "fp_bin_pts" in data:
+                            try:
+                                bp_v = float(data["fp_bin_pts"]) if data["fp_bin_pts"] else None
+                            except (TypeError, ValueError):
+                                bp_v = None
+                            if fp_bin_box[0] != bp_v:
+                                fp_bin_box[0] = bp_v
+                                changed = True
                         if changed:
+                            await _sync_ws_window()
                             sym_changed_event.set()
                             log.info(
                                 "WebSocket client subscription → %s / %s",
@@ -11544,6 +11676,26 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     blast_live = None
                 cross_ep = (blast_live or {}).get("last_cross", {}) or {}
                 cross_sig = cross_ep.get("epoch") if isinstance(cross_ep, dict) else None
+                orderbook_tip = None
+                try:
+                    from app.orderbook_tape import latest_orderbook_tip
+                    orderbook_tip = latest_orderbook_tip(sym, ob_inst_box[0], window=win)
+                except Exception:
+                    orderbook_tip = None
+                ob_sig = (
+                    (orderbook_tip or {}).get("ts_epoch"),
+                    (orderbook_tip or {}).get("is_live"),
+                    (orderbook_tip or {}).get("tot_buy_qty"),
+                    (orderbook_tip or {}).get("tot_sell_qty"),
+                )
+                footprint_tip = None
+                try:
+                    from app.footprint import latest_footprint_tip
+                    footprint_tip = latest_footprint_tip(sym, fp_inst_box[0], bin_pts=fp_bin_box[0], window=win)
+                except Exception:
+                    footprint_tip = None
+                fp_bar = (footprint_tip or {}).get("bar") or {}
+                fp_sig = (fp_bar.get("bar_ts"), fp_bar.get("tot_vol"), fp_bar.get("delta"), (footprint_tip or {}).get("is_live"))
                 sig = (
                     round(spot, 1),
                     None if fut is None else round(fut, 1),
@@ -11552,6 +11704,8 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     opt_sig,
                     wall_event,
                     cross_sig,
+                    ob_sig,
+                    fp_sig,
                     spot_source,
                     spot_stale,
                 )
@@ -11580,6 +11734,8 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                     "rec_quotes": rec_quotes,
                     "wall_event": wall_event,
                     "blast_live": blast_live,
+                    "orderbook_tip": orderbook_tip,
+                    "footprint_tip": footprint_tip,
                 }
                 await asyncio.wait_for(websocket.send_json(tick_payload), timeout=1.0)
                 last_sig = sig

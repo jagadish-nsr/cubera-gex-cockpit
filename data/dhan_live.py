@@ -582,11 +582,11 @@ def _num(x):
 _FUT_CACHE: dict = {}       # symbol -> {day, seg, ids (near->far), near_expiry}
 
 
-_OPT_CACHE: dict = {}                     # symbol -> {day, seg, expiry, by_strike:{K:{CE:id,PE:id}}}
+_OPT_CACHE: dict = {}                     # (symbol, expiry_iso) -> {day, seg, expiry, by_strike:{K:{CE:id,PE:id}}}
 
 
 def _option_contracts(symbol: str = "NIFTY", expiry_iso: str | None = None) -> dict:
-    """securityIds for the NEAREST-expiry index options of ``symbol``, indexed by strike, from the
+    """securityIds for the requested (or NEAREST) expiry index options of ``symbol``, indexed by strike, from the
     Dhan scrip master — CACHED per day (the master is a ~30MB download).
 
     This is what makes a **targeted** 2-contract quote possible: with the ids in hand, one
@@ -597,7 +597,8 @@ def _option_contracts(symbol: str = "NIFTY", expiry_iso: str | None = None) -> d
     """
     import datetime as _dt
     today = _dt.date.today().isoformat()
-    c = _OPT_CACHE.get(symbol)
+    cache_key = (symbol.upper(), str(expiry_iso or ""))
+    c = _OPT_CACHE.get(cache_key)
     if c and c.get("day") == today and (expiry_iso is None or c.get("expiry") == expiry_iso):
         return c
     out = {"day": today, "seg": None, "expiry": None, "by_strike": {}}
@@ -615,12 +616,22 @@ def _option_contracts(symbol: str = "NIFTY", expiry_iso: str | None = None) -> d
         o["exp"] = pd.to_datetime(o["SEM_EXPIRY_DATE"], errors="coerce")
         o = o[o["exp"].dt.date >= _dt.date.today()]
         if o.empty:
-            _OPT_CACHE[symbol] = out
+            _OPT_CACHE[cache_key] = out
             return out
-        exp = pd.Timestamp(expiry_iso) if expiry_iso else o["exp"].min()
-        n = o[o["exp"].dt.date == exp.date()]
+        if expiry_iso:
+            req_d = pd.Timestamp(expiry_iso).date()
+            avail = sorted({d for d in o["exp"].dt.date.dropna().unique()})
+            # Exact match if present, else closest expiry >= req_d (handles NSE holiday shifts)
+            if req_d in avail:
+                exp_d = req_d
+            else:
+                after = [d for d in avail if d >= req_d]
+                exp_d = after[0] if after else avail[-1]
+        else:
+            exp_d = o["exp"].min().date()
+        n = o[o["exp"].dt.date == exp_d]
         out["seg"] = f"{str(n.iloc[0]['SEM_EXM_EXCH_ID']).upper()}_FNO"
-        out["expiry"] = exp.date().isoformat()
+        out["expiry"] = exp_d.isoformat()
         by: dict = {}
         for r in n.itertuples(index=False):
             try:
@@ -633,7 +644,7 @@ def _option_contracts(symbol: str = "NIFTY", expiry_iso: str | None = None) -> d
         out["by_strike"] = by
     except Exception:  # noqa: BLE001
         pass
-    _OPT_CACHE[symbol] = out
+    _OPT_CACHE[cache_key] = out
     return out
 
 

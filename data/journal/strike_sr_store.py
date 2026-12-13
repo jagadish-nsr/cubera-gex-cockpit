@@ -130,6 +130,7 @@ def ensure_schema() -> None:
             _create_poc_table(conn)
             _create_fvg_table(conn)
             _create_ob_table(conn)
+            _create_structural_tables(conn)
             _ensure_column(conn, "strike_sr_levels", "pending_run_ts", "TEXT")
             _ensure_column(conn, "strike_sr_pocs", "pending_run_ts", "TEXT")
             conn.commit()
@@ -210,6 +211,59 @@ def _create_poc_table(conn: sqlite3.Connection) -> None:
             UNIQUE(symbol, level_type, session_date)
         )
         """
+    )
+
+
+def _create_structural_tables(conn: sqlite3.Connection) -> None:
+    """Stateful TPO/VP structural levels (10-session chase carry-over) + daily snapshots."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS structural_levels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            level_type TEXT NOT NULL,
+            session_date TEXT NOT NULL,
+            price REAL NOT NULL,
+            raw_price REAL,
+            basis REAL,
+            origin TEXT,
+            status TEXT NOT NULL,
+            target_eligible INTEGER NOT NULL DEFAULT 1,
+            anchor_ts TEXT,
+            mitigated_ts TEXT,
+            pending_run_ts TEXT,
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_ts TEXT NOT NULL,
+            updated_ts TEXT NOT NULL,
+            UNIQUE(symbol, level_type, session_date)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_structural_levels_sym "
+        "ON structural_levels(symbol, status, session_date DESC)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS structural_daily_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            session_date TEXT NOT NULL,
+            spot REAL,
+            basis REAL,
+            inside_tpo_va INTEGER,
+            inside_vp_va INTEGER,
+            tpo_shape TEXT,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_ts TEXT NOT NULL,
+            updated_ts TEXT NOT NULL,
+            UNIQUE(symbol, session_date)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_structural_daily_sym "
+        "ON structural_daily_snapshots(symbol, session_date DESC)"
     )
 
 
@@ -694,6 +748,273 @@ def list_pocs(symbol: str, *, statuses: tuple[str, ...] | None = None) -> list[d
     return out
 
 
+# ── Structural Map levels (10-session chase ledger) & daily archive ──────────
+
+
+def upsert_developing_structural_level(
+    *,
+    symbol: str,
+    level_type: str,
+    session_date: str,
+    price: float,
+    target_eligible: bool = True,
+    raw_price: float | None = None,
+    basis: float | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Today's developing TPO/VP structural level. Never overwrites a sealed row."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO structural_levels (
+                    symbol, level_type, session_date, price, raw_price, basis,
+                    status, target_eligible, meta_json, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?, 'developing', ?,?,?,?)
+                ON CONFLICT(symbol, level_type, session_date) DO UPDATE SET
+                    price=excluded.price,
+                    raw_price=excluded.raw_price,
+                    basis=excluded.basis,
+                    target_eligible=excluded.target_eligible,
+                    meta_json=excluded.meta_json,
+                    updated_ts=excluded.updated_ts
+                WHERE structural_levels.status='developing'
+                """,
+                (
+                    sym, level_type, session_date, float(price),
+                    None if raw_price is None else float(raw_price),
+                    None if basis is None else float(basis),
+                    1 if target_eligible else 0,
+                    json.dumps(meta or {}), now, now,
+                ),
+            )
+            conn.commit()
+
+
+def seal_structural_level(
+    *,
+    symbol: str,
+    level_type: str,
+    session_date: str,
+    price: float,
+    origin: str,
+    anchor_ts: str,
+    target_eligible: bool = True,
+    raw_price: float | None = None,
+    basis: float | None = None,
+    meta: dict[str, Any] | None = None,
+) -> bool:
+    """Finished session's TPO/VP level becomes ACTIVE. No-op if already active/mitigated."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO structural_levels (
+                    symbol, level_type, session_date, price, raw_price, basis,
+                    origin, status, target_eligible, anchor_ts, meta_json, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?,?, 'active', ?,?,?,?,?)
+                ON CONFLICT(symbol, level_type, session_date) DO UPDATE SET
+                    price=excluded.price,
+                    raw_price=excluded.raw_price,
+                    basis=excluded.basis,
+                    origin=excluded.origin,
+                    status='active',
+                    target_eligible=excluded.target_eligible,
+                    anchor_ts=excluded.anchor_ts,
+                    meta_json=excluded.meta_json,
+                    updated_ts=excluded.updated_ts
+                WHERE structural_levels.status='developing'
+                """,
+                (
+                    sym, level_type, session_date, float(price),
+                    None if raw_price is None else float(raw_price),
+                    None if basis is None else float(basis),
+                    origin, 1 if target_eligible else 0, anchor_ts,
+                    json.dumps(meta or {}), now, now,
+                ),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+
+def delete_developing_structural_level(symbol: str, level_type: str, session_date: str) -> int:
+    """Drop a DEVELOPING structural level if its source disappeared (sealed rows untouched)."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM structural_levels WHERE symbol=? AND level_type=? "
+                "AND session_date=? AND status='developing'",
+                (sym, level_type, session_date),
+            )
+            conn.commit()
+            return cur.rowcount
+
+
+def delete_stale_developing_structural_levels(symbol: str, today: str) -> int:
+    """Drop DEVELOPING structural levels from past dates that never got sealed."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM structural_levels WHERE symbol=? AND status='developing' "
+                "AND session_date<?",
+                (sym, today),
+            )
+            conn.commit()
+            return cur.rowcount
+
+
+def mark_structural_level(row_id: int, status: str, mitigated_ts: str | None = None) -> None:
+    """Transition an ACTIVE structural level to 'swept' or 'run'."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE structural_levels SET status=?, mitigated_ts=COALESCE(?, mitigated_ts), "
+                "pending_run_ts=NULL, updated_ts=? WHERE id=?",
+                (status, mitigated_ts, _now_ist().isoformat(), int(row_id)),
+            )
+            conn.commit()
+
+
+def set_structural_level_pending(row_id: int, pending_ts: str | None) -> None:
+    """Flag or clear pending RUN? on an ACTIVE structural level."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE structural_levels SET pending_run_ts=?, updated_ts=? "
+                "WHERE id=? AND status='active'",
+                (pending_ts, _now_ist().isoformat(), int(row_id)),
+            )
+            conn.commit()
+
+
+def reopen_structural_level(row_id: int) -> None:
+    """Reopen a structural level mitigated outside the cash session."""
+    ensure_schema()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                "UPDATE structural_levels SET status='active', mitigated_ts=NULL, "
+                "pending_run_ts=NULL, updated_ts=? WHERE id=?",
+                (_now_ist().isoformat(), int(row_id)),
+            )
+            conn.commit()
+
+
+def list_structural_levels(
+    symbol: str, *, statuses: tuple[str, ...] | None = None
+) -> list[dict[str, Any]]:
+    """List persisted TPO/VP structural levels for ``symbol``."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _conn() as conn:
+        if statuses:
+            q = ",".join("?" * len(statuses))
+            rows = conn.execute(
+                f"SELECT * FROM structural_levels WHERE symbol=? AND status IN ({q}) "
+                "ORDER BY session_date DESC, level_type",
+                (sym, *statuses),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM structural_levels WHERE symbol=? ORDER BY session_date DESC, level_type",
+                (sym,),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["target_eligible"] = bool(d.get("target_eligible", 1))
+        try:
+            d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        except json.JSONDecodeError:
+            d["meta"] = {}
+        out.append(d)
+    return out
+
+
+def upsert_structural_daily_snapshot(
+    *,
+    symbol: str,
+    session_date: str,
+    spot: float | None = None,
+    basis: float | None = None,
+    inside_tpo_va: bool | None = None,
+    inside_vp_va: bool | None = None,
+    tpo_shape: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    """Persist permanent daily snapshot of Structural Map data points (TPO + VP + GEX + marks)."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    now = _now_ist().isoformat()
+    with _WRITE_LOCK:
+        with _conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO structural_daily_snapshots (
+                    symbol, session_date, spot, basis, inside_tpo_va, inside_vp_va,
+                    tpo_shape, payload_json, created_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(symbol, session_date) DO UPDATE SET
+                    spot=COALESCE(excluded.spot, structural_daily_snapshots.spot),
+                    basis=COALESCE(excluded.basis, structural_daily_snapshots.basis),
+                    inside_tpo_va=COALESCE(excluded.inside_tpo_va, structural_daily_snapshots.inside_tpo_va),
+                    inside_vp_va=COALESCE(excluded.inside_vp_va, structural_daily_snapshots.inside_vp_va),
+                    tpo_shape=COALESCE(excluded.tpo_shape, structural_daily_snapshots.tpo_shape),
+                    payload_json=excluded.payload_json,
+                    updated_ts=excluded.updated_ts
+                """,
+                (
+                    sym,
+                    session_date,
+                    None if spot is None else float(spot),
+                    None if basis is None else float(basis),
+                    None if inside_tpo_va is None else (1 if inside_tpo_va else 0),
+                    None if inside_vp_va is None else (1 if inside_vp_va else 0),
+                    tpo_shape,
+                    json.dumps(payload or {}),
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+
+
+def list_structural_daily_snapshots(symbol: str, *, limit: int = 30) -> list[dict[str, Any]]:
+    """Read archived daily Structural Map snapshots, newest session first."""
+    ensure_schema()
+    sym = symbol.upper().replace("-FUT", "")
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM structural_daily_snapshots WHERE symbol=? "
+            "ORDER BY session_date DESC LIMIT ?",
+            (sym, int(limit)),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        for flag in ("inside_tpo_va", "inside_vp_va"):
+            if d.get(flag) is not None:
+                d[flag] = bool(d[flag])
+        try:
+            d["payload"] = json.loads(d.pop("payload_json") or "{}")
+        except json.JSONDecodeError:
+            d["payload"] = {}
+        out.append(d)
+    return out
+
+
 def record_alert(
     *,
     symbol: str,
@@ -900,6 +1221,19 @@ def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
                     f"DELETE FROM strike_sr_fvgs WHERE session_date IN ({qf})", fvg_drop
                 )
                 deleted += cur_f.rowcount
+            struct_days = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT session_date FROM structural_levels ORDER BY session_date DESC"
+                ).fetchall()
+            ]
+            struct_drop = struct_days[retain:]
+            if struct_drop:
+                qs = ",".join("?" * len(struct_drop))
+                cur_s = conn.execute(
+                    f"DELETE FROM structural_levels WHERE session_date IN ({qs})", struct_drop
+                )
+                deleted += cur_s.rowcount
             # Cap alert history (acked or older than retain window).
             cur_a = conn.execute(
                 """
