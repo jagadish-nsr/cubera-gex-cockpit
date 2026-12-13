@@ -252,3 +252,29 @@ def filter_expiry_window(contracts, window: str, ref: date,
     else:  # pragma: no cover
         raise AssertionError(window)
     return contracts[mask].reset_index(drop=True)
+
+
+def expiry_for_window(symbol: str, window: str = "current_week", ref: date | None = None) -> str:
+    """Resolve the primary option expiry ISO date (YYYY-MM-DD) for a cockpit ``window``.
+
+    Uses ``config.get_index(symbol)`` for exchange & weekly/monthly cadence.
+    """
+    import config
+
+    idx = config.get_index(symbol)
+    ref_d = ref or datetime.now(IST).date()
+    win = str(window or "current_week").strip().lower()
+    try:
+        return date.fromisoformat(win).isoformat()
+    except ValueError:
+        pass
+    if win == "0dte":
+        return ref_d.isoformat()
+    if win == "next_week":
+        d = second_weekly_expiry(ref_d, idx.exchange) if idx.has_weekly else second_monthly_expiry(ref_d, idx.exchange)
+        return d.isoformat()
+    if win in ("monthly", "current_month"):
+        return next_monthly_expiry(ref_d, idx.exchange).isoformat()
+    # current_week / weekly / 0dte_to_next_monthly / all -> front active expiry
+    d = next_weekly_expiry(ref_d, idx.exchange) if idx.has_weekly else next_monthly_expiry(ref_d, idx.exchange)
+    return d.isoformat()

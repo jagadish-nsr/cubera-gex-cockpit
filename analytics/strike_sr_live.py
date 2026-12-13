@@ -285,13 +285,15 @@ def evaluate_symbol_cash_sr(
 
     ref_spot = float(spot) if spot and spot > 0 else float(b5[-1].close)
 
-    # POC ledger: capture once per closed 5m tip (sealed prior POCs persist as ACTIVE).
+    # POC + Structural TPO/VP ledger: capture once per closed 5m tip (sealed prior levels persist as ACTIVE).
     try:
-        from analytics.level_ledger import capture_pocs_throttled
+        from analytics.level_ledger import capture_pocs_throttled, capture_structural_levels_throttled
 
-        capture_pocs_throttled(sym, ref_spot, b5[-1].start_ts.isoformat())
+        tip_iso = b5[-1].start_ts.isoformat()
+        capture_pocs_throttled(sym, ref_spot, tip_iso)
+        capture_structural_levels_throttled(sym, ref_spot, tip_iso)
     except Exception:
-        log.debug("strike_sr poc capture failed", exc_info=True)
+        log.debug("strike_sr poc/structural capture failed", exc_info=True)
 
     # Detector output for today's session, computed once: the counted rejects tell the
     # mitigation scan which wick bars extend a level instead of sweeping it.
@@ -314,11 +316,12 @@ def evaluate_symbol_cash_sr(
     except Exception:
         log.debug("strike_sr mitigation apply failed", exc_info=True)
     try:
-        from analytics.level_ledger import apply_poc_mitigation
+        from analytics.level_ledger import apply_poc_mitigation, apply_structural_mitigation
 
         apply_poc_mitigation(sym, mit_bars)
+        apply_structural_mitigation(sym, mit_bars)
     except Exception:
-        log.debug("strike_sr poc mitigation failed", exc_info=True)
+        log.debug("strike_sr poc/structural mitigation failed", exc_info=True)
     try:
         _apply_fvgs(sym, b15, mit_bars)
     except Exception:

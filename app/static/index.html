@@ -808,6 +808,96 @@
             </div>
           </div>
 
+            <section class="ladder-card orderbook-heatmap-card" id="orderbook-heatmap-card" aria-label="Orderbook depth heatmap">
+              <div class="structural-map-head">
+                <div class="structural-map-title-group">
+                  <h3>Orderbook heatmap</h3>
+                  <span id="ob-depth-badge" class="structural-map-mode-pill">5-level DOM</span>
+                </div>
+                <div class="structural-map-pills">
+                  <span id="ob-imb-pill" class="structural-map-meta-pill">Imb —</span>
+                  <span id="ob-ltp-pill" class="structural-map-spot-pill">LTP —</span>
+                </div>
+              </div>
+              <div class="ob-controls-row">
+                <div id="ob-inst-tabs" class="structural-map-filters" role="tablist" aria-label="Orderbook instrument">
+                  <button type="button" class="sm-filter-btn active" data-ob-inst="FUT" aria-selected="true">FUT</button>
+                  <button type="button" class="sm-filter-btn" data-ob-inst="ATM_CE" aria-selected="false">ATM CE</button>
+                  <button type="button" class="sm-filter-btn" data-ob-inst="ATM_PE" aria-selected="false">ATM PE</button>
+                </div>
+                <div class="ob-controls-right">
+                  <span id="ob-hover-readout" class="ob-hover-readout">Hover chart to inspect</span>
+                  <button type="button" id="ob-expand-dom" class="sm-filter-btn" hidden>Expand 20L</button>
+                  <button type="button" id="ob-pause-btn" class="sm-filter-btn">Pause feed</button>
+                </div>
+              </div>
+              <div class="ob-grid">
+                <div class="ob-canvas-wrap">
+                  <canvas id="orderbook-hm-canvas" role="img" aria-label="Orderbook depth heatmap over time"></canvas>
+                </div>
+                <div class="ob-dom-panel">
+                  <div class="ob-dom-head">
+                    <span>Live DOM</span>
+                    <span id="ob-spread-lbl">—</span>
+                  </div>
+                  <div id="ob-dom-rows" class="ob-dom-rows">
+                    <div class="structural-map-empty">Waiting for live Full depth…</div>
+                  </div>
+                  <div class="ob-dom-foot">
+                    <div class="ob-dom-totals">
+                      <span id="ob-tot-buy" class="is-buy">Buy —</span>
+                      <span id="ob-tot-sell" class="is-sell">Sell —</span>
+                    </div>
+                    <div class="ob-imb-track">
+                      <div id="ob-imb-buy-bar" class="ob-imb-buy" style="width:50%"></div>
+                      <div id="ob-imb-sell-bar" class="ob-imb-sell" style="width:50%"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <p id="ob-note" class="structural-map-summary" style="margin-top:6px">Dhan 20-level NSE / 5-level fallback live DOM · Aggregated exchange book (no participant IDs).</p>
+            </section>
+
+            <section class="ladder-card footprint-5m-card" id="footprint-5m-card" aria-label="5-minute footprint candles">
+              <div class="structural-map-head">
+                <div class="structural-map-title-group">
+                  <h3>5m Footprint Candles</h3>
+                  <span id="fp-meta-pill" class="structural-map-mode-pill">FUT · 5-pt bins</span>
+                </div>
+                <div class="structural-map-pills">
+                  <span id="fp-delta-pill" class="structural-map-meta-pill">Bar Δ —</span>
+                  <span id="fp-cvd-pill" class="structural-map-spot-pill">CVD —</span>
+                </div>
+              </div>
+              <div class="ob-controls-row">
+                <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                  <div id="fp-mode-tabs" class="structural-map-filters" role="tablist" aria-label="Footprint display mode">
+                    <button type="button" class="sm-filter-btn active" data-fp-mode="bidask" aria-selected="true">Bid × Ask</button>
+                    <button type="button" class="sm-filter-btn" data-fp-mode="delta" aria-selected="false">Net Delta</button>
+                    <button type="button" class="sm-filter-btn" data-fp-mode="imb" aria-selected="false">3× Imbalances</button>
+                  </div>
+                  <div id="fp-inst-tabs" class="structural-map-filters" role="tablist" aria-label="Footprint instrument">
+                    <button type="button" class="sm-filter-btn active" data-fp-inst="FUT" aria-selected="true">FUT</button>
+                    <button type="button" class="sm-filter-btn" data-fp-inst="ATM_CE" aria-selected="false">ATM CE</button>
+                    <button type="button" class="sm-filter-btn" data-fp-inst="ATM_PE" aria-selected="false">ATM PE</button>
+                  </div>
+                  <button type="button" id="fp-bin-toggle" class="sm-filter-btn" title="Toggle bin step (1x / 2x)">Bin 1×</button>
+                </div>
+                <span id="fp-cell-readout" class="ob-hover-readout">Hover any cell to inspect Bid × Ask</span>
+              </div>
+              <div class="fp-canvas-wrap">
+                <canvas id="footprint-5m-canvas" role="img" aria-label="5-minute footprint candlestick chart"></canvas>
+              </div>
+              <div class="fp-footer">
+                <span id="fp-note">Dhan Full ticks (ltp vs bid/ask Lee-Ready). Gold box = Bar POC.</span>
+                <span class="fp-legend">
+                  <span><i class="fp-sw is-poc"></i>Bar POC</span>
+                  <span><i class="fp-sw is-buy"></i>Buy imb ≥3×</span>
+                  <span><i class="fp-sw is-sell"></i>Sell imb ≥3×</span>
+                </span>
+              </div>
+            </section>
+
             <section class="ladder-card liquidation-map-card" id="liquidation-map-card" aria-label="Margin-stress map">
               <div class="structural-map-head">
                 <h3>Margin-stress map</h3>
@@ -825,14 +915,30 @@
               </div>
             </section>
 
-            <!-- Structural reaction map: compact focus list · between chart and ladder -->
+            <!-- Structural reaction map: stateful Chase Ladder · between chart and ladder -->
           <section class="ladder-card structural-map-card" id="structural-map-card" aria-label="Structural reaction map">
             <div class="structural-map-head">
-              <h3>Structural map</h3>
-              <span id="structural-map-spot" class="structural-map-spot-pill">Spot —</span>
+              <div class="structural-map-title-group">
+                <h3>Structural map</h3>
+                <span class="structural-map-mode-pill">Chase ladder</span>
+              </div>
+              <div class="structural-map-pills">
+                <span id="structural-map-va-pill" class="structural-map-meta-pill" hidden>—</span>
+                <span id="structural-map-basis-pill" class="structural-map-meta-pill" hidden>Basis —</span>
+                <span id="structural-map-spot" class="structural-map-spot-pill">Spot —</span>
+              </div>
             </div>
-            <p id="structural-map-summary" class="structural-map-summary">Price neighborhoods with source tags. Confluence first.</p>
-            <div id="structural-map-focus" class="structural-map-focus" aria-label="Priority reaction levels"></div>
+            <div class="structural-map-toolbar">
+              <div id="structural-map-filters" class="structural-map-filters" role="tablist" aria-label="Structural map filter">
+                <button type="button" class="sm-filter-btn active" data-sm-filter="focus" aria-selected="true">Nearest</button>
+                <button type="button" class="sm-filter-btn" data-sm-filter="all" aria-selected="false">All</button>
+                <button type="button" class="sm-filter-btn" data-sm-filter="tpovp" aria-selected="false">TPO + VP</button>
+                <button type="button" class="sm-filter-btn" data-sm-filter="conf" aria-selected="false">Confluence</button>
+              </div>
+              <p id="structural-map-summary" class="structural-map-summary">TPO + VP + GEX + Session · Confluence first.</p>
+            </div>
+            <div id="structural-map-focus" class="structural-map-focus" aria-label="Structural chase ladder"></div>
+            <div id="structural-map-chase" class="structural-map-chase"></div>
           </section>
 
           <div class="ladder-card" id="book-structure-card">

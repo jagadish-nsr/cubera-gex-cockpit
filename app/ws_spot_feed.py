@@ -110,15 +110,55 @@ _FUT_MAP_DAY: str | None = None         # "YYYY-MM-DD" when the map was resolved
 _FUT_MAP_LOCK = threading.Lock()
 
 # Map FNO-segment security_id → {symbol, strike, side, expiry, segment} for options ticks
-_OPT_MAP: dict[int, dict] = {}          # security_id → {symbol, strike, side, expiry, segment}
+_OPT_MAP: dict[int, dict] = {}          # security_id → {symbol, strike, side, expiry, segment, tier}
 _OPT_MAP_LOCK = threading.Lock()
-_SUBSCRIBED_OPT_IDS: set[int] = set()
-_PENDING_OPT_SUBS: list[dict] = []
+_SUBSCRIBED_OPT_TIERS: dict[int, int] = {}
+_PENDING_OPT_SUBS: list[tuple[int, dict]] = []
+_ATM_SUB_STATE: dict[tuple[str, str], float] = {}   # (symbol, expiry_iso) -> last resolved ATM strike
+_ATM_RETRY_AT: dict[tuple[str, str], float] = {}    # (symbol, expiry_iso) -> epoch cooldown on failed subscribe
+_ACTIVE_WINDOW: dict[str, str] = {}                 # symbol -> active cockpit window
+_ATM_RETRY_COOLDOWN_S = 15.0
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def subscribe_options(symbol: str, strikes, expiry_iso: str | None = None) -> list[int]:
+def _sync_depth20_instruments(fut_map: dict[int, dict] | None = None) -> None:
+    """Push active NSE_FNO futures + ATM Full-tier options into dhan_depth20."""
+    try:
+        from data.dhan_depth20 import set_instruments
+        from app.orderbook_tape import fut_instrument_key, opt_instrument_key
+
+        fmap = fut_map if fut_map is not None else _FUT_MAP
+        mapping: dict[int, dict] = {}
+        for sid, info in (fmap or {}).items():
+            if str(info.get("segment") or "").upper() == "NSE_FNO":
+                mapping[int(sid)] = {
+                    "symbol": info["symbol"],
+                    "instrument_key": fut_instrument_key(info["symbol"]),
+                    "segment": info["segment"],
+                }
+        with _OPT_MAP_LOCK:
+            for sid, info in _OPT_MAP.items():
+                if int(info.get("tier") or _SUB_QUOTE) == _SUB_FULL and str(info.get("segment") or "").upper() == "NSE_FNO":
+                    mapping[int(sid)] = {
+                        "symbol": info["symbol"],
+                        "instrument_key": opt_instrument_key(
+                            info["symbol"], info["strike"], info["side"], expiry=info.get("expiry")
+                        ),
+                        "segment": info["segment"],
+                    }
+        set_instruments(mapping)
+    except Exception:
+        pass
+
+
+def subscribe_options(
+    symbol: str,
+    strikes,
+    expiry_iso: str | None = None,
+    *,
+    tier: int = _SUB_QUOTE,
+) -> list[int]:
     """Dynamically register and subscribe option contracts on the WebSocket feed.
     Resolves security IDs from the cached scrip master for the given symbol and strikes.
     Thread-safe; queues subscriptions for the running WS loop."""
@@ -129,6 +169,7 @@ def subscribe_options(symbol: str, strikes, expiry_iso: str | None = None) -> li
             return []
 
         seg = c["seg"]
+        want_tier = int(tier)
         added_ids = []
         with _OPT_MAP_LOCK:
             for k in strikes:
@@ -136,19 +177,109 @@ def subscribe_options(symbol: str, strikes, expiry_iso: str | None = None) -> li
                 for side in ("CE", "PE"):
                     sid = pair.get(side)
                     if sid:
-                        _OPT_MAP[sid] = {
+                        sid_i = int(sid)
+                        _OPT_MAP[sid_i] = {
                             "symbol": symbol.upper(),
                             "strike": float(k),
                             "side": side,
                             "expiry": c.get("expiry"),
                             "segment": seg,
+                            "tier": want_tier,
                         }
-                        if sid not in _SUBSCRIBED_OPT_IDS:
-                            _PENDING_OPT_SUBS.append({"ExchangeSegment": seg, "SecurityId": str(sid)})
-                            added_ids.append(sid)
+                        cur_tier = _SUBSCRIBED_OPT_TIERS.get(sid_i)
+                        if cur_tier is None or (want_tier == _SUB_FULL and cur_tier != _SUB_FULL):
+                            _PENDING_OPT_SUBS.append((want_tier, {"ExchangeSegment": seg, "SecurityId": str(sid_i)}))
+                            added_ids.append(sid_i)
+        if want_tier == _SUB_FULL:
+            _sync_depth20_instruments()
         return added_ids
     except Exception:
         return []
+
+
+def _expiry_for_window_safe(symbol: str, window: str | None) -> str:
+    try:
+        from data.expiry import expiry_for_window
+        return expiry_for_window(symbol, window or "current_week") or ""
+    except Exception:
+        return ""
+
+
+def set_active_window(symbol: str, window: str | None = None) -> str:
+    """Align ATM Full-tier option subscriptions to the UI's active calculation window."""
+    import config
+
+    sym = config.index_key(symbol)
+    win = str(window or "current_week").strip().lower() or "current_week"
+    prev = _ACTIVE_WINDOW.get(sym)
+    _ACTIVE_WINDOW[sym] = win
+    exp = _expiry_for_window_safe(sym, win)
+    state_key = (sym, exp)
+    if (prev != win or state_key not in _ATM_SUB_STATE) and config.is_market_open():
+        try:
+            from app.spot_ticker import latest_quote
+            q = latest_quote(sym) or {}
+            spot = q.get("spot")
+            if spot and float(spot) > 0:
+                subscribe_atm_options_full(sym, float(spot), expiry_iso=exp or None, window=win)
+        except Exception:
+            pass
+    return exp
+
+
+def subscribe_atm_options_full(
+    symbol: str,
+    spot: float,
+    expiry_iso: str | None = None,
+    *,
+    window: str | None = None,
+) -> float | None:
+    """Subscribe the ATM CE + PE pair at Full tier (5-level depth + ltq + bid/ask)."""
+    if not spot or float(spot) <= 0:
+        return None
+    sym = symbol.upper()
+    exp = str(expiry_iso or "")
+    try:
+        import config
+        from data.dhan_live import _option_contracts
+        from app.orderbook_tape import register_atm_pair
+
+        sym = config.index_key(symbol)
+        win = str(window or _ACTIVE_WINDOW.get(sym) or "current_week").strip().lower()
+        if not exp:
+            exp = _expiry_for_window_safe(sym, win)
+        c = _option_contracts(sym, exp or None)
+        by_k = c.get("by_strike") or {}
+        resolved_exp = str(c.get("expiry") or exp or "")
+        state_key = (sym, resolved_exp)
+        if not by_k:
+            _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
+            _ATM_RETRY_AT[state_key] = time.time() + _ATM_RETRY_COOLDOWN_S
+            return None
+        strikes = sorted(float(k) for k in by_k.keys())
+        atm = min(strikes, key=lambda k: abs(k - float(spot)))
+        subscribe_options(sym, [atm], expiry_iso=resolved_exp or None, tier=_SUB_FULL)
+        pair = by_k.get(float(atm)) or {}
+        leg_ids = [int(pair[s]) for s in ("CE", "PE") if pair.get(s)]
+        with _OPT_MAP_LOCK:
+            subscribed_ok = bool(leg_ids) and all(
+                sid in _OPT_MAP and int(_OPT_MAP[sid].get("tier") or _SUB_QUOTE) == _SUB_FULL
+                for sid in leg_ids
+            )
+        if not subscribed_ok:
+            _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
+            _ATM_RETRY_AT[state_key] = time.time() + _ATM_RETRY_COOLDOWN_S
+            return None
+        _ATM_SUB_STATE[state_key] = atm
+        if exp:
+            _ATM_SUB_STATE[(sym, exp)] = atm
+        _ATM_RETRY_AT.pop(state_key, None)
+        _ATM_RETRY_AT.pop((sym, exp), None)
+        register_atm_pair(sym, atm, expiry=resolved_exp or None)
+        return atm
+    except Exception:
+        _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
+        return None
 
 
 # ── Packet decoder (same binary layout as data/dhan_feed.decode_packet) ─────────────────────────
@@ -199,9 +330,23 @@ def _decode_packet(frame: bytes) -> dict | None:
         elif code == _RESP_FULL and len(frame) >= 62:
             out["oi"] = struct.unpack_from("<i", frame, 34)[0]
             out["open"], out["prev_close"], out["high"], out["low"] = struct.unpack_from("<4f", frame, 46)
-            if len(frame) >= _DEPTH_OFF + _DEPTH_LEVEL:
-                out["bid"] = struct.unpack_from("<f", frame, _DEPTH_OFF + 12)[0]
-                out["ask"] = struct.unpack_from("<f", frame, _DEPTH_OFF + 16)[0]
+            bids: list[dict] = []
+            asks: list[dict] = []
+            for lvl in range(5):
+                off = _DEPTH_OFF + lvl * _DEPTH_LEVEL
+                if len(frame) < off + _DEPTH_LEVEL:
+                    break
+                b_qty, a_qty, b_ord, a_ord, b_px, a_px = struct.unpack_from("<iiHHff", frame, off)
+                if b_px > 0 and b_qty > 0:
+                    bids.append({"px": round(float(b_px), 2), "qty": int(b_qty), "orders": int(b_ord)})
+                if a_px > 0 and a_qty > 0:
+                    asks.append({"px": round(float(a_px), 2), "qty": int(a_qty), "orders": int(a_ord)})
+            if bids:
+                out["bid"] = float(bids[0]["px"])
+                out["bids"] = bids
+            if asks:
+                out["ask"] = float(asks[0]["px"])
+                out["asks"] = asks
         return out
     except struct.error:
         return None
@@ -351,6 +496,17 @@ def _handle_spot_tick(pkt: dict, spot_ids: dict[str, int]) -> None:
     except Exception:
         log.warning("cash tick → sentinel failed for %s", sym, exc_info=True)
 
+    # Keep ATM option legs subscribed at Full tier when spot crosses a strike step
+    if _cfg.is_market_open():
+        win = _ACTIVE_WINDOW.get(sym, "current_week")
+        exp = _expiry_for_window_safe(sym, win)
+        state_key = (sym, exp)
+        prev_atm = _ATM_SUB_STATE.get(state_key)
+        step = float(_cfg.strike_step_for(sym))
+        if prev_atm is None or abs(float(ltp) - prev_atm) >= (step * 0.6):
+            if time.time() >= _ATM_RETRY_AT.get(state_key, 0.0):
+                subscribe_atm_options_full(sym, float(ltp), expiry_iso=exp or None, window=win)
+
 
 def _handle_fut_tick(pkt: dict, fut_map: dict[int, dict]) -> None:
     """Push a near-futures tick into spot_ticker._STORE.
@@ -418,6 +574,34 @@ def _handle_fut_tick(pkt: dict, fut_map: dict[int, dict]) -> None:
     except Exception:
         pass
 
+    # Forward Full-tier depth + LTQ print to Orderbook Heatmap
+    if pkt.get("code") == _RESP_FULL:
+        try:
+            from data.dhan_feed import ltt_to_epoch
+            from app.orderbook_tape import fut_instrument_key, record_depth_tick, record_trade_print
+
+            fkey = fut_instrument_key(sym)
+            ep = ltt_to_epoch(pkt.get("ltt"))
+            record_trade_print(
+                fkey, sym, ltp=ltp, ltq=pkt.get("ltq"),
+                bid=pkt.get("bid"), ask=pkt.get("ask"), epoch=ep,
+            )
+            if pkt.get("bids") or pkt.get("asks"):
+                record_depth_tick(
+                    fkey, sym,
+                    bids=pkt.get("bids"), asks=pkt.get("asks"),
+                    ltp=ltp, tot_buy_qty=pkt.get("buy_qty"), tot_sell_qty=pkt.get("sell_qty"),
+                    depth_levels=5, epoch=ep,
+                )
+            from app.footprint import record_footprint_tick
+            record_footprint_tick(
+                fkey, sym,
+                ltp=ltp, ltq=pkt.get("ltq"), volume=pkt.get("volume"),
+                bid=pkt.get("bid"), ask=pkt.get("ask"), epoch=ep,
+            )
+        except Exception:
+            pass
+
 
 def _handle_opt_tick(pkt: dict, info: dict) -> None:
     """Push an option contract tick into spot_ticker._STORE_OPTIONS."""
@@ -426,6 +610,34 @@ def _handle_opt_tick(pkt: dict, info: dict) -> None:
     opt_key = f"{info['symbol']}-{int(info['strike'])}-{info['side']}"
     _STATUS["ws_symbol_ticks"][opt_key] = _STATUS["ws_symbol_ticks"].get(opt_key, 0) + 1
     _STATUS["last_tick_epoch"] = int(time.time())
+
+    if pkt.get("code") == _RESP_FULL and pkt.get("ltp"):
+        try:
+            from data.dhan_feed import ltt_to_epoch
+            from app.orderbook_tape import opt_instrument_key, record_depth_tick, record_trade_print
+
+            sym = info["symbol"]
+            okey = opt_instrument_key(sym, info["strike"], info["side"], expiry=info.get("expiry"))
+            ep = ltt_to_epoch(pkt.get("ltt"))
+            record_trade_print(
+                okey, sym, ltp=pkt.get("ltp"), ltq=pkt.get("ltq"),
+                bid=pkt.get("bid"), ask=pkt.get("ask"), epoch=ep,
+            )
+            if pkt.get("bids") or pkt.get("asks"):
+                record_depth_tick(
+                    okey, sym,
+                    bids=pkt.get("bids"), asks=pkt.get("asks"),
+                    ltp=pkt.get("ltp"), tot_buy_qty=pkt.get("buy_qty"), tot_sell_qty=pkt.get("sell_qty"),
+                    depth_levels=5, epoch=ep,
+                )
+            from app.footprint import record_footprint_tick
+            record_footprint_tick(
+                okey, sym,
+                ltp=pkt.get("ltp"), ltq=pkt.get("ltq"), volume=pkt.get("volume"),
+                bid=pkt.get("bid"), ask=pkt.get("ask"), epoch=ep,
+            )
+        except Exception:
+            pass
 
 
 def frame_silence_exceeded(
@@ -467,7 +679,9 @@ def _run(symbols: tuple[str, ...]) -> None:
             for it in all_instr:
                 if it["ExchangeSegment"] in ("NSE_FNO", "BSE_FNO"):
                     try:
-                        _SUBSCRIBED_OPT_IDS.add(int(it["SecurityId"]))
+                        sid_i = int(it["SecurityId"])
+                        if sid_i in _OPT_MAP:
+                            _SUBSCRIBED_OPT_TIERS[sid_i] = int(_OPT_MAP[sid_i].get("tier") or _SUB_QUOTE)
                     except Exception:
                         pass
 
@@ -527,9 +741,16 @@ def _run(symbols: tuple[str, ...]) -> None:
             for sid in list(spot_ids.values()) + [_VIX_SCRIP]
         ]
         with _OPT_MAP_LOCK:
-            opt_instr = [{"ExchangeSegment": c["segment"], "SecurityId": str(sid)}
-                         for sid, c in _OPT_MAP.items()] if continuous_open else []
-        quote_instr = spot_quote_instr + opt_instr
+            opt_quote_instr = [
+                {"ExchangeSegment": c["segment"], "SecurityId": str(sid)}
+                for sid, c in _OPT_MAP.items() if int(c.get("tier") or _SUB_QUOTE) == _SUB_QUOTE
+            ] if continuous_open else []
+            opt_full_instr = [
+                {"ExchangeSegment": c["segment"], "SecurityId": str(sid)}
+                for sid, c in _OPT_MAP.items() if int(c.get("tier") or _SUB_QUOTE) == _SUB_FULL
+            ] if continuous_open else []
+        quote_instr = spot_quote_instr + opt_quote_instr
+        full_instr = fut_instr + opt_full_instr
         fno_subscribed = False
 
         try:
@@ -539,13 +760,14 @@ def _run(symbols: tuple[str, ...]) -> None:
                     "InstrumentCount": len(quote_instr),
                     "InstrumentList": quote_instr,
                 }))
-            if continuous_open and fut_instr:
+            if continuous_open and full_instr:
                 ws.send(json.dumps({
                     "RequestCode": _SUB_FULL,
-                    "InstrumentCount": len(fut_instr),
-                    "InstrumentList": fut_instr,
+                    "InstrumentCount": len(full_instr),
+                    "InstrumentList": full_instr,
                 }))
                 fno_subscribed = True
+                _sync_depth20_instruments(fut_map)
         except Exception as e:  # noqa: BLE001
             _STATUS["ws_error"] = f"subscribe: {type(e).__name__}"
             _STATUS["ws_connected"] = False
@@ -599,22 +821,28 @@ def _run(symbols: tuple[str, ...]) -> None:
                 if not fno_subscribed and config.is_market_open():
                     try:
                         with _OPT_MAP_LOCK:
-                            late_opt = [
+                            late_opt_q = [
                                 {"ExchangeSegment": c["segment"], "SecurityId": str(sid)}
-                                for sid, c in _OPT_MAP.items()
+                                for sid, c in _OPT_MAP.items() if int(c.get("tier") or _SUB_QUOTE) == _SUB_QUOTE
                             ]
-                        if late_opt:
+                            late_opt_f = [
+                                {"ExchangeSegment": c["segment"], "SecurityId": str(sid)}
+                                for sid, c in _OPT_MAP.items() if int(c.get("tier") or _SUB_QUOTE) == _SUB_FULL
+                            ]
+                        if late_opt_q:
                             ws.send(json.dumps({
                                 "RequestCode": _SUB_QUOTE,
-                                "InstrumentCount": len(late_opt),
-                                "InstrumentList": late_opt,
+                                "InstrumentCount": len(late_opt_q),
+                                "InstrumentList": late_opt_q,
                             }))
-                        if fut_instr:
+                        late_full = fut_instr + late_opt_f
+                        if late_full:
                             ws.send(json.dumps({
                                 "RequestCode": _SUB_FULL,
-                                "InstrumentCount": len(fut_instr),
-                                "InstrumentList": fut_instr,
+                                "InstrumentCount": len(late_full),
+                                "InstrumentList": late_full,
                             }))
+                        _sync_depth20_instruments(fut_map)
                         fno_subscribed = True
                         _STATUS["ws_error"] = None
                     except Exception as e:  # noqa: BLE001
@@ -624,17 +852,20 @@ def _run(symbols: tuple[str, ...]) -> None:
                 # Process dynamic option subscriptions only in continuous session
                 if config.is_market_open() and _PENDING_OPT_SUBS:
                     with _OPT_MAP_LOCK:
-                        to_sub = list(_PENDING_OPT_SUBS)
+                        pending = list(_PENDING_OPT_SUBS)
                         _PENDING_OPT_SUBS.clear()
-                    if to_sub:
+                    by_tier: dict[int, list[dict]] = {}
+                    for sub_tier, item in pending:
+                        by_tier.setdefault(int(sub_tier), []).append(item)
+                    for sub_tier, to_sub in by_tier.items():
                         try:
                             ws.send(json.dumps({
-                                "RequestCode": _SUB_QUOTE,
+                                "RequestCode": sub_tier,
                                 "InstrumentCount": len(to_sub),
                                 "InstrumentList": to_sub,
                             }))
                             for item in to_sub:
-                                _SUBSCRIBED_OPT_IDS.add(int(item["SecurityId"]))
+                                _SUBSCRIBED_OPT_TIERS[int(item["SecurityId"])] = sub_tier
                         except Exception:
                             pass
                 elif _PENDING_OPT_SUBS and not config.is_market_open():
@@ -725,12 +956,22 @@ def ensure_running(symbols: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX")) 
             daemon=True,
         )
         _THREAD.start()
+    try:
+        from data.dhan_depth20 import ensure_running as _d20_run
+        _d20_run()
+    except Exception:
+        pass
 
 
 def stop() -> None:
     """Ask the WS feed thread to exit cleanly. Safe to call multiple times."""
     _STOP.set()
     _RECONNECT.set()  # wake any reconnect wait
+    try:
+        from data.dhan_depth20 import stop as _d20_stop
+        _d20_stop()
+    except Exception:
+        pass
 
 
 def request_reconnect(reason: str = "token_refresh") -> None:
@@ -740,6 +981,11 @@ def request_reconnect(reason: str = "token_refresh") -> None:
     reads the token from disk. Does not tear the process down.
     """
     _RECONNECT.set()
+    try:
+        from data.dhan_depth20 import request_reconnect as _d20_reconn
+        _d20_reconn()
+    except Exception:
+        pass
     _STATUS["ws_error"] = f"Reconnect requested ({reason})"
     if _THREAD is None or not _THREAD.is_alive():
         # Do not start a socket in a process that does not own the feed.

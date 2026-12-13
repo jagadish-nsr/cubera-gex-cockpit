@@ -80,14 +80,33 @@ def value_area_line(prior: dict | None, spot: float, prior_day: str | None) -> d
 
 def value_area_for(symbol: str, today: str, spot: float, source: str | None = None) -> dict:
     """Prior session value area. Days after ``today`` are not read."""
-    try:
-        from app.market_profile import overlay_profiles
+    return tpo_context_for(symbol, today, spot, source=source)["value_area"]
 
-        bundle = overlay_profiles(symbol, source, today, weekly=False, live_spot=None)
+
+def tpo_context_for(symbol: str, today: str, spot: float, source: str | None = None) -> dict:
+    """Prior session value area + today's developing TPO profile from one read."""
+    try:
+        from app.market_profile import overlay_profiles, profile_regime
+
+        bundle = overlay_profiles(symbol, source, today, weekly=False, live_spot=spot)
     except Exception:
-        return value_area_line(None, spot, None)
-    return value_area_line(
+        return {"value_area": value_area_line(None, spot, None), "developing_tpo": None}
+    va = value_area_line(
         (bundle or {}).get("prior"),
         spot,
         (bundle or {}).get("prior_day"),
     )
+    today_prof = (bundle or {}).get("today")
+    dev_tpo = None
+    if today_prof and today_prof.get("poc") is not None:
+        reg = profile_regime(today_prof)
+        dev_tpo = {
+            "poc": round(float(today_prof["poc"]), 1),
+            "vah": round(float(today_prof["vah"]), 1) if today_prof.get("vah") is not None else None,
+            "val": round(float(today_prof["val"]), 1) if today_prof.get("val") is not None else None,
+            "n_bars": today_prof.get("n_bars"),
+            "shape": f"{reg['shape']} · {reg['pin']}" if reg else None,
+            "tpoc_ratio": today_prof.get("tpoc_ratio"),
+            "n_modes": today_prof.get("n_modes"),
+        }
+    return {"value_area": va, "developing_tpo": dev_tpo}

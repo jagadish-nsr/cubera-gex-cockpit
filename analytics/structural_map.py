@@ -317,6 +317,452 @@ def _sd_levels(supply_demand: list[dict] | None) -> list[dict]:
     return levels
 
 
+_BASE_TAG = {
+    "call_wall": ("CW", "stop"),
+    "put_wall": ("PW", "go"),
+    "gamma_flip": ("Flip", "spark"),
+    "magnet": ("Mag", "purple"),
+    "max_pain": ("MP", "mute"),
+    "prior_high": ("PDH", "warn"),
+    "prior_low": ("PDL", "warn"),
+    "prior_close": ("PDC", "warn"),
+    "day_high": ("DayH", "warn"),
+    "day_low": ("DayL", "warn"),
+    "day_open": ("Open", "warn"),
+    "put_oi": ("PutOI", "mute"),
+    "call_oi": ("CallOI", "mute"),
+}
+
+
+def _tag_and_tone(lv: dict) -> tuple[str, str]:
+    lid = str(lv.get("id") or "")
+    if lid in _BASE_TAG:
+        return _BASE_TAG[lid]
+    if lid.startswith("supply_"):
+        return ("Supply", "stop")
+    if lid.startswith("demand_"):
+        return ("Demand", "go")
+    if lid.startswith("hvn_") or lid.startswith("s_hvn_"):
+        return ("HVN" if not lid.startswith("s_") else "sHVN", "spark")
+    if lid.startswith("lvn_") or lid.startswith("s_lvn_"):
+        return ("LVN" if not lid.startswith("s_") else "sLVN", "mute")
+    if lid == "vpoc":
+        return ("VPOC", "spark")
+    if lid == "session_vpoc":
+        return ("sVPOC", "spark")
+    return (str(lv.get("tag") or lv.get("label") or lid), "mute")
+
+
+def _build_chase_ladder(
+    spot_f: float,
+    step: float,
+    tol: float,
+    base_levels: list[dict],
+    *,
+    value_area: dict,
+    developing_tpo: dict | None,
+    volume_profile: dict | None,
+    session_vp: dict | None,
+    session_vpoc: dict | None,
+    chase_state: dict | None,
+) -> dict:
+    """Build the unified Price-Sorted Chase Ladder for the Structural Map card."""
+    nodes: list[dict] = []
+
+    # 1. Live GEX, Session marks, OI, and S/D boxes (always current-session map marks)
+    for lv in base_levels:
+        lid = str(lv.get("id") or "")
+        if lid in ("value_area", "vp_value_area", "poc", "vpoc", "session_vpoc"):
+            continue
+        if lid.startswith(("hvn_", "lvn_")):
+            continue
+        tag, tone = _tag_and_tone(lv)
+        px = float(lv["price"])
+        is_sd = lv.get("kind") == "sd"
+        nodes.append({
+            "id": lid,
+            "tag": tag,
+            "tone": tone,
+            "kind": lv.get("kind") or "map",
+            "price": round(px, 1),
+            "lo": lv.get("lo"),
+            "hi": lv.get("hi"),
+            "status": "map" if is_sd else "live",
+            "target_eligible": False,
+            "map_only": is_sd,
+            "session_date": lv.get("date"),
+            "sub": f"{lv.get('source') or ''} {str(lv.get('date') or '')[5:]}".strip(),
+            "mitigated_ts": None,
+            "pending_run_ts": None,
+            "unverified": False,
+            "basis": None,
+        })
+
+    # 2. Persisted 10-session TPO + VP ledger (or fallback to stateless inputs)
+    ledger_items = list((chase_state or {}).get("items") or [])
+    if ledger_items:
+        for it in ledger_items:
+            kind = str(it.get("kind") or "vp")
+            ltype = str(it.get("level_type") or "")
+            tone = "purple" if kind == "tpo" else ("mute" if ltype.startswith("VP_LVN") else "spark")
+            st = str(it.get("status") or "active")
+            sd = str(it.get("session_date") or "")
+            when = "today" if it.get("status") == "developing" else (f"prior · {sd[5:]}" if sd else "prior")
+            if st in ("swept", "run") and it.get("mitigated_ts"):
+                when = f"{st} {str(it['mitigated_ts'])[11:16]}"
+            elif it.get("basis") is not None and kind == "vp":
+                when = f"{when} cash-adj"
+            nodes.append({
+                "id": it["id"],
+                "tag": it.get("tag") or it.get("label") or ltype,
+                "tone": tone,
+                "kind": kind,
+                "price": float(it["price"]),
+                "lo": None,
+                "hi": None,
+                "status": st,
+                "target_eligible": bool(it.get("target_eligible")),
+                "map_only": bool(it.get("map_only")),
+                "session_date": sd or None,
+                "sub": when,
+                "mitigated_ts": it.get("mitigated_ts"),
+                "pending_run_ts": it.get("pending_run_ts"),
+                "unverified": bool(it.get("unverified")),
+                "unchecked_days": list(it.get("unchecked_days") or []),
+                "basis": it.get("basis"),
+            })
+    else:
+        # Stateless fallback when ledger is absent (e.g. isolated unit tests)
+        va_day = str(value_area.get("date") or "")
+        for key, tag in (("vah", "TPO VAH"), ("poc", "TPO POC"), ("val", "TPO VAL")):
+            px = _f(value_area.get(key))
+            if px is not None:
+                nodes.append({
+                    "id": f"fallback_tpo_{key}",
+                    "tag": tag,
+                    "tone": "purple",
+                    "kind": "tpo",
+                    "price": round(px, 1),
+                    "lo": None,
+                    "hi": None,
+                    "status": "active",
+                    "target_eligible": True,
+                    "map_only": False,
+                    "session_date": va_day or None,
+                    "sub": f"prior · {va_day[5:]}" if va_day else "prior",
+                    "mitigated_ts": None,
+                    "pending_run_ts": None,
+                    "unverified": False,
+                    "basis": None,
+                })
+        vp = volume_profile or {}
+        vp_day = str(vp.get("day") or "")
+        for key, tag in (("vah", "VP VAH"), ("vpoc", "VPOC"), ("val", "VP VAL")):
+            px = _f(vp.get(key))
+            if px is not None:
+                nodes.append({
+                    "id": f"fallback_vp_{key}",
+                    "tag": tag,
+                    "tone": "spark",
+                    "kind": "vp",
+                    "price": round(px, 1),
+                    "lo": None,
+                    "hi": None,
+                    "status": "active",
+                    "target_eligible": True,
+                    "map_only": False,
+                    "session_date": vp_day or None,
+                    "sub": f"prior · {vp_day[5:]}" if vp_day else "prior",
+                    "mitigated_ts": None,
+                    "pending_run_ts": None,
+                    "unverified": False,
+                    "basis": vp.get("basis"),
+                })
+        for i, h in enumerate(vp.get("hvns") or [], start=1):
+            px = _f(h.get("price"))
+            if px is not None:
+                nodes.append({
+                    "id": f"fallback_hvn_{i}",
+                    "tag": f"HVN {i}",
+                    "tone": "spark",
+                    "kind": "vp",
+                    "price": round(px, 1),
+                    "lo": None,
+                    "hi": None,
+                    "status": "active",
+                    "target_eligible": True,
+                    "map_only": False,
+                    "session_date": vp_day or None,
+                    "sub": f"prior · {vp_day[5:]}" if vp_day else "prior",
+                    "mitigated_ts": None,
+                    "pending_run_ts": None,
+                    "unverified": False,
+                    "basis": vp.get("basis"),
+                })
+        for i, lvn in enumerate(vp.get("lvns") or [], start=1):
+            px = _f(lvn.get("price"))
+            if px is not None:
+                nodes.append({
+                    "id": f"fallback_lvn_{i}",
+                    "tag": f"LVN {i}",
+                    "tone": "mute",
+                    "kind": "vp",
+                    "price": round(px, 1),
+                    "lo": None,
+                    "hi": None,
+                    "status": "active",
+                    "target_eligible": False,
+                    "map_only": True,
+                    "session_date": vp_day or None,
+                    "sub": "prior · fast zone",
+                    "mitigated_ts": None,
+                    "pending_run_ts": None,
+                    "unverified": False,
+                    "basis": vp.get("basis"),
+                })
+
+    # Add developing TPO / VP when ledger didn't already supply them
+    has_dev_tpo = any(n["kind"] == "tpo" and n["status"] == "developing" for n in nodes)
+    if not has_dev_tpo and developing_tpo:
+        for key, tag in (("vah", "dVAH"), ("poc", "dPOC"), ("val", "dVAL")):
+            px = _f(developing_tpo.get(key))
+            if px is not None:
+                nodes.append({
+                    "id": f"dev_tpo_{key}",
+                    "tag": tag,
+                    "tone": "purple",
+                    "kind": "tpo",
+                    "price": round(px, 1),
+                    "lo": None,
+                    "hi": None,
+                    "status": "developing",
+                    "target_eligible": False,
+                    "map_only": True,
+                    "session_date": None,
+                    "sub": "today TPO · developing",
+                    "mitigated_ts": None,
+                    "pending_run_ts": None,
+                    "unverified": False,
+                    "basis": None,
+                })
+
+    has_dev_vp = any(n["kind"] == "vp" and n["status"] == "developing" for n in nodes)
+    svp = session_vp or {}
+    if not has_dev_vp and svp:
+        for key, tag in (("vah", "sVAH"), ("vpoc", "sVPOC"), ("val", "sVAL")):
+            px = _f(svp.get(key))
+            if px is not None:
+                nodes.append({
+                    "id": f"dev_vp_{key}",
+                    "tag": tag,
+                    "tone": "spark",
+                    "kind": "vp",
+                    "price": round(px, 1),
+                    "lo": None,
+                    "hi": None,
+                    "status": "developing",
+                    "target_eligible": False,
+                    "map_only": True,
+                    "session_date": svp.get("day"),
+                    "sub": "today VP · developing",
+                    "mitigated_ts": None,
+                    "pending_run_ts": None,
+                    "unverified": False,
+                    "basis": svp.get("basis"),
+                })
+    elif not has_dev_vp and session_vpoc and _f(session_vpoc.get("price")) is not None:
+        nodes.append({
+            "id": "dev_vp_vpoc",
+            "tag": "sVPOC",
+            "tone": "spark",
+            "kind": "vp",
+            "price": round(float(session_vpoc["price"]), 1),
+            "lo": None,
+            "hi": None,
+            "status": "developing",
+            "target_eligible": False,
+            "map_only": True,
+            "session_date": session_vpoc.get("day"),
+            "sub": "today VP · developing",
+            "mitigated_ts": None,
+            "pending_run_ts": None,
+            "unverified": False,
+            "basis": session_vpoc.get("basis"),
+        })
+
+    # 3. Diameter-bounded clustering within tol (sorted low -> high, then reversed high -> low)
+    nodes.sort(key=lambda n: n["price"])
+    clusters: list[dict] = []
+    for n in nodes:
+        last = clusters[-1] if clusters else None
+        if last is not None:
+            cand_prices = [x["price"] for x in last["nodes"]] + [n["price"]]
+            if (max(cand_prices) - min(cand_prices)) <= tol:
+                last["nodes"].append(n)
+                last["anchor"] = sum(cand_prices) / len(cand_prices)
+                continue
+        clusters.append({"nodes": [n], "anchor": n["price"]})
+
+    chase_info = (chase_state or {}).get("chase")
+    nxt_up = (chase_state or {}).get("next_above")
+    nxt_dn = (chase_state or {}).get("next_below")
+    chase_target_id = ((chase_info or {}).get("target") or {}).get("id")
+    nxt_up_id = (nxt_up or {}).get("id")
+    nxt_dn_id = (nxt_dn or {}).get("id")
+
+    # Fallback NEXT/CHASE from stateless eligible nodes if chase_state was absent
+    if not chase_state:
+        elig = [n for n in nodes if n["status"] == "active" and n["target_eligible"]]
+        above = [n for n in elig if n["price"] >= spot_f]
+        below = [n for n in elig if n["price"] < spot_f]
+        nxt_up = min(above, key=lambda n: n["price"]) if above else None
+        nxt_dn = max(below, key=lambda n: n["price"]) if below else None
+        nxt_up_id = nxt_up["id"] if nxt_up else None
+        nxt_dn_id = nxt_dn["id"] if nxt_dn else None
+
+    zones: list[dict] = []
+    for c in clusters:
+        c_nodes = c["nodes"]
+        anchor = round(float(c["anchor"]), 1)
+        dist = round(anchor - spot_f, 1)
+        dist_steps = round(dist / max(step, 1.0), 1)
+        seen_tags: set[str] = set()
+        tags: list[dict] = []
+        for n in c_nodes:
+            if n["tag"] in seen_tags:
+                continue
+            seen_tags.add(n["tag"])
+            tags.append({"text": n["tag"], "tone": n["tone"], "kind": n["kind"], "id": n["id"]})
+
+        confluence = len(tags) >= 2
+        is_tpovp = any(n["kind"] in ("tpo", "vp") for n in c_nodes)
+        ids_in = {n["id"] for n in c_nodes}
+        has_active = any(n["status"] == "active" for n in c_nodes)
+        has_dev = any(n["status"] == "developing" for n in c_nodes)
+        has_live = any(n["status"] == "live" for n in c_nodes)
+        has_pending = any(n.get("pending_run_ts") for n in c_nodes)
+        has_unverified = any(n.get("unverified") for n in c_nodes)
+        mit_nodes = [n for n in c_nodes if n["status"] in ("swept", "run")]
+        only_map = all(n.get("map_only") for n in c_nodes)
+
+        is_chase = bool(chase_target_id and chase_target_id in ids_in)
+        is_next = bool((nxt_up_id and nxt_up_id in ids_in) or (nxt_dn_id and nxt_dn_id in ids_in))
+
+        badge = ""
+        badge_tone = "mute"
+        role = "target"
+        status = "active" if (has_active or has_live) else ("developing" if has_dev else (mit_nodes[0]["status"] if mit_nodes else "map"))
+
+        if is_chase and chase_info:
+            badge = f"CHASE {chase_info['direction']}"
+            badge_tone = "success"
+            role = "chase"
+        elif is_next:
+            badge = "NEXT"
+            badge_tone = "primary"
+            role = "next"
+        elif has_pending:
+            badge = "RUN?"
+            badge_tone = "warn"
+        elif mit_nodes and not (has_active or has_live or has_dev):
+            st_mit = mit_nodes[0]["status"]
+            badge = st_mit.upper()
+            badge_tone = "warn" if st_mit == "swept" else "stop"
+            role = st_mit
+        elif has_dev and not (has_active or has_live):
+            badge = "DEV"
+            badge_tone = "mute"
+            role = "dev"
+        elif only_map:
+            badge = "MAP"
+            badge_tone = "mute"
+            role = "map"
+        elif confluence:
+            badge = "CONF"
+            badge_tone = "warn"
+
+        sd_band = next((n for n in c_nodes if n["kind"] == "sd" and n.get("lo") and n.get("hi")), None)
+        price_text = (
+            f"{int(round(sd_band['lo'])):,}–{int(round(sd_band['hi'])):,}"
+            if (sd_band and len(c_nodes) == 1)
+            else f"{int(round(anchor)):,}"
+        )
+        subs = []
+        for n in c_nodes:
+            if n.get("sub") and n["sub"] not in subs:
+                subs.append(n["sub"])
+        zones.append({
+            "price": anchor,
+            "price_text": price_text,
+            "tags": tags,
+            "confluence": confluence,
+            "is_tpovp": is_tpovp,
+            "status": status,
+            "role": role,
+            "badge": badge,
+            "badge_tone": badge_tone,
+            "unverified": has_unverified,
+            "sub": " · ".join(subs[:2]),
+            "dist_pts": dist,
+            "dist_steps": dist_steps,
+            "abs_dist": abs(dist),
+        })
+
+    zones.sort(key=lambda z: z["price"], reverse=True)
+
+    # Mark top-7 nearest zones (prioritizing CHASE/NEXT + nearest to spot) for default compact view
+    ranked = sorted(
+        zones,
+        key=lambda z: (
+            0 if z["role"] in ("chase", "next") else (1 if z["confluence"] else 2),
+            z["abs_dist"],
+        ),
+    )
+    nearest_prices = {z["price"] for z in ranked[:8]}
+    for z in zones:
+        z["focus"] = z["price"] in nearest_prices
+
+    vp_prior = volume_profile or {}
+    vp_lo, vp_hi = _f(vp_prior.get("val")), _f(vp_prior.get("vah"))
+    inside_vp = (vp_lo <= spot_f <= vp_hi) if (vp_lo is not None and vp_hi is not None) else None
+    tpo_shape = None
+    if developing_tpo and developing_tpo.get("shape"):
+        tpo_shape = str(developing_tpo["shape"])
+    basis_val = vp_prior.get("basis") if vp_prior.get("basis") is not None else svp.get("basis")
+    basis_adj = bool(vp_prior.get("basis_adjusted") or svp.get("basis_adjusted"))
+
+    return {
+        "spot": round(spot_f, 1),
+        "step": float(step),
+        "zones": zones,
+        "n_zones": len(zones),
+        "n_confluence": sum(1 for z in zones if z["confluence"]),
+        "next_above": nxt_up,
+        "next_below": nxt_dn,
+        "chase": chase_info,
+        "inside_tpo_va": value_area.get("inside"),
+        "inside_vp_va": inside_vp,
+        "tpo_va": {
+            "val": _f(value_area.get("val")),
+            "vah": _f(value_area.get("vah")),
+            "poc": _f(value_area.get("poc")),
+        },
+        "vp_va": {
+            "val": vp_lo,
+            "vah": vp_hi,
+            "poc": _f(vp_prior.get("vpoc")),
+        },
+        "tpo_shape": tpo_shape,
+        "basis": basis_val,
+        "basis_adjusted": basis_adj,
+        "rule": (
+            "Map state only — not a trade cue or forecast. Names the next unmitigated level "
+            "in the last mitigation's direction. 15m cash mitigation: SWEPT = wick & close "
+            "back · RUN = close ≥1 strike beyond · LVN / DEV / S/D = MAP-only · TPO & VP carry up to 10 sessions."
+        ),
+    }
+
+
 def build_structural_map(
     spot: float,
     *,
@@ -332,6 +778,9 @@ def build_structural_map(
     volume_profile: dict | None = None,
     session_vpoc: dict | None = None,
     supply_demand: list[dict] | None = None,
+    developing_tpo: dict | None = None,
+    session_vp: dict | None = None,
+    chase_state: dict | None = None,
     strike_step: float = 50.0,
     overlap_tol: float | None = None,
 ) -> dict:
@@ -347,6 +796,7 @@ def build_structural_map(
             "overlap_tol": float(overlap_tol or strike_step),
             "volume_profile": None,
             "supply_demand": [],
+            "chase_ladder": None,
         }
 
     tol = float(overlap_tol if overlap_tol is not None else max(float(strike_step), 1.0))
@@ -403,6 +853,19 @@ def build_structural_map(
     chips = [_chip_for(lv, spot_f, overlap_ids) for lv in levels]
     chips.sort(key=lambda row: float(row["price"]), reverse=True)
 
+    chase_ladder = _build_chase_ladder(
+        spot_f,
+        float(strike_step),
+        tol,
+        levels,
+        value_area=va,
+        developing_tpo=developing_tpo,
+        volume_profile=volume_profile,
+        session_vp=session_vp,
+        session_vpoc=session_vpoc,
+        chase_state=chase_state,
+    )
+
     return {
         "spot": round(spot_f, 1),
         "levels": levels,
@@ -419,7 +882,9 @@ def build_structural_map(
         "overlap_tol": tol,
         "volume_profile": volume_profile,
         "session_vpoc": session_vpoc,
+        "session_vp": session_vp,
         "supply_demand": list(supply_demand or []),
+        "chase_ladder": chase_ladder,
     }
 
 
