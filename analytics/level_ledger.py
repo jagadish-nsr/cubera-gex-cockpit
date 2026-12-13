@@ -198,31 +198,26 @@ def _hhmm_minutes(raw: Any) -> int | None:
         return None
 
 
-def _day_basis(sym: str, day: str) -> float | None:
-    """Futures close minus cash close at the last MINUTE BOTH tapes have, for any day.
+def day_basis_status(sym: str, day: str) -> tuple[float | None, str]:
+    """Return ``(basis, status)`` for UI/API fail-loud.
 
-    Today uses the same rule as past days (never live spot against an older futures bar,
-    which would fold all spot movement since the futures sync into the basis). If today's
-    futures tape lags the cash tape by more than ``MAX_FUT_LAG_MIN`` the profile itself is
-    stale, so no basis (and no developing VPOC) is produced.
-
-    None when either side is missing, they share no minute, or the gap is implausible
-    (> BASIS_MAX_FRAC).
+    status: ``ok`` | ``rejected`` (|basis|/cash > BASIS_MAX_FRAC) |
+    ``unavailable`` (tape lag / missing join) | ``no_data`` (no futures/cash bars).
     """
     from analytics.structural_tape import load_futures_bars
 
     fut = load_futures_bars(sym, day)
     if fut is None or "close" not in getattr(fut, "columns", ()) or "time_ist" not in fut.columns:
-        return None
+        return None, "no_data"
     fut = fut.sort_values("time_ist")
     cf = _cash_frame(sym, day)
     if cf is None or "time_ist" not in cf.columns:
-        return None
+        return None, "no_data"
     both = fut[["time_ist", "close"]].merge(
         cf[["time_ist", "close"]], on="time_ist", suffixes=("_f", "_c")
     )
     if not len(both):
-        return None
+        return None, "unavailable"
     today = datetime.now(IST).strftime("%Y-%m-%d")
     if day == today:
         fut_last = _hhmm_minutes(fut["time_ist"].iloc[-1])
@@ -232,14 +227,20 @@ def _day_basis(sym: str, day: str) -> float | None:
                 "level_ledger: today's futures tape lags cash for %s (fut=%s cash=%s) — no VPOC",
                 sym, fut_last, cash_last,
             )
-            return None
+            return None, "unavailable"
     fut_px, cash = float(both["close_f"].iloc[-1]), float(both["close_c"].iloc[-1])
     if not fut_px or not cash or cash <= 0 or fut_px <= 0:
-        return None
+        return None, "unavailable"
     basis = fut_px - cash
     if abs(basis) / cash > BASIS_MAX_FRAC:
         log.warning("level_ledger: implausible basis %s %s: %.1f", sym, day, basis)
-        return None
+        return None, "rejected"
+    return basis, "ok"
+
+
+def _day_basis(sym: str, day: str) -> float | None:
+    """Futures close minus cash close at the last shared minute (see ``day_basis_status``)."""
+    basis, _status = day_basis_status(sym, day)
     return basis
 
 

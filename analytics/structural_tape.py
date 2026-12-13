@@ -90,8 +90,13 @@ def vp_and_zones_for(
     *,
     strike_step: float = 50.0,
 ) -> dict:
-    """Prior-session volume profile + supply/demand boxes; optional today session VP."""
-    from analytics.level_ledger import _day_basis
+    """Prior-session volume profile + supply/demand boxes; optional today session VP.
+
+    Fail loud on basis: when futures bars exist but basis is rejected/unavailable,
+    do **not** paint unadjusted futures VP / S/D as cash levels. Surface
+    ``basis_status`` instead.
+    """
+    from analytics.level_ledger import day_basis_status
     from analytics.supply_demand import (
         detect_supply_demand,
         impulse_pts_for,
@@ -109,56 +114,72 @@ def vp_and_zones_for(
         "session_day": None,
         "prior_basis": None,
         "session_basis": None,
+        "basis_status": "no_data",
+        "basis_note": None,
     }
 
     prior = prior_futures_day(sym, today)
     impulse = impulse_pts_for(sym, strike_step)
     bp = bin_pts_for(sym, strike_step)
+    status_rank = {"rejected": 3, "unavailable": 2, "no_data": 1, "ok": 0}
 
     if prior:
         out["prior_day"] = prior
         prior_bars = load_futures_bars(sym, prior)
         if prior_bars is not None:
-            prior_basis = _day_basis(sym, prior)
+            prior_basis, prior_st = day_basis_status(sym, prior)
             out["prior_basis"] = round(float(prior_basis), 1) if prior_basis is not None else None
-            raw_vp = profile_from_bars(
-                prior_bars,
-                symbol=sym,
-                bin_pts=bp,
-                strike_step=strike_step,
-                day=prior,
-            )
-            out["volume_profile"] = _shift_profile_to_cash(raw_vp, prior_basis)
-            zones = detect_supply_demand(
-                prior_bars,
-                impulse_pts=impulse,
-                day=prior,
-            )
-            shifted_zones = _shift_zones_to_cash(zones, prior_basis)
-            out["supply_demand"] = zones_nearest_spot(shifted_zones, spot, max_each=2)
+            if status_rank.get(prior_st, 0) >= status_rank.get(out["basis_status"], 0):
+                out["basis_status"] = prior_st
+            if prior_st == "ok" and prior_basis is not None:
+                raw_vp = profile_from_bars(
+                    prior_bars,
+                    symbol=sym,
+                    bin_pts=bp,
+                    strike_step=strike_step,
+                    day=prior,
+                )
+                out["volume_profile"] = _shift_profile_to_cash(raw_vp, prior_basis)
+                zones = detect_supply_demand(
+                    prior_bars,
+                    impulse_pts=impulse,
+                    day=prior,
+                )
+                shifted_zones = _shift_zones_to_cash(zones, prior_basis)
+                out["supply_demand"] = zones_nearest_spot(shifted_zones, spot, max_each=2)
+            else:
+                out["basis_note"] = (
+                    f"Prior VP skipped — basis {prior_st} (not painting unadjusted futures as cash)."
+                )
 
     session_bars = load_futures_bars(sym, today)
     if session_bars is not None and len(session_bars) >= 20:
         out["session_day"] = today
-        sess_basis = _day_basis(sym, today)
+        sess_basis, sess_st = day_basis_status(sym, today)
         out["session_basis"] = round(float(sess_basis), 1) if sess_basis is not None else None
-        raw_sess_vp = profile_from_bars(
-            session_bars,
-            symbol=sym,
-            bin_pts=bp,
-            strike_step=strike_step,
-            day=today,
-        )
-        sess_vp = _shift_profile_to_cash(raw_sess_vp, sess_basis)
-        out["session_vp"] = sess_vp
-        if sess_vp and sess_vp.get("vpoc"):
-            out["session_vpoc"] = {
-                "price": sess_vp["vpoc"],
-                "raw_price": sess_vp.get("raw_vpoc"),
-                "basis": sess_vp.get("basis"),
-                "basis_adjusted": sess_vp.get("basis_adjusted", False),
-                "day": today,
-                "n_bars": sess_vp.get("n_bars"),
-                "total_volume": sess_vp.get("total_volume"),
-            }
+        if status_rank.get(sess_st, 0) >= status_rank.get(out["basis_status"], 0):
+            out["basis_status"] = sess_st
+        if sess_st == "ok" and sess_basis is not None:
+            raw_sess_vp = profile_from_bars(
+                session_bars,
+                symbol=sym,
+                bin_pts=bp,
+                strike_step=strike_step,
+                day=today,
+            )
+            sess_vp = _shift_profile_to_cash(raw_sess_vp, sess_basis)
+            out["session_vp"] = sess_vp
+            if sess_vp and sess_vp.get("vpoc"):
+                out["session_vpoc"] = {
+                    "price": sess_vp["vpoc"],
+                    "raw_price": sess_vp.get("raw_vpoc"),
+                    "basis": sess_vp.get("basis"),
+                    "basis_adjusted": sess_vp.get("basis_adjusted", False),
+                    "day": today,
+                    "n_bars": sess_vp.get("n_bars"),
+                    "total_volume": sess_vp.get("total_volume"),
+                }
+        else:
+            note = f"Session VP skipped — basis {sess_st}."
+            out["basis_note"] = (out.get("basis_note") + " " + note).strip() if out.get("basis_note") else note
     return out

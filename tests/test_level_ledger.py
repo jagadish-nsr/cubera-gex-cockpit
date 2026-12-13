@@ -530,6 +530,23 @@ def test_today_basis_none_when_futures_tape_is_stale(monkeypatch):
     monkeypatch.setattr("analytics.structural_tape.load_futures_bars", lambda s, d: fut)
     monkeypatch.setattr(ll, "_cash_frame", lambda s, d: cash)
     assert ll._day_basis("NIFTY", today) is None  # futures 2h behind cash -> stale profile
+    assert ll.day_basis_status("NIFTY", today) == (None, "unavailable")
+
+
+def test_day_basis_status_rejected_when_gap_exceeds_max_frac(monkeypatch):
+    import pandas as pd
+
+    import analytics.level_ledger as ll
+
+    day = "2026-12-10"
+    # ~5% basis >> BASIS_MAX_FRAC (2%)
+    fut = pd.DataFrame({"time_ist": ["15:20", "15:25"], "close": [27300.0, 27300.0]})
+    cash = pd.DataFrame({"time_ist": ["15:20", "15:25"], "close": [26000.0, 26000.0]})
+    monkeypatch.setattr("analytics.structural_tape.load_futures_bars", lambda s, d: fut)
+    monkeypatch.setattr(ll, "_cash_frame", lambda s, d: cash)
+    basis, status = ll.day_basis_status("NIFTY", day)
+    assert basis is None and status == "rejected"
+    assert ll._day_basis("NIFTY", day) is None
 
 
 def test_ladder_side_label_follows_current_spot():
