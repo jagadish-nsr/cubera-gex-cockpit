@@ -39,6 +39,7 @@ _SCHEMA_READY = False
 RETAIN_DAYS = 10
 _FUT_BINS = {"NIFTY": 5.0, "BANKNIFTY": 20.0, "SENSEX": 20.0}
 _FLUSH_INTERVAL_S = 3.0
+_LIVE_FRESH_S = 30.0
 
 # In-memory live bars: (instrument_key, session_date, bin_pts) -> {bar_ts: bar_dict}
 _BARS: dict[tuple[str, str, float], dict[int, dict[str, Any]]] = {}
@@ -46,6 +47,7 @@ _LAST_VOL: dict[str, int] = {}
 _LAST_LTP: dict[str, float] = {}
 _LAST_DIR: dict[str, int] = {}
 _LAST_FLUSH: dict[tuple[str, str, float], float] = {}
+_LAST_TICK_EP: dict[tuple[str, str, float], float] = {}
 
 
 def _conn() -> sqlite3.Connection:
@@ -334,6 +336,7 @@ def record_footprint_tick(
             cell[1] += dvol
         else:
             cell[0] += dvol
+        _LAST_TICK_EP[key] = max(float(_LAST_TICK_EP.get(key) or 0.0), float(ep))
 
         should_flush = persist and (rolled or (ep - _LAST_FLUSH.get(key, 0.0)) >= _FLUSH_INTERVAL_S)
         snapshot_bars = dict(bars_map) if should_flush else None
@@ -358,12 +361,24 @@ def flush_footprint(instrument_key: str | None = None) -> None:
         _persist_bars(ikey, sym, day, bp, bmap, config.get_index(sym).lot_size)
 
 
-def _read_db_bars(
+def _parse_iso_epoch(ts_str: str | None) -> float | None:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts_str))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _read_db_bars_with_ts(
     instrument_key: str,
     session_date: str,
     bin_pts: float,
     lot_size: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], float | None]:
     try:
         ensure_schema()
         with _conn() as conn:
@@ -374,13 +389,17 @@ def _read_db_bars(
                 (instrument_key, session_date, float(bin_pts)),
             ).fetchall()
     except Exception:
-        return []
+        return [], None
     bars_map: dict[int, dict[str, Any]] = {}
+    last_ep: float | None = None
     for r in rows:
         try:
             raw_cells = json.loads(r["cells_json"] or "{}")
         except json.JSONDecodeError:
             raw_cells = {}
+        ep_row = _parse_iso_epoch(r["updated_ts"])
+        if ep_row is not None and (last_ep is None or ep_row > last_ep):
+            last_ep = ep_row
         bars_map[int(r["bar_ts"])] = {
             "bar_ts": int(r["bar_ts"]),
             "time": r["time_ist"],
@@ -390,7 +409,17 @@ def _read_db_bars(
             "close": float(r["close"]),
             "cells": {round(float(k), 2): [int(v[0]), int(v[1])] for k, v in raw_cells.items()},
         }
-    return _finalize_bar_metrics(bars_map, bin_pts=bin_pts, lot_size=lot_size) if bars_map else []
+    return (_finalize_bar_metrics(bars_map, bin_pts=bin_pts, lot_size=lot_size) if bars_map else []), last_ep
+
+
+def _read_db_bars(
+    instrument_key: str,
+    session_date: str,
+    bin_pts: float,
+    lot_size: int,
+) -> list[dict[str, Any]]:
+    bars, _ = _read_db_bars_with_ts(instrument_key, session_date, bin_pts, lot_size)
+    return bars
 
 
 def hydrate_from_big_money_raw(
@@ -477,25 +506,45 @@ def latest_footprint_tip(
     instrument: str = "FUT",
     *,
     bin_pts: float | None = None,
+    window: str | None = None,
 ) -> dict[str, Any] | None:
     """Latest active 5m footprint bar for 1s WS broadcasts."""
     from app.orderbook_tape import resolve_instrument
 
     sym = config.index_key(symbol)
-    ikey, label, _ = resolve_instrument(sym, instrument)
+    ikey, label, _ = resolve_instrument(sym, instrument, window=window)
     bp = float(bin_pts or default_bin_pts(sym, instrument))
     day = datetime.now(IST).strftime("%Y-%m-%d")
     lot = int(config.get_index(sym).lot_size)
+    last_ep: float | None = None
+    bars: list[dict[str, Any]] = []
+    source = "live_ws"
     with _MEM_LOCK:
         bmap = _BARS.get((ikey, day, bp))
         if bmap:
             bars = _finalize_bar_metrics(dict(bmap), bin_pts=bp, lot_size=lot)
-            if bars:
-                return {"symbol": sym, "instrument": str(instrument).upper(), "instrument_key": ikey, "label": label, "bin_pts": bp, "bar": bars[-1]}
-    bars = _read_db_bars(ikey, day, bp, lot)
-    if bars:
-        return {"symbol": sym, "instrument": str(instrument).upper(), "instrument_key": ikey, "label": label, "bin_pts": bp, "bar": bars[-1]}
-    return None
+            last_ep = _LAST_TICK_EP.get((ikey, day, bp))
+    if not bars:
+        bars, last_ep = _read_db_bars_with_ts(ikey, day, bp, lot)
+        if bars:
+            source = "sqlite_wal"
+    if not bars:
+        return None
+    now = time.time()
+    age_s = max(0.0, round(now - float(last_ep), 1)) if last_ep is not None else None
+    is_live = bool(age_s is not None and age_s <= _LIVE_FRESH_S)
+    return {
+        "symbol": sym,
+        "instrument": str(instrument).upper(),
+        "instrument_key": ikey,
+        "label": label,
+        "bin_pts": bp,
+        "source": source,
+        "last_tick_epoch": int(last_ep) if last_ep is not None else None,
+        "age_s": age_s,
+        "is_live": is_live,
+        "bar": bars[-1],
+    }
 
 
 def get_footprint_payload(
@@ -505,26 +554,29 @@ def get_footprint_payload(
     bin_pts: float | None = None,
     n_bars: int = 10,
     day: str | None = None,
+    window: str | None = None,
 ) -> dict[str, Any]:
     """Full 5m Footprint payload for `/api/footprint-5m`."""
     from app.orderbook_tape import get_atm_pair, resolve_instrument
 
     sym = config.index_key(symbol)
     lot = int(config.get_index(sym).lot_size)
-    pair = get_atm_pair(sym)
-    ikey, label, _ = resolve_instrument(sym, instrument)
+    pair = get_atm_pair(sym, window=window)
+    ikey, label, _ = resolve_instrument(sym, instrument, window=window)
     bp = float(bin_pts or default_bin_pts(sym, instrument))
     day = day or datetime.now(IST).strftime("%Y-%m-%d")
 
     bars: list[dict[str, Any]] = []
     source = "live_ws"
+    last_ep: float | None = None
     with _MEM_LOCK:
         bmap = _BARS.get((ikey, day, bp))
         if bmap:
             bars = _finalize_bar_metrics(dict(bmap), bin_pts=bp, lot_size=lot)
+            last_ep = _LAST_TICK_EP.get((ikey, day, bp))
 
     if not bars:
-        bars = _read_db_bars(ikey, day, bp, lot)
+        bars, last_ep = _read_db_bars_with_ts(ikey, day, bp, lot)
         if bars:
             source = "sqlite_wal"
 
@@ -532,6 +584,11 @@ def get_footprint_payload(
         bars = hydrate_from_big_money_raw(sym, day, bin_pts=bp)
         if bars:
             source = "raw_csv_replay"
+            last_ep = None
+
+    now = time.time()
+    age_s = max(0.0, round(now - float(last_ep), 1)) if last_ep is not None else None
+    is_live = bool(source != "raw_csv_replay" and bars and age_s is not None and age_s <= _LIVE_FRESH_S)
 
     visible = bars[-int(n_bars):] if bars else []
     return {
@@ -545,6 +602,9 @@ def get_footprint_payload(
         "atm_ce_label": pair["ce_label"] if pair else "ATM CE",
         "atm_pe_label": pair["pe_label"] if pair else "ATM PE",
         "source": source,
+        "last_tick_epoch": int(last_ep) if last_ep is not None else None,
+        "age_s": age_s,
+        "is_live": is_live,
         "bars": visible,
         "note": "Dhan Full ticks (ltp vs bid/ask Lee-Ready). Gold box = Bar POC.",
     }

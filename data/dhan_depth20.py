@@ -33,6 +33,7 @@ RESP_ASK = 51
 _HDR_LEN = 12
 _ROW_LEN = 16
 _MAX_ROWS = 200
+_MAX_SIDE_SKEW_S = 1.5
 
 _STOP = threading.Event()
 _RECONNECT = threading.Event()
@@ -42,7 +43,7 @@ _MAP_LOCK = threading.RLock()
 
 # security_id -> {symbol, instrument_key, segment}
 _INSTR_MAP: dict[int, dict] = {}
-# security_id -> {"bids": [...], "asks": [...], "ts": float}
+# security_id -> {"bids": [...], "asks": [...], "bid_ts": float, "ask_ts": float}
 _PAIRED_BOOK: dict[int, dict] = {}
 _STATUS: dict = {
     "connected": False,
@@ -116,6 +117,8 @@ def set_instruments(mapping: dict[int, dict]) -> None:
         changed = set(nse_only.keys()) != set(_INSTR_MAP.keys())
         _INSTR_MAP.clear()
         _INSTR_MAP.update(nse_only)
+        for dead in [k for k in _PAIRED_BOOK if k not in nse_only]:
+            _PAIRED_BOOK.pop(dead, None)
     if changed and _THREAD is not None and _THREAD.is_alive():
         _RECONNECT.set()
 
@@ -127,27 +130,40 @@ def _on_packet(pkt: Depth20Packet) -> None:
         return
     now = time.time()
     with _MAP_LOCK:
-        book = _PAIRED_BOOK.setdefault(pkt.security_id, {"bids": [], "asks": [], "ts": now})
+        book = _PAIRED_BOOK.setdefault(
+            pkt.security_id,
+            {"bids": [], "asks": [], "bid_ts": 0.0, "ask_ts": 0.0},
+        )
         if pkt.side == "bid":
             book["bids"] = pkt.rows
+            book["bid_ts"] = now
         else:
             book["asks"] = pkt.rows
-        book["ts"] = now
+            book["ask_ts"] = now
         bids = list(book["bids"])
         asks = list(book["asks"])
+        bid_ts = float(book.get("bid_ts") or 0.0)
+        ask_ts = float(book.get("ask_ts") or 0.0)
 
-    if not bids and not asks:
+    # Depth20 delivers Bid (41) and Ask (51) in separate packets: wait until both
+    # halves have arrived closely together before emitting a paired snapshot so
+    # half-books or skewed pairs never paint false imbalance.
+    if not bids or not asks or bid_ts <= 0 or ask_ts <= 0:
+        return
+    if abs(bid_ts - ask_ts) > _MAX_SIDE_SKEW_S:
         return
     try:
-        from app.orderbook_tape import record_depth_tick
+        from app.orderbook_tape import last_trade_ltp, record_depth_tick
 
+        ikey = meta["instrument_key"]
         record_depth_tick(
-            meta["instrument_key"],
+            ikey,
             meta["symbol"],
+            ltp=last_trade_ltp(ikey),
             bids=bids,
             asks=asks,
             depth_levels=20,
-            epoch=now,
+            epoch=max(bid_ts, ask_ts),
         )
     except Exception:
         log.debug("dhan_depth20 record_depth_tick failed", exc_info=True)

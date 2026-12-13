@@ -285,3 +285,12 @@ def test_structural_ledger_persists_daily_snapshots_and_mitigates_across_session
     assert st["chase"]["target"]["price"] == 25495.0
     # LVN stays MAP-only even though it sits closer (25445)
     assert st["next_above"]["level_type"] == "VP_VAH"
+
+    from analytics.structural_map import _build_chase_ladder
+    ladder = _build_chase_ladder(
+        25420.0, 50.0, 12.5, [],
+        value_area={}, developing_tpo=None, volume_profile=None,
+        session_vp=None, session_vpoc=None, chase_state=st,
+    )
+    rule_low = ladder["rule"].lower()
+    assert "not a trade cue" in rule_low and "map state only" in rule_low

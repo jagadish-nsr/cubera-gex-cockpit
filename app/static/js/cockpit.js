@@ -3668,6 +3668,40 @@
     }
   }
 
+  function _syncLiveCardStaleStatus() {
+    const nowS = Math.floor(Date.now() / 1000);
+    if (state.obPayload && state.obPayload.dom && state.obPayload.dom.ts_epoch) {
+      const p = state.obPayload;
+      const ageS = Math.max(0, nowS - Number(p.dom.ts_epoch));
+      const wasLive = Boolean(p.is_live);
+      const nowLive = ageS <= 15;
+      p.age_s = ageS;
+      p.is_live = nowLive;
+      const badgeEl = document.getElementById("ob-depth-badge");
+      if (badgeEl) {
+        const depthN = Number(p.depth_levels || p.dom.depth_levels || 5);
+        badgeEl.textContent = nowLive ? `${depthN}-level DOM · Live` : `${depthN}-level DOM · Stale (${ageS}s)`;
+        badgeEl.classList.toggle("is-stale", !nowLive);
+      }
+      if (wasLive && !nowLive) renderOrderbookDom(p);
+    }
+    if (state.fpPayload && state.fpPayload.source !== "raw_csv_replay" && state.fpPayload.last_tick_epoch) {
+      const fp = state.fpPayload;
+      const ageS = Math.max(0, nowS - Number(fp.last_tick_epoch));
+      const nowLive = ageS <= 30;
+      fp.age_s = ageS;
+      if (Boolean(fp.is_live) !== nowLive || !nowLive) {
+        fp.is_live = nowLive;
+        const metaEl = document.getElementById("fp-meta-pill");
+        if (metaEl) {
+          const bp = Number(fp.bin_pts || _fpActiveBinPts());
+          metaEl.textContent = `${fp.label || state.fpInstrument} · ${bp}-pt bins${nowLive ? " · Live" : ` · Stale (${ageS}s)`}`;
+          metaEl.className = `structural-map-meta-pill ${nowLive ? "is-inside" : "is-outside"}`;
+        }
+      }
+    }
+  }
+
   function flushPendingLiveTick() {
     _wsTickRaf = 0;
     const tick = _pendingWsTick;
@@ -3679,6 +3713,7 @@
     if (tick.footprint_tip) {
       try { applyFootprintTip(tick.footprint_tip); } catch (e) { }
     }
+    try { _syncLiveCardStaleStatus(); } catch (e) { }
     paintWallKpisFromTick(tick);
     handleLiveTick(tick);
   }
@@ -4636,7 +4671,16 @@
     }
 
     const depthN = Number(p.depth_levels || (dom && dom.depth_levels) || 5);
-    if (badgeEl) badgeEl.textContent = `${depthN}-level DOM${p.is_live ? " · Live" : ""}`;
+    const rawAge = dom && dom.ts_epoch
+      ? Math.max(0, Math.floor(Date.now() / 1000 - Number(dom.ts_epoch)))
+      : (p.age_s != null ? Number(p.age_s) : null);
+    const isLive = Boolean(p.is_live && (rawAge == null || rawAge <= 15));
+    if (badgeEl) {
+      badgeEl.textContent = !dom
+        ? `${depthN}-level DOM`
+        : (isLive ? `${depthN}-level DOM · Live` : `${depthN}-level DOM · Stale${rawAge != null ? ` (${rawAge}s)` : ""}`);
+      badgeEl.classList.toggle("is-stale", Boolean(dom && !isLive));
+    }
     if (expBtn) expBtn.hidden = depthN <= 5;
 
     if (!dom || (!Array.isArray(dom.bids) && !Array.isArray(dom.asks))) {
@@ -4684,10 +4728,12 @@
       const a = asks[i] || { qty: 0, orders: 0 };
       const bw = Math.round((Number(b.qty || 0) / maxQty) * 100);
       const aw = Math.round((Number(a.qty || 0) / maxQty) * 100);
+      const bPx = b.px != null && Number(b.px) > 0 ? fmtPx(b.px) : "—";
+      const aPx = a.px != null && Number(a.px) > 0 ? fmtPx(a.px) : "—";
       rowHtml.push(`<div class="ob-dom-row">
-        <div class="ob-dom-side"><div class="ob-dom-fill is-buy" style="width:${bw}%"></div><span class="ob-dom-ord">${b.orders || 0}</span><span class="ob-dom-qty is-buy">${Number(b.qty || 0).toLocaleString("en-IN")}</span></div>
+        <div class="ob-dom-side"><div class="ob-dom-fill is-buy" style="width:${bw}%"></div><span class="ob-dom-ord">${b.orders || 0}</span><span class="ob-dom-px">${bPx}</span><span class="ob-dom-qty is-buy">${Number(b.qty || 0).toLocaleString("en-IN")}</span></div>
         <div class="ob-dom-lvl">L${i + 1}</div>
-        <div class="ob-dom-side"><div class="ob-dom-fill is-sell" style="width:${aw}%"></div><span class="ob-dom-qty is-sell">${Number(a.qty || 0).toLocaleString("en-IN")}</span><span class="ob-dom-ord">${a.orders || 0}</span></div>
+        <div class="ob-dom-side"><div class="ob-dom-fill is-sell" style="width:${aw}%"></div><span class="ob-dom-qty is-sell">${Number(a.qty || 0).toLocaleString("en-IN")}</span><span class="ob-dom-px">${aPx}</span><span class="ob-dom-ord">${a.orders || 0}</span></div>
       </div>`);
     }
     if (rowsEl) rowsEl.innerHTML = bboHtml + rowHtml.join("");
@@ -4800,7 +4846,7 @@
     ctx.beginPath();
     let started = false;
     slices.forEach((sl, i) => {
-      if (!sl.ltp || sl.ltp <= 0) return;
+      if (!sl.ltp || sl.ltp <= 0) { started = false; return; }
       const x = padL + (i + 0.5) * colW;
       const y = yOf(Number(sl.ltp));
       if (!started) { ctx.moveTo(x, y); started = true; }
@@ -4864,7 +4910,11 @@
     const p = state.obPayload;
     p.dom = tip;
     p.depth_levels = Number(tip.depth_levels || p.depth_levels || 5);
-    p.is_live = true;
+    const ageS = tip.ts_epoch
+      ? Math.max(0, Math.floor(Date.now() / 1000 - Number(tip.ts_epoch)))
+      : (tip.age_s != null ? Number(tip.age_s) : 999);
+    p.age_s = ageS;
+    p.is_live = Boolean(tip.is_live) && ageS <= 15;
     const slices = Array.isArray(p.slices) ? p.slices : (p.slices = []);
     const last = slices[slices.length - 1];
     if (!last || Number(last.ts_epoch) !== Number(tip.ts_epoch)) {
@@ -4881,8 +4931,9 @@
     _bindOrderbookControls();
     const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
     const inst = state.obInstrument || "FUT";
+    const win = state.window || "current_week";
     try {
-      const res = await fetch(`/api/orderbook-heatmap?symbol=${encodeURIComponent(sym)}&instrument=${encodeURIComponent(inst)}&limit=90`);
+      const res = await fetch(`/api/orderbook-heatmap?symbol=${encodeURIComponent(sym)}&instrument=${encodeURIComponent(inst)}&limit=90&window=${encodeURIComponent(win)}`);
       const data = await res.json().catch(() => ({}));
       if ((state.symbol || "").toUpperCase() !== sym || (state.obInstrument || "FUT") !== inst) return;
       state.obPayload = data;
@@ -5077,7 +5128,22 @@
       });
     }
     const bp = Number(p.bin_pts || _fpActiveBinPts());
-    if (metaEl) metaEl.textContent = `${p.label || state.fpInstrument} · ${bp}-pt bins${p.source === "raw_csv_replay" ? " · Replay" : ""}`;
+    if (metaEl) {
+      let stateTag = "";
+      let stateCls = "";
+      if (p.source === "raw_csv_replay") {
+        stateTag = " · Replay";
+      } else if (bars.length) {
+        const ageS = p.last_tick_epoch
+          ? Math.max(0, Math.floor(Date.now() / 1000 - Number(p.last_tick_epoch)))
+          : (p.age_s != null ? Number(p.age_s) : null);
+        const isLive = Boolean(p.is_live && (ageS == null || ageS <= 30));
+        stateTag = isLive ? " · Live" : ` · Stale${ageS != null ? ` (${ageS}s)` : ""}`;
+        stateCls = isLive ? " is-inside" : " is-outside";
+      }
+      metaEl.textContent = `${p.label || state.fpInstrument} · ${bp}-pt bins${stateTag}`;
+      metaEl.className = `structural-map-meta-pill${stateCls}`;
+    }
 
     if (!bars.length) {
       if (dPill) { dPill.textContent = "Bar Δ —"; dPill.className = "structural-map-meta-pill"; }
@@ -5279,6 +5345,13 @@
     if ((tip.symbol || "").toUpperCase() !== (state.symbol || "").toUpperCase()) return;
     if ((tip.instrument || "").toUpperCase() !== (state.fpInstrument || "FUT").toUpperCase()) return;
     if (Math.abs(Number(tip.bin_pts || 0) - _fpActiveBinPts()) > 1e-4) return;
+    state.fpPayload.source = tip.source || state.fpPayload.source || "live_ws";
+    state.fpPayload.last_tick_epoch = tip.last_tick_epoch ?? state.fpPayload.last_tick_epoch;
+    const ageS = tip.last_tick_epoch
+      ? Math.max(0, Math.floor(Date.now() / 1000 - Number(tip.last_tick_epoch)))
+      : (tip.age_s != null ? Number(tip.age_s) : null);
+    state.fpPayload.age_s = ageS;
+    state.fpPayload.is_live = Boolean(tip.is_live) && (ageS == null || ageS <= 30);
     const bars = Array.isArray(state.fpPayload.bars) ? state.fpPayload.bars : (state.fpPayload.bars = []);
     const incoming = tip.bar;
     const ix = bars.findIndex((b) => Number(b.bar_ts) === Number(incoming.bar_ts));
@@ -5295,8 +5368,9 @@
     const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
     const inst = state.fpInstrument || "FUT";
     const bp = _fpActiveBinPts();
+    const win = state.window || "current_week";
     try {
-      const res = await fetch(`/api/footprint-5m?symbol=${encodeURIComponent(sym)}&instrument=${encodeURIComponent(inst)}&bin_pts=${encodeURIComponent(bp)}&bars=10`);
+      const res = await fetch(`/api/footprint-5m?symbol=${encodeURIComponent(sym)}&instrument=${encodeURIComponent(inst)}&bin_pts=${encodeURIComponent(bp)}&bars=10&window=${encodeURIComponent(win)}`);
       const data = await res.json().catch(() => ({}));
       if ((state.symbol || "").toUpperCase() !== sym || (state.fpInstrument || "FUT") !== inst) return;
       state.fpPayload = data;
@@ -5947,7 +6021,7 @@
         const tgt = ch.target
           ? `${fmtInr(ch.target.price)} (${esc(ch.target.label)}, ${Math.abs(Number(ch.target.distance_steps || 0)).toFixed(1)} st)`
           : "none stored";
-        chaseLine = `<div class="sm-chase-line"><b>CHASE ${esc(ch.direction)}</b> · After ${esc(ch.because)}: next unmitigated → <b>${tgt}</b></div>`;
+        chaseLine = `<div class="sm-chase-line"><b>MAP STATE ${esc(ch.direction)} (CHASE)</b> · After ${esc(ch.because)}: next unmitigated → <b>${tgt}</b> · <i>not a trade cue</i></div>`;
       } else {
         const up = cl.next_above ? `above ${fmtInr(cl.next_above.price)} (${esc(cl.next_above.tag || cl.next_above.label)})` : "above —";
         const dn = cl.next_below ? `below ${fmtInr(cl.next_below.price)} (${esc(cl.next_below.tag || cl.next_below.label)})` : "below —";

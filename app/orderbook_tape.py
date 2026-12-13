@@ -47,7 +47,8 @@ _LAST_SLICE_TS: dict[str, float] = {}
 _PENDING_PRINTS: dict[str, list[dict[str, Any]]] = {}
 _PENDING_DB_ROWS: list[tuple] = []
 _LATEST_DOM: dict[str, dict[str, Any]] = {}
-_ATM_PAIR: dict[str, dict[str, Any]] = {}  # sym -> {strike, ce_key, pe_key, ce_label, pe_label, expiry}
+_LAST_TRADE_LTP: dict[str, tuple[float, int]] = {}  # instrument_key -> (ltp, epoch)
+_ATM_PAIR: dict[tuple[str, str], dict[str, Any]] = {}  # (sym, expiry) -> {strike, ce_key, pe_key, ...}
 
 
 def _conn() -> sqlite3.Connection:
@@ -120,8 +121,25 @@ def fut_instrument_key(symbol: str) -> str:
     return f"{config.index_key(symbol)}-FUT"
 
 
-def opt_instrument_key(symbol: str, strike: float, side: str) -> str:
-    return f"{config.index_key(symbol)}-{int(round(float(strike)))}-{str(side).upper()}"
+def opt_instrument_key(symbol: str, strike: float, side: str, expiry: str | None = None) -> str:
+    base = f"{config.index_key(symbol)}-{int(round(float(strike)))}-{str(side).upper()}"
+    return f"{base}-{expiry}" if expiry else base
+
+
+def _short_expiry(expiry: str | None) -> str:
+    if not expiry:
+        return ""
+    try:
+        return datetime.fromisoformat(str(expiry)[:10]).strftime("%d %b")
+    except ValueError:
+        return str(expiry)
+
+
+def last_trade_ltp(instrument_key: str) -> float | None:
+    """Return the latest real trade LTP for ``instrument_key``, or None (never mid)."""
+    with _MEM_LOCK:
+        rec = _LAST_TRADE_LTP.get(instrument_key)
+        return float(rec[0]) if rec else None
 
 
 def register_atm_pair(
@@ -129,24 +147,26 @@ def register_atm_pair(
     strike: float,
     expiry: str | None = None,
 ) -> dict[str, Any]:
-    """Record the active ATM strike for ``symbol`` so UI / API can resolve ATM_CE & ATM_PE."""
+    """Record the active ATM strike + expiry for ``symbol`` so UI / API resolve ATM_CE & ATM_PE."""
     sym = config.index_key(symbol)
     idx = config.get_index(sym)
     stk = int(round(float(strike)))
-    ce_key = opt_instrument_key(sym, stk, "CE")
-    pe_key = opt_instrument_key(sym, stk, "PE")
+    exp_s = str(expiry or "")[:10]
+    ce_key = opt_instrument_key(sym, stk, "CE", exp_s or None)
+    pe_key = opt_instrument_key(sym, stk, "PE", exp_s or None)
+    exp_tag = f" · {_short_expiry(exp_s)}" if exp_s else ""
     info = {
         "symbol": sym,
         "strike": float(stk),
-        "expiry": expiry,
+        "expiry": exp_s or None,
         "ce_key": ce_key,
         "pe_key": pe_key,
-        "ce_label": f"{stk} CE",
-        "pe_label": f"{stk} PE",
+        "ce_label": f"{stk} CE{exp_tag}",
+        "pe_label": f"{stk} PE{exp_tag}",
         "lot_size": int(idx.lot_size),
     }
     with _MEM_LOCK:
-        _ATM_PAIR[sym] = info
+        _ATM_PAIR[(sym, exp_s)] = info
     try:
         ensure_schema()
         now = _ist_dt().isoformat()
@@ -163,7 +183,7 @@ def register_atm_pair(
                             role=excluded.role, expiry=excluded.expiry,
                             lot_size=excluded.lot_size, updated_ts=excluded.updated_ts
                         """,
-                        (key, sym, role, float(stk), side, expiry or "", int(idx.lot_size), 0.05, now),
+                        (key, sym, role, float(stk), side, exp_s, int(idx.lot_size), 0.05, now),
                     )
                 conn.commit()
     except Exception:
@@ -171,20 +191,38 @@ def register_atm_pair(
     return info
 
 
-def get_atm_pair(symbol: str) -> dict[str, Any] | None:
+def get_atm_pair(symbol: str, *, window: str | None = None, expiry: str | None = None) -> dict[str, Any] | None:
     sym = config.index_key(symbol)
+    target_exp = str(expiry or "")[:10]
+    if not target_exp and window:
+        try:
+            from data.expiry import expiry_for_window
+            target_exp = expiry_for_window(sym, window)
+        except Exception:
+            target_exp = ""
     with _MEM_LOCK:
-        cached = _ATM_PAIR.get(sym)
-        if cached:
-            return dict(cached)
+        if target_exp and (sym, target_exp) in _ATM_PAIR:
+            return dict(_ATM_PAIR[(sym, target_exp)])
+        # If exact window expiry isn't cached yet, match any cached expiry if no window was specified
+        if not target_exp:
+            matches = [v for (s, _), v in _ATM_PAIR.items() if s == sym]
+            if matches:
+                return dict(matches[-1])
     try:
         ensure_schema()
         with _conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM orderbook_meta WHERE symbol=? AND role IN ('ATM_CE', 'ATM_PE') "
-                "ORDER BY updated_ts DESC LIMIT 2",
-                (sym,),
-            ).fetchall()
+            if target_exp:
+                rows = conn.execute(
+                    "SELECT * FROM orderbook_meta WHERE symbol=? AND expiry=? AND role IN ('ATM_CE', 'ATM_PE') "
+                    "ORDER BY updated_ts DESC LIMIT 2",
+                    (sym, target_exp),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM orderbook_meta WHERE symbol=? AND role IN ('ATM_CE', 'ATM_PE') "
+                    "ORDER BY updated_ts DESC LIMIT 2",
+                    (sym,),
+                ).fetchall()
         if not rows:
             return None
         ce = next((dict(r) for r in rows if r["side"] == "CE"), None)
@@ -193,36 +231,44 @@ def get_atm_pair(symbol: str) -> dict[str, Any] | None:
         if not ref:
             return None
         stk = int(round(float(ref["strike"])))
+        exp_s = str(ref.get("expiry") or "")[:10]
+        exp_tag = f" · {_short_expiry(exp_s)}" if exp_s else ""
         return {
             "symbol": sym,
             "strike": float(stk),
-            "expiry": ref.get("expiry"),
-            "ce_key": (ce or {}).get("instrument_key") or opt_instrument_key(sym, stk, "CE"),
-            "pe_key": (pe or {}).get("instrument_key") or opt_instrument_key(sym, stk, "PE"),
-            "ce_label": f"{stk} CE",
-            "pe_label": f"{stk} PE",
+            "expiry": exp_s or None,
+            "ce_key": (ce or {}).get("instrument_key") or opt_instrument_key(sym, stk, "CE", exp_s or None),
+            "pe_key": (pe or {}).get("instrument_key") or opt_instrument_key(sym, stk, "PE", exp_s or None),
+            "ce_label": f"{stk} CE{exp_tag}",
+            "pe_label": f"{stk} PE{exp_tag}",
             "lot_size": int(ref.get("lot_size") or config.get_index(sym).lot_size),
         }
     except Exception:
         return None
 
 
-def resolve_instrument(symbol: str, instrument: str = "FUT") -> tuple[str, str, float]:
+def resolve_instrument(
+    symbol: str,
+    instrument: str = "FUT",
+    *,
+    window: str | None = None,
+    expiry: str | None = None,
+) -> tuple[str, str, float]:
     """Resolve ('FUT'|'ATM_CE'|'ATM_PE'|explicit key) -> (instrument_key, label, tick_size)."""
     sym = config.index_key(symbol)
     inst = str(instrument or "FUT").upper().strip()
     if inst in ("FUT", "FUTURE", fut_instrument_key(sym)):
         tick = 0.5 if sym == "NIFTY" else 1.0
         return fut_instrument_key(sym), f"{sym}-FUT", tick
-    pair = get_atm_pair(sym)
+    pair = get_atm_pair(sym, window=window, expiry=expiry)
     if inst in ("ATM_CE", "CE"):
         if pair:
             return pair["ce_key"], pair["ce_label"], 0.05
-        return opt_instrument_key(sym, 0, "CE"), "ATM CE", 0.05
+        return opt_instrument_key(sym, 0, "CE", expiry), "ATM CE", 0.05
     if inst in ("ATM_PE", "PE"):
         if pair:
             return pair["pe_key"], pair["pe_label"], 0.05
-        return opt_instrument_key(sym, 0, "PE"), "ATM PE", 0.05
+        return opt_instrument_key(sym, 0, "PE", expiry), "ATM PE", 0.05
     return inst, inst, 0.05
 
 
@@ -245,10 +291,12 @@ def record_trade_print(
     sym = config.index_key(symbol)
     lot = int(lot_size or config.get_index(sym).lot_size)
     qty = int(ltq)
+    ts = int(time.time() if epoch is None else epoch)
+    with _MEM_LOCK:
+        _LAST_TRADE_LTP[instrument_key] = (round(float(ltp), 2), ts)
     if qty < lot:
         return
     aggr = classify_aggressor(float(ltp), bid, ask) or "mid"
-    ts = int(time.time() if epoch is None else epoch)
     ev = {
         "px": round(float(ltp), 2),
         "qty": qty,
@@ -317,33 +365,43 @@ def record_depth_tick(
     dt = _ist_dt(now_f)
     best_bid = bids_clean[0]["px"] if bids_clean else None
     best_ask = asks_clean[0]["px"] if asks_clean else None
-    ltp_f = round(float(ltp), 2) if (ltp is not None and float(ltp) > 0) else (
-        round((best_bid + best_ask) / 2.0, 2) if (best_bid and best_ask) else (best_bid or best_ask)
-    )
     sum_bid = sum(b["qty"] for b in bids_clean)
     sum_ask = sum(a["qty"] for a in asks_clean)
     t_buy = int(tot_buy_qty) if tot_buy_qty is not None else sum_bid
     t_sell = int(tot_sell_qty) if tot_sell_qty is not None else sum_ask
     levels_n = int(depth_levels or max(len(bids_clean), len(asks_clean)))
 
-    dom_snap = {
-        "instrument_key": instrument_key,
-        "symbol": sym,
-        "ts_epoch": int(now_f),
-        "time": dt.strftime("%H:%M:%S"),
-        "depth_levels": levels_n,
-        "ltp": ltp_f,
-        "best_bid": best_bid,
-        "best_ask": best_ask,
-        "tot_buy_qty": t_buy,
-        "tot_sell_qty": t_sell,
-        "bids": bids_clean,
-        "asks": asks_clean,
-    }
-
     to_flush: list[tuple] = []
     emitted_slice: dict[str, Any] | None = None
     with _MEM_LOCK:
+        # Never invent LTP from (best_bid + best_ask) / 2: use real trade LTP or carried real trade LTP only.
+        if ltp is not None and float(ltp) > 0:
+            ltp_f: float | None = round(float(ltp), 2)
+            ltp_src: str | None = "trade"
+            _LAST_TRADE_LTP[instrument_key] = (ltp_f, int(now_f))
+        elif instrument_key in _LAST_TRADE_LTP:
+            ltp_f = float(_LAST_TRADE_LTP[instrument_key][0])
+            ltp_src = "carried_trade"
+        else:
+            ltp_f = None
+            ltp_src = None
+
+        dom_snap = {
+            "instrument_key": instrument_key,
+            "symbol": sym,
+            "ts_epoch": int(now_f),
+            "time": dt.strftime("%H:%M:%S"),
+            "depth_levels": levels_n,
+            "ltp": ltp_f,
+            "ltp_source": ltp_src,
+            "best_bid": best_bid,
+            "best_ask": best_ask,
+            "tot_buy_qty": t_buy,
+            "tot_sell_qty": t_sell,
+            "bids": bids_clean,
+            "asks": asks_clean,
+        }
+
         # Preserve higher depth tier (20L) if a 5L tick arrives right after on the same key
         prev_dom = _LATEST_DOM.get(instrument_key)
         if (
@@ -351,10 +409,11 @@ def record_depth_tick(
             and int(prev_dom.get("depth_levels") or 0) > levels_n
             and (int(now_f) - int(prev_dom.get("ts_epoch") or 0)) <= 3
         ):
-            # Merge fresh LTP/tot_buy/tot_sell onto the richer 20L DOM without downgrading to 5L
+            # Merge fresh real trade LTP / tot_buy / tot_sell onto the richer 20L DOM without downgrading to 5L
             merged = dict(prev_dom)
             if ltp_f is not None:
                 merged["ltp"] = ltp_f
+                merged["ltp_source"] = ltp_src
             if tot_buy_qty is not None:
                 merged["tot_buy_qty"] = t_buy
             if tot_sell_qty is not None:
@@ -448,34 +507,55 @@ def _read_db_slices(instrument_key: str, *, limit: int = 90) -> list[dict[str, A
     return out
 
 
-def latest_orderbook_tip(symbol: str, instrument: str = "FUT") -> dict[str, Any] | None:
-    """Latest DOM + slice for 1s WS telemetry broadcasts."""
-    key, label, tick_sz = resolve_instrument(symbol, instrument)
+def latest_orderbook_tip(
+    symbol: str,
+    instrument: str = "FUT",
+    *,
+    window: str | None = None,
+) -> dict[str, Any] | None:
+    """Latest DOM + slice for 1s WS telemetry broadcasts (with explicit 15s freshness)."""
+    key, label, tick_sz = resolve_instrument(symbol, instrument, window=window)
+    base: dict[str, Any] | None = None
     with _MEM_LOCK:
         ring = _RINGS.get(key)
         dom = _LATEST_DOM.get(key)
         if ring:
-            last = dict(ring[-1])
-            return {"instrument": instrument, "instrument_key": key, "label": label, "tick_size": tick_sz, **last}
-        if dom:
-            return {"instrument": instrument, "instrument_key": key, "label": label, "tick_size": tick_sz, "prints": [], **dom}
-    rows = _read_db_slices(key, limit=1)
-    if rows:
-        return {"instrument": instrument, "instrument_key": key, "label": label, "tick_size": tick_sz, **rows[-1]}
-    return None
+            base = dict(ring[-1])
+        elif dom:
+            base = {"prints": [], **dom}
+    if base is None:
+        rows = _read_db_slices(key, limit=1)
+        if rows:
+            base = rows[-1]
+    if base is None:
+        return None
+    now_s = int(time.time())
+    ts_ep = int(base.get("ts_epoch") or 0)
+    age_s = max(0, now_s - ts_ep) if ts_ep > 0 else None
+    is_live = bool(ts_ep > 0 and age_s is not None and age_s <= 15)
+    return {
+        "instrument": str(instrument or "FUT").upper(),
+        "instrument_key": key,
+        "label": label,
+        "tick_size": tick_sz,
+        "is_live": is_live,
+        "age_s": age_s,
+        **base,
+    }
 
 
 def get_heatmap_payload(
     symbol: str,
     *,
     instrument: str = "FUT",
+    window: str | None = None,
     limit: int = 90,
 ) -> dict[str, Any]:
     """Full Orderbook Heatmap + Live DOM payload for `/api/orderbook-heatmap`."""
     sym = config.index_key(symbol)
     idx = config.get_index(sym)
-    pair = get_atm_pair(sym)
-    key, label, tick_sz = resolve_instrument(sym, instrument)
+    pair = get_atm_pair(sym, window=window)
+    key, label, tick_sz = resolve_instrument(sym, instrument, window=window)
 
     slices: list[dict[str, Any]] = []
     dom: dict[str, Any] | None = None
@@ -491,7 +571,9 @@ def get_heatmap_payload(
         dom = dict(slices[-1])
 
     now_s = int(time.time())
-    is_live = bool(dom and (now_s - int(dom.get("ts_epoch") or 0)) <= 15)
+    ts_ep = int((dom or {}).get("ts_epoch") or 0)
+    age_s = max(0, now_s - ts_ep) if ts_ep > 0 else None
+    is_live = bool(dom and ts_ep > 0 and age_s is not None and age_s <= 15)
     depth_levels = int((dom or {}).get("depth_levels") or (slices[-1].get("depth_levels") if slices else 5) or 5)
 
     return {
@@ -499,10 +581,13 @@ def get_heatmap_payload(
         "instrument": str(instrument or "FUT").upper(),
         "instrument_key": key,
         "label": label,
+        "window": window,
+        "expiry": pair.get("expiry") if pair else None,
         "lot_size": int(idx.lot_size),
         "tick_size": tick_sz,
         "depth_levels": depth_levels,
         "is_live": is_live,
+        "age_s": age_s,
         "atm_strike": pair["strike"] if pair else None,
         "atm_ce_label": pair["ce_label"] if pair else "ATM CE",
         "atm_pe_label": pair["pe_label"] if pair else "ATM PE",

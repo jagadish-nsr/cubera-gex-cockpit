@@ -2526,7 +2526,7 @@
         const tgt = ch.target
           ? `${fmtInr(ch.target.price)} (${esc(ch.target.label)}, ${Math.abs(Number(ch.target.distance_steps || 0)).toFixed(1)} st)`
           : "none stored";
-        chaseLine = `<div class="sm-chase-line"><b>CHASE ${esc(ch.direction)}</b> · After ${esc(ch.because)}: next unmitigated → <b>${tgt}</b></div>`;
+        chaseLine = `<div class="sm-chase-line"><b>MAP STATE ${esc(ch.direction)} (CHASE)</b> · After ${esc(ch.because)}: next unmitigated → <b>${tgt}</b> · <i>not a trade cue</i></div>`;
       } else {
         const up = cl.next_above ? `above ${fmtInr(cl.next_above.price)} (${esc(cl.next_above.tag || cl.next_above.label)})` : "above —";
         const dn = cl.next_below ? `below ${fmtInr(cl.next_below.price)} (${esc(cl.next_below.tag || cl.next_below.label)})` : "below —";

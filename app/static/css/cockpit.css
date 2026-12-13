@@ -2558,7 +2558,7 @@ body {
 }
 .ob-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.85fr) minmax(220px, 1fr);
+  grid-template-columns: minmax(0, 1.75fr) minmax(265px, 1.15fr);
   gap: 10px;
   align-items: stretch;
   border-top: 1px solid var(--line);
@@ -2600,6 +2600,9 @@ body {
   font-family: var(--mono);
   color: var(--ink-mute);
   font-weight: 600;
+}
+.ob-dom-head span.is-stale {
+  color: var(--warn);
 }
 .ob-dom-rows {
   display: flex;
@@ -2646,7 +2649,8 @@ body {
 .ob-dom-fill.is-buy { right: 0; background: var(--go); }
 .ob-dom-fill.is-sell { left: 0; background: var(--stop); }
 .ob-dom-side span { position: relative; z-index: 1; }
-.ob-dom-ord { color: var(--ink-faint); }
+.ob-dom-ord { color: var(--ink-faint); font-size: 0.66rem; }
+.ob-dom-px { color: var(--ink); font-size: 0.68rem; font-variant-numeric: tabular-nums; }
 .ob-dom-qty.is-buy { color: var(--go); font-weight: 700; }
 .ob-dom-qty.is-sell { color: var(--stop); font-weight: 700; }
 .ob-dom-lvl {

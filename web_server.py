@@ -3074,14 +3074,16 @@ async def get_footprint_5m(
     bin_pts: Optional[float] = None,
     bars: int = 10,
     day: Optional[str] = None,
+    window: Optional[str] = None,
 ):
     """5-Minute Footprint Candles (Bid x Ask cells, Bar POC, Delta, CVD, 3x imbalances)."""
     sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    win = window or _ACTIVE_STATE["window"]
     try:
         from app.footprint import get_footprint_payload
         lim = max(1, min(30, int(bars)))
         return await asyncio.to_thread(
-            get_footprint_payload, sym, instrument=instrument, bin_pts=bin_pts, n_bars=lim, day=day,
+            get_footprint_payload, sym, instrument=instrument, bin_pts=bin_pts, n_bars=lim, day=day, window=win,
         )
     except Exception as exc:
         log.warning("footprint 5m: %s", exc)
@@ -3098,13 +3100,15 @@ async def get_orderbook_heatmap(
     symbol: Optional[str] = None,
     instrument: str = "FUT",
     limit: int = 90,
+    window: Optional[str] = None,
 ):
     """Live Orderbook (20-level NSE / 5-level fallback) DOM + Price x Time slices."""
     sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    win = window or _ACTIVE_STATE["window"]
     try:
         from app.orderbook_tape import get_heatmap_payload
         lim = max(10, min(180, int(limit)))
-        return await asyncio.to_thread(get_heatmap_payload, sym, instrument=instrument, limit=lim)
+        return await asyncio.to_thread(get_heatmap_payload, sym, instrument=instrument, limit=lim, window=win)
     except Exception as exc:
         log.warning("orderbook heatmap: %s", exc)
         return JSONResponse(status_code=500, content={
@@ -3246,6 +3250,11 @@ async def select_index(payload: dict = Body(...)):
         _ACTIVE_STATE["symbol"] = sym
     if win:
         _ACTIVE_STATE["window"] = win
+    try:
+        from app.ws_spot_feed import set_active_window
+        set_active_window(_ACTIVE_STATE["symbol"], _ACTIVE_STATE["window"])
+    except Exception:
+        pass
     if config.is_market_open():
         _ensure_chain_ingest(_ACTIVE_STATE["symbol"], _ACTIVE_STATE["window"])
     return {"status": "ok", "symbol": _ACTIVE_STATE["symbol"], "window": _ACTIVE_STATE["window"]}
@@ -11479,6 +11488,15 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
     fp_bin_box: list[float | None] = [None]
     sym_changed_event = asyncio.Event()
 
+    async def _sync_ws_window():
+        try:
+            from app.ws_spot_feed import set_active_window
+            set_active_window(active_sym_box[0], active_win_box[0])
+        except Exception:
+            pass
+
+    await _sync_ws_window()
+
     async def listen_for_client_messages():
         try:
             while True:
@@ -11517,6 +11535,7 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                                 fp_bin_box[0] = bp_v
                                 changed = True
                         if changed:
+                            await _sync_ws_window()
                             sym_changed_event.set()
                             log.info(
                                 "WebSocket client subscription → %s / %s",
@@ -11660,22 +11679,23 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 orderbook_tip = None
                 try:
                     from app.orderbook_tape import latest_orderbook_tip
-                    orderbook_tip = latest_orderbook_tip(sym, ob_inst_box[0])
+                    orderbook_tip = latest_orderbook_tip(sym, ob_inst_box[0], window=win)
                 except Exception:
                     orderbook_tip = None
                 ob_sig = (
                     (orderbook_tip or {}).get("ts_epoch"),
+                    (orderbook_tip or {}).get("is_live"),
                     (orderbook_tip or {}).get("tot_buy_qty"),
                     (orderbook_tip or {}).get("tot_sell_qty"),
                 )
                 footprint_tip = None
                 try:
                     from app.footprint import latest_footprint_tip
-                    footprint_tip = latest_footprint_tip(sym, fp_inst_box[0], bin_pts=fp_bin_box[0])
+                    footprint_tip = latest_footprint_tip(sym, fp_inst_box[0], bin_pts=fp_bin_box[0], window=win)
                 except Exception:
                     footprint_tip = None
                 fp_bar = (footprint_tip or {}).get("bar") or {}
-                fp_sig = (fp_bar.get("bar_ts"), fp_bar.get("tot_vol"), fp_bar.get("delta"))
+                fp_sig = (fp_bar.get("bar_ts"), fp_bar.get("tot_vol"), fp_bar.get("delta"), (footprint_tip or {}).get("is_live"))
                 sig = (
                     round(spot, 1),
                     None if fut is None else round(fut, 1),

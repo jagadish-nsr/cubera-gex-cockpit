@@ -756,8 +756,9 @@ def _build_chase_ladder(
         "basis": basis_val,
         "basis_adjusted": basis_adj,
         "rule": (
-            "15m cash mitigation: SWEPT = wick & close back · RUN = close ≥1 strike beyond · "
-            "LVN / DEV / S/D = MAP-only · TPO & VP carry up to 10 sessions."
+            "Map state only — not a trade cue or forecast. Names the next unmitigated level "
+            "in the last mitigation's direction. 15m cash mitigation: SWEPT = wick & close "
+            "back · RUN = close ≥1 strike beyond · LVN / DEV / S/D = MAP-only · TPO & VP carry up to 10 sessions."
         ),
     }
 

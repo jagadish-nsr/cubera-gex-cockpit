@@ -114,7 +114,10 @@ _OPT_MAP: dict[int, dict] = {}          # security_id → {symbol, strike, side,
 _OPT_MAP_LOCK = threading.Lock()
 _SUBSCRIBED_OPT_TIERS: dict[int, int] = {}
 _PENDING_OPT_SUBS: list[tuple[int, dict]] = []
-_ATM_SUB_STATE: dict[str, float] = {}   # symbol -> last resolved ATM strike
+_ATM_SUB_STATE: dict[tuple[str, str], float] = {}   # (symbol, expiry_iso) -> last resolved ATM strike
+_ATM_RETRY_AT: dict[tuple[str, str], float] = {}    # (symbol, expiry_iso) -> epoch cooldown on failed subscribe
+_ACTIVE_WINDOW: dict[str, str] = {}                 # symbol -> active cockpit window
+_ATM_RETRY_COOLDOWN_S = 15.0
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -139,7 +142,9 @@ def _sync_depth20_instruments(fut_map: dict[int, dict] | None = None) -> None:
                 if int(info.get("tier") or _SUB_QUOTE) == _SUB_FULL and str(info.get("segment") or "").upper() == "NSE_FNO":
                     mapping[int(sid)] = {
                         "symbol": info["symbol"],
-                        "instrument_key": opt_instrument_key(info["symbol"], info["strike"], info["side"]),
+                        "instrument_key": opt_instrument_key(
+                            info["symbol"], info["strike"], info["side"], expiry=info.get("expiry")
+                        ),
                         "segment": info["segment"],
                     }
         set_instruments(mapping)
@@ -192,31 +197,88 @@ def subscribe_options(
         return []
 
 
+def _expiry_for_window_safe(symbol: str, window: str | None) -> str:
+    try:
+        from data.expiry import expiry_for_window
+        return expiry_for_window(symbol, window or "current_week") or ""
+    except Exception:
+        return ""
+
+
+def set_active_window(symbol: str, window: str | None = None) -> str:
+    """Align ATM Full-tier option subscriptions to the UI's active calculation window."""
+    import config
+
+    sym = config.index_key(symbol)
+    win = str(window or "current_week").strip().lower() or "current_week"
+    prev = _ACTIVE_WINDOW.get(sym)
+    _ACTIVE_WINDOW[sym] = win
+    exp = _expiry_for_window_safe(sym, win)
+    state_key = (sym, exp)
+    if (prev != win or state_key not in _ATM_SUB_STATE) and config.is_market_open():
+        try:
+            from app.spot_ticker import latest_quote
+            q = latest_quote(sym) or {}
+            spot = q.get("spot")
+            if spot and float(spot) > 0:
+                subscribe_atm_options_full(sym, float(spot), expiry_iso=exp or None, window=win)
+        except Exception:
+            pass
+    return exp
+
+
 def subscribe_atm_options_full(
     symbol: str,
     spot: float,
     expiry_iso: str | None = None,
+    *,
+    window: str | None = None,
 ) -> float | None:
     """Subscribe the ATM CE + PE pair at Full tier (5-level depth + ltq + bid/ask)."""
     if not spot or float(spot) <= 0:
         return None
+    sym = symbol.upper()
+    exp = str(expiry_iso or "")
     try:
         import config
         from data.dhan_live import _option_contracts
         from app.orderbook_tape import register_atm_pair
 
         sym = config.index_key(symbol)
-        c = _option_contracts(sym, expiry_iso)
+        win = str(window or _ACTIVE_WINDOW.get(sym) or "current_week").strip().lower()
+        if not exp:
+            exp = _expiry_for_window_safe(sym, win)
+        c = _option_contracts(sym, exp or None)
         by_k = c.get("by_strike") or {}
+        resolved_exp = str(c.get("expiry") or exp or "")
+        state_key = (sym, resolved_exp)
         if not by_k:
+            _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
+            _ATM_RETRY_AT[state_key] = time.time() + _ATM_RETRY_COOLDOWN_S
             return None
         strikes = sorted(float(k) for k in by_k.keys())
         atm = min(strikes, key=lambda k: abs(k - float(spot)))
-        _ATM_SUB_STATE[sym] = atm
-        subscribe_options(sym, [atm], expiry_iso=c.get("expiry") or expiry_iso, tier=_SUB_FULL)
-        register_atm_pair(sym, atm, expiry=c.get("expiry"))
+        subscribe_options(sym, [atm], expiry_iso=resolved_exp or None, tier=_SUB_FULL)
+        pair = by_k.get(float(atm)) or {}
+        leg_ids = [int(pair[s]) for s in ("CE", "PE") if pair.get(s)]
+        with _OPT_MAP_LOCK:
+            subscribed_ok = bool(leg_ids) and all(
+                sid in _OPT_MAP and int(_OPT_MAP[sid].get("tier") or _SUB_QUOTE) == _SUB_FULL
+                for sid in leg_ids
+            )
+        if not subscribed_ok:
+            _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
+            _ATM_RETRY_AT[state_key] = time.time() + _ATM_RETRY_COOLDOWN_S
+            return None
+        _ATM_SUB_STATE[state_key] = atm
+        if exp:
+            _ATM_SUB_STATE[(sym, exp)] = atm
+        _ATM_RETRY_AT.pop(state_key, None)
+        _ATM_RETRY_AT.pop((sym, exp), None)
+        register_atm_pair(sym, atm, expiry=resolved_exp or None)
         return atm
     except Exception:
+        _ATM_RETRY_AT[(sym, exp)] = time.time() + _ATM_RETRY_COOLDOWN_S
         return None
 
 
@@ -436,11 +498,14 @@ def _handle_spot_tick(pkt: dict, spot_ids: dict[str, int]) -> None:
 
     # Keep ATM option legs subscribed at Full tier when spot crosses a strike step
     if _cfg.is_market_open():
-        prev_atm = _ATM_SUB_STATE.get(sym)
+        win = _ACTIVE_WINDOW.get(sym, "current_week")
+        exp = _expiry_for_window_safe(sym, win)
+        state_key = (sym, exp)
+        prev_atm = _ATM_SUB_STATE.get(state_key)
         step = float(_cfg.strike_step_for(sym))
         if prev_atm is None or abs(float(ltp) - prev_atm) >= (step * 0.6):
-            _ATM_SUB_STATE[sym] = round(float(ltp) / step) * step
-            subscribe_atm_options_full(sym, float(ltp))
+            if time.time() >= _ATM_RETRY_AT.get(state_key, 0.0):
+                subscribe_atm_options_full(sym, float(ltp), expiry_iso=exp or None, window=win)
 
 
 def _handle_fut_tick(pkt: dict, fut_map: dict[int, dict]) -> None:
@@ -552,7 +617,7 @@ def _handle_opt_tick(pkt: dict, info: dict) -> None:
             from app.orderbook_tape import opt_instrument_key, record_depth_tick, record_trade_print
 
             sym = info["symbol"]
-            okey = opt_instrument_key(sym, info["strike"], info["side"])
+            okey = opt_instrument_key(sym, info["strike"], info["side"], expiry=info.get("expiry"))
             ep = ltt_to_epoch(pkt.get("ltt"))
             record_trade_print(
                 okey, sym, ltp=pkt.get("ltp"), ltq=pkt.get("ltq"),

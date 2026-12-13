@@ -97,4 +97,36 @@ def test_footprint_raw_csv_replay_and_endpoint(tmp_path, monkeypatch):
     assert data["lot_size"] == 30
     assert data["bin_pts"] == 20.0
     assert data["source"] == "raw_csv_replay"
+    assert data["is_live"] is False
     assert len(data["bars"]) == 1
+
+
+def test_footprint_live_and_stale_flags(tmp_path, monkeypatch):
+    import time
+    from datetime import datetime
+    import app.footprint as fp
+
+    monkeypatch.setattr(fp, "_DB_PATH", tmp_path / "orderflow_tape.db")
+    monkeypatch.setattr(fp, "_SCHEMA_READY", False)
+    fp._BARS.clear()
+    fp._LAST_VOL.clear()
+    fp._LAST_LTP.clear()
+    fp._LAST_DIR.clear()
+    fp._LAST_FLUSH.clear()
+    fp._LAST_TICK_EP.clear()
+
+    today = datetime.now(fp.IST).strftime("%Y-%m-%d")
+    now = time.time()
+    fp.record_footprint_tick(
+        "NIFTY-FUT", "NIFTY",
+        ltp=25460.0, ltq=65, volume=65, bid=25459.5, ask=25460.0, epoch=now - 2.0,
+    )
+    tip_live = fp.latest_footprint_tip("NIFTY", "FUT", bin_pts=5.0)
+    assert tip_live is not None and tip_live["is_live"] is True
+    assert fp.get_footprint_payload("NIFTY", instrument="FUT", day=today)["is_live"] is True
+
+    # Age the last tick epoch past 30s -> must mark is_live=False (stale)
+    fp._LAST_TICK_EP[("NIFTY-FUT", today, 5.0)] = now - 60.0
+    tip_stale = fp.latest_footprint_tip("NIFTY", "FUT", bin_pts=5.0)
+    assert tip_stale is not None and tip_stale["is_live"] is False and tip_stale["age_s"] >= 59
+    assert fp.get_footprint_payload("NIFTY", instrument="FUT", day=today)["is_live"] is False
