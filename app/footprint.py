@@ -422,6 +422,52 @@ def _read_db_bars(
     return bars
 
 
+def _latest_db_session(
+    instrument_key: str,
+    bin_pts: float,
+    *,
+    before_day: str | None = None,
+) -> str | None:
+    """Most recent session_date in WAL for this key/bin, optionally strictly before ``before_day``."""
+    try:
+        ensure_schema()
+        with _conn() as conn:
+            if before_day:
+                row = conn.execute(
+                    "SELECT session_date FROM footprint_bars_5m "
+                    "WHERE instrument_key=? AND bin_pts=? AND session_date<? "
+                    "ORDER BY session_date DESC LIMIT 1",
+                    (instrument_key, float(bin_pts), before_day),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT session_date FROM footprint_bars_5m "
+                    "WHERE instrument_key=? AND bin_pts=? "
+                    "ORDER BY session_date DESC LIMIT 1",
+                    (instrument_key, float(bin_pts)),
+                ).fetchone()
+            return str(row[0]) if row and row[0] else None
+    except Exception:
+        return None
+
+
+def _latest_raw_csv_day(symbol: str, *, before_day: str | None = None) -> str | None:
+    """Newest ``YYYY-MM-DD.csv`` under big_money_raw for symbol, optionally before ``before_day``."""
+    sym = config.index_key(symbol)
+    folder = _RAW_DIR / sym
+    if not folder.is_dir():
+        return None
+    days = sorted(
+        (p.stem for p in folder.glob("????-??-??.csv") if len(p.stem) == 10),
+        reverse=True,
+    )
+    for d in days:
+        if before_day and d >= before_day:
+            continue
+        return d
+    return None
+
+
 def hydrate_from_big_money_raw(
     symbol: str,
     day: str,
@@ -533,13 +579,16 @@ def latest_footprint_tip(
     now = time.time()
     age_s = max(0.0, round(now - float(last_ep), 1)) if last_ep is not None else None
     is_live = bool(age_s is not None and age_s <= _LIVE_FRESH_S)
+    # Tips are always for today only — never broadcast a last-session prefill bar.
     return {
         "symbol": sym,
         "instrument": str(instrument).upper(),
         "instrument_key": ikey,
         "label": label,
         "bin_pts": bp,
+        "session_date": day,
         "source": source,
+        "prefill": False,
         "last_tick_epoch": int(last_ep) if last_ep is not None else None,
         "age_s": age_s,
         "is_live": is_live,
@@ -556,7 +605,12 @@ def get_footprint_payload(
     day: str | None = None,
     window: str | None = None,
 ) -> dict[str, Any]:
-    """Full 5m Footprint payload for `/api/footprint-5m`."""
+    """Full 5m Footprint payload for `/api/footprint-5m`.
+
+    Cold start / off-hours: if the requested day is empty, fall back to the latest
+    prior session in SQLite (then FUT raw CSV). Prefill is never marked live; WS tips
+    stay today-only so the UI must replace (not merge) when realtime starts.
+    """
     from app.orderbook_tape import get_atm_pair, resolve_instrument
 
     sym = config.index_key(symbol)
@@ -564,11 +618,16 @@ def get_footprint_payload(
     pair = get_atm_pair(sym, window=window)
     ikey, label, _ = resolve_instrument(sym, instrument, window=window)
     bp = float(bin_pts or default_bin_pts(sym, instrument))
-    day = day or datetime.now(IST).strftime("%Y-%m-%d")
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    explicit_day = day is not None
+    day = day or today
+    # Auto last-session fallback only when the caller asked for "current" (no explicit day).
+    allow_prefill = not explicit_day
 
     bars: list[dict[str, Any]] = []
     source = "live_ws"
     last_ep: float | None = None
+    prefill = False
     with _MEM_LOCK:
         bmap = _BARS.get((ikey, day, bp))
         if bmap:
@@ -586,9 +645,35 @@ def get_footprint_payload(
             source = "raw_csv_replay"
             last_ep = None
 
+    # Last completed session fallback (HTTP paint only; tips never use this).
+    if not bars and allow_prefill:
+        prior = _latest_db_session(ikey, bp, before_day=today)
+        if prior:
+            bars, last_ep = _read_db_bars_with_ts(ikey, prior, bp, lot)
+            if bars:
+                day = prior
+                source = "sqlite_wal"
+                prefill = True
+        if not bars and str(instrument).upper() in ("FUT", "FUTURE", ikey):
+            csv_day = prior or _latest_raw_csv_day(sym, before_day=today)
+            if csv_day:
+                bars = hydrate_from_big_money_raw(sym, csv_day, bin_pts=bp)
+                if bars:
+                    day = csv_day
+                    source = "raw_csv_replay"
+                    last_ep = None
+                    prefill = True
+
     now = time.time()
     age_s = max(0.0, round(now - float(last_ep), 1)) if last_ep is not None else None
-    is_live = bool(source != "raw_csv_replay" and bars and age_s is not None and age_s <= _LIVE_FRESH_S)
+    # Prefill / replay of a prior session is never Live.
+    is_live = bool(
+        not prefill
+        and source != "raw_csv_replay"
+        and bars
+        and age_s is not None
+        and age_s <= _LIVE_FRESH_S
+    )
 
     visible = bars[-int(n_bars):] if bars else []
     return {
@@ -602,6 +687,7 @@ def get_footprint_payload(
         "atm_ce_label": pair["ce_label"] if pair else "ATM CE",
         "atm_pe_label": pair["pe_label"] if pair else "ATM PE",
         "source": source,
+        "prefill": prefill,
         "last_tick_epoch": int(last_ep) if last_ep is not None else None,
         "age_s": age_s,
         "is_live": is_live,

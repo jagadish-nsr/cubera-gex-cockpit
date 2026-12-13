@@ -139,6 +139,52 @@ def test_orderbook_stale_gate_and_no_mid_ltp(tmp_path, monkeypatch):
     assert fresh_tip["ltp"] == 25460.25
 
 
+def test_orderbook_wal_prefill_source_and_session(tmp_path, monkeypatch):
+    """Memory miss paints WAL slices as prefill (never Live); tip metadata carries session_date."""
+    import time
+    from datetime import datetime, timedelta
+    import app.orderbook_tape as ob
+
+    monkeypatch.setattr(ob, "_DB_PATH", tmp_path / "orderflow_tape.db")
+    monkeypatch.setattr(ob, "_SCHEMA_READY", False)
+    ob._RINGS.clear()
+    ob._LATEST_DOM.clear()
+    ob._LAST_SLICE_TS.clear()
+    ob._PENDING_PRINTS.clear()
+    ob._PENDING_DB_ROWS.clear()
+    ob._ATM_PAIR.clear()
+    ob._LAST_TRADE_LTP.clear()
+
+    yesterday = (datetime.now(ob.IST).date() - timedelta(days=1)).isoformat()
+    y_dt = datetime.fromisoformat(yesterday).replace(hour=11, minute=0, tzinfo=ob.IST)
+    ep = y_dt.timestamp()
+    bids = [{"px": 25460.0, "qty": 65, "orders": 1}]
+    asks = [{"px": 25461.0, "qty": 65, "orders": 1}]
+    sl = ob.record_depth_tick(
+        "NIFTY-FUT", "NIFTY", bids=bids, asks=asks, ltp=25460.5, depth_levels=20, epoch=ep,
+    )
+    assert sl is not None and sl["session_date"] == yesterday
+    ob.flush_pending()
+    ob._RINGS.clear()
+    ob._LATEST_DOM.clear()
+
+    payload = ob.get_heatmap_payload("NIFTY", instrument="FUT", limit=10)
+    assert payload["source"] == "sqlite_wal"
+    assert payload["prefill"] is True
+    assert payload["is_live"] is False
+    assert payload["session_date"] == yesterday
+    assert len(payload["slices"]) >= 1
+
+    tip = ob.latest_orderbook_tip("NIFTY", "FUT")
+    assert tip is not None
+    assert tip["session_date"] == yesterday
+    assert tip["prefill"] is True
+    assert tip["is_live"] is False
+    assert tip["source"] == "sqlite_wal"
+    # Age sanity
+    assert tip["age_s"] is None or tip["age_s"] > 15 or (time.time() - ep) > 15
+
+
 def test_atm_window_isolation_and_failed_sub_retry(monkeypatch):
     import app.orderbook_tape as ob
     import app.ws_spot_feed as ws

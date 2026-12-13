@@ -123,6 +123,7 @@ def test_footprint_live_and_stale_flags(tmp_path, monkeypatch):
     )
     tip_live = fp.latest_footprint_tip("NIFTY", "FUT", bin_pts=5.0)
     assert tip_live is not None and tip_live["is_live"] is True
+    assert tip_live["session_date"] == today and tip_live["prefill"] is False
     assert fp.get_footprint_payload("NIFTY", instrument="FUT", day=today)["is_live"] is True
 
     # Age the last tick epoch past 30s -> must mark is_live=False (stale)
@@ -130,3 +131,57 @@ def test_footprint_live_and_stale_flags(tmp_path, monkeypatch):
     tip_stale = fp.latest_footprint_tip("NIFTY", "FUT", bin_pts=5.0)
     assert tip_stale is not None and tip_stale["is_live"] is False and tip_stale["age_s"] >= 59
     assert fp.get_footprint_payload("NIFTY", instrument="FUT", day=today)["is_live"] is False
+
+
+def test_footprint_last_session_prefill_and_tip_stays_today(tmp_path, monkeypatch):
+    """Cold start paints yesterday from WAL; tips remain today-only (no session mix on server)."""
+    from datetime import datetime, timedelta
+    import app.footprint as fp
+
+    monkeypatch.setattr(fp, "_DB_PATH", tmp_path / "orderflow_tape.db")
+    monkeypatch.setattr(fp, "_RAW_DIR", tmp_path / "raw")
+    monkeypatch.setattr(fp, "_SCHEMA_READY", False)
+    fp._BARS.clear()
+    fp._LAST_VOL.clear()
+    fp._LAST_LTP.clear()
+    fp._LAST_DIR.clear()
+    fp._LAST_FLUSH.clear()
+    fp._LAST_TICK_EP.clear()
+
+    today = datetime.now(fp.IST).date()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    # Seed yesterday bars via record + force session_date by writing through flush path
+    # Use a fixed epoch that falls on yesterday IST.
+    y_dt = datetime.fromisoformat(yesterday).replace(hour=10, minute=15, tzinfo=fp.IST)
+    t0 = y_dt.timestamp()
+    fp.record_footprint_tick(
+        "NIFTY-FUT", "NIFTY",
+        ltp=25460.0, ltq=65, volume=65, bid=25459.5, ask=25460.0, epoch=t0 + 5,
+    )
+    fp.record_footprint_tick(
+        "NIFTY-FUT", "NIFTY",
+        ltp=25465.0, ltq=130, volume=195, bid=25464.5, ask=25465.0, epoch=t0 + 20,
+    )
+    fp.flush_footprint("NIFTY-FUT")
+    # Clear memory so HTTP path must use WAL / last-session fallback
+    fp._BARS.clear()
+    fp._LAST_TICK_EP.clear()
+
+    payload = fp.get_footprint_payload("NIFTY", instrument="FUT", bin_pts=5.0, n_bars=10)
+    assert payload["prefill"] is True
+    assert payload["is_live"] is False
+    assert payload["session_date"] == yesterday
+    assert payload["source"] == "sqlite_wal"
+    assert len(payload["bars"]) >= 1
+
+    # Explicit day=today with empty today must NOT silently return yesterday when day is forced
+    empty_today = fp.get_footprint_payload(
+        "NIFTY", instrument="FUT", bin_pts=5.0, n_bars=10, day=today.isoformat(),
+    )
+    assert empty_today["session_date"] == today.isoformat()
+    assert empty_today["bars"] == []
+    assert empty_today["prefill"] is False
+
+    # Tips never broadcast last-session prefill
+    tip = fp.latest_footprint_tip("NIFTY", "FUT", bin_pts=5.0)
+    assert tip is None

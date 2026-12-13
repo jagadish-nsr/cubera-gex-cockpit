@@ -4675,10 +4675,15 @@
       ? Math.max(0, Math.floor(Date.now() / 1000 - Number(dom.ts_epoch)))
       : (p.age_s != null ? Number(p.age_s) : null);
     const isLive = Boolean(p.is_live && (rawAge == null || rawAge <= 15));
+    const sessTag = p.session_date ? ` · ${String(p.session_date).slice(5)}` : "";
     if (badgeEl) {
-      badgeEl.textContent = !dom
-        ? `${depthN}-level DOM`
-        : (isLive ? `${depthN}-level DOM · Live` : `${depthN}-level DOM · Stale${rawAge != null ? ` (${rawAge}s)` : ""}`);
+      let badgeTxt = `${depthN}-level DOM`;
+      if (dom) {
+        if (isLive) badgeTxt += " · Live";
+        else if (p.prefill || p.source === "sqlite_wal") badgeTxt += ` · Stale · from DB${sessTag}`;
+        else badgeTxt += ` · Stale${rawAge != null ? ` (${rawAge}s)` : ""}`;
+      }
+      badgeEl.textContent = badgeTxt;
       badgeEl.classList.toggle("is-stale", Boolean(dom && !isLive));
     }
     if (expBtn) expBtn.hidden = depthN <= 5;
@@ -4689,7 +4694,7 @@
       if (spreadEl) spreadEl.textContent = "—";
       if (buyEl) buyEl.textContent = "Buy —";
       if (sellEl) sellEl.textContent = "Sell —";
-      if (rowsEl) rowsEl.innerHTML = '<div class="structural-map-empty">No live depth slices yet (active during market hours 09:15–15:30 IST).</div>';
+      if (rowsEl) rowsEl.innerHTML = '<div class="structural-map-empty">No depth slices yet (DB empty — active during market hours 09:15–15:30 IST).</div>';
       return;
     }
 
@@ -4761,7 +4766,7 @@
       ctx.font = "600 12px sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText("Waiting for live Dhan depth slices…", cssW / 2, cssH / 2);
+      ctx.fillText("No depth slices in memory or DB yet…", cssW / 2, cssH / 2);
       return;
     }
 
@@ -4903,11 +4908,30 @@
     }
   }
 
+  function _obIstSessionDate(tsEpoch) {
+    if (!tsEpoch) return null;
+    try {
+      const ms = Number(tsEpoch) * 1000;
+      // IST = UTC+5:30
+      const d = new Date(ms + (5.5 * 60 * 60 * 1000));
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+      const day = String(d.getUTCDate()).padStart(2, "0");
+      return `${y}-${m}-${day}`;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function applyOrderbookTip(tip) {
     if (!tip || !state.obPayload) return;
     if ((tip.symbol || "").toUpperCase() !== (state.symbol || "").toUpperCase()) return;
     if ((tip.instrument || "").toUpperCase() !== (state.obInstrument || "FUT").toUpperCase()) return;
     const p = state.obPayload;
+    const tipDay = tip.session_date || _obIstSessionDate(tip.ts_epoch);
+    const curDay = p.session_date || null;
+    // Prefill / cross-session: replace slices — never append yesterday onto today (or vice versa).
+    const mustReplace = Boolean(p.prefill) || (curDay && tipDay && curDay !== tipDay);
     p.dom = tip;
     p.depth_levels = Number(tip.depth_levels || p.depth_levels || 5);
     const ageS = tip.ts_epoch
@@ -4915,13 +4939,20 @@
       : (tip.age_s != null ? Number(tip.age_s) : 999);
     p.age_s = ageS;
     p.is_live = Boolean(tip.is_live) && ageS <= 15;
-    const slices = Array.isArray(p.slices) ? p.slices : (p.slices = []);
-    const last = slices[slices.length - 1];
-    if (!last || Number(last.ts_epoch) !== Number(tip.ts_epoch)) {
-      slices.push(tip);
-      if (slices.length > 90) slices.shift();
+    if (tipDay) p.session_date = tipDay;
+    p.source = tip.source || (p.is_live ? "live_ws" : p.source);
+    p.prefill = false;
+    if (mustReplace) {
+      p.slices = [tip];
     } else {
-      slices[slices.length - 1] = tip;
+      const slices = Array.isArray(p.slices) ? p.slices : (p.slices = []);
+      const last = slices[slices.length - 1];
+      if (!last || Number(last.ts_epoch) !== Number(tip.ts_epoch)) {
+        slices.push(tip);
+        if (slices.length > 90) slices.shift();
+      } else {
+        slices[slices.length - 1] = tip;
+      }
     }
     renderOrderbookDom(p);
     drawOrderbookHeatmap();
@@ -5132,14 +5163,25 @@
       let stateTag = "";
       let stateCls = "";
       if (p.source === "raw_csv_replay") {
-        stateTag = " · Replay";
+        const sess = p.session_date ? ` · ${String(p.session_date).slice(5)}` : "";
+        stateTag = p.prefill ? ` · Replay · from DB${sess}` : " · Replay";
+        stateCls = " is-outside";
       } else if (bars.length) {
         const ageS = p.last_tick_epoch
           ? Math.max(0, Math.floor(Date.now() / 1000 - Number(p.last_tick_epoch)))
           : (p.age_s != null ? Number(p.age_s) : null);
         const isLive = Boolean(p.is_live && (ageS == null || ageS <= 30));
-        stateTag = isLive ? " · Live" : ` · Stale${ageS != null ? ` (${ageS}s)` : ""}`;
-        stateCls = isLive ? " is-inside" : " is-outside";
+        if (isLive) {
+          stateTag = " · Live";
+          stateCls = " is-inside";
+        } else if (p.prefill || p.source === "sqlite_wal") {
+          const sess = p.session_date ? ` · ${String(p.session_date).slice(5)}` : "";
+          stateTag = ` · Stale · from DB${sess}`;
+          stateCls = " is-outside";
+        } else {
+          stateTag = ` · Stale${ageS != null ? ` (${ageS}s)` : ""}`;
+          stateCls = " is-outside";
+        }
       }
       metaEl.textContent = `${p.label || state.fpInstrument} · ${bp}-pt bins${stateTag}`;
       metaEl.className = `structural-map-meta-pill${stateCls}`;
@@ -5162,7 +5204,7 @@
       ctx.font = "600 12px sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText("Waiting for live 5m Full ticks (or recorded raw tape)…", cssW / 2, cssH / 2);
+      ctx.fillText("No 5m footprint bars in memory or DB yet…", cssW / 2, cssH / 2);
       return;
     }
 
@@ -5345,20 +5387,30 @@
     if ((tip.symbol || "").toUpperCase() !== (state.symbol || "").toUpperCase()) return;
     if ((tip.instrument || "").toUpperCase() !== (state.fpInstrument || "FUT").toUpperCase()) return;
     if (Math.abs(Number(tip.bin_pts || 0) - _fpActiveBinPts()) > 1e-4) return;
-    state.fpPayload.source = tip.source || state.fpPayload.source || "live_ws";
+    const tipDay = tip.session_date || _obIstSessionDate(tip.last_tick_epoch) || _obIstSessionDate(Date.now() / 1000);
+    const curDay = state.fpPayload.session_date || null;
+    // Prefill / cross-session: replace bars — never merge yesterday with today.
+    const mustReplace = Boolean(state.fpPayload.prefill) || (curDay && tipDay && curDay !== tipDay);
+    state.fpPayload.source = tip.source || "live_ws";
     state.fpPayload.last_tick_epoch = tip.last_tick_epoch ?? state.fpPayload.last_tick_epoch;
     const ageS = tip.last_tick_epoch
       ? Math.max(0, Math.floor(Date.now() / 1000 - Number(tip.last_tick_epoch)))
       : (tip.age_s != null ? Number(tip.age_s) : null);
     state.fpPayload.age_s = ageS;
     state.fpPayload.is_live = Boolean(tip.is_live) && (ageS == null || ageS <= 30);
-    const bars = Array.isArray(state.fpPayload.bars) ? state.fpPayload.bars : (state.fpPayload.bars = []);
+    if (tipDay) state.fpPayload.session_date = tipDay;
+    state.fpPayload.prefill = false;
     const incoming = tip.bar;
-    const ix = bars.findIndex((b) => Number(b.bar_ts) === Number(incoming.bar_ts));
-    if (ix >= 0) bars[ix] = incoming;
-    else {
-      bars.push(incoming);
-      if (bars.length > 10) bars.shift();
+    if (mustReplace) {
+      state.fpPayload.bars = [incoming];
+    } else {
+      const bars = Array.isArray(state.fpPayload.bars) ? state.fpPayload.bars : (state.fpPayload.bars = []);
+      const ix = bars.findIndex((b) => Number(b.bar_ts) === Number(incoming.bar_ts));
+      if (ix >= 0) bars[ix] = incoming;
+      else {
+        bars.push(incoming);
+        if (bars.length > 10) bars.shift();
+      }
     }
     drawFootprint5m();
   }
@@ -5923,8 +5975,8 @@
 
     const zonesAll = cl && Array.isArray(cl.zones) ? cl.zones : [];
     if (!zonesAll.length) {
-      if (summaryEl) summaryEl.textContent = "No structural levels on this read.";
-      focusEl.innerHTML = '<div class="structural-map-empty">No structural levels on this read.</div>';
+      if (summaryEl) summaryEl.textContent = "No structural levels in this snapshot yet.";
+      focusEl.innerHTML = '<div class="structural-map-empty">No structural levels in this snapshot yet.</div>';
       if (chaseEl) chaseEl.innerHTML = "";
       return;
     }

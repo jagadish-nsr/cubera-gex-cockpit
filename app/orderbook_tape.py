@@ -431,6 +431,7 @@ def record_depth_tick(
             prints = list(_PENDING_PRINTS.pop(instrument_key, []))
             emitted_slice = {
                 **dom_snap,
+                "session_date": dt.strftime("%Y-%m-%d"),
                 "prints": prints,
             }
             ring = _RINGS.setdefault(instrument_key, deque(maxlen=_RING_MAXLEN))
@@ -492,6 +493,7 @@ def _read_db_slices(instrument_key: str, *, limit: int = 90) -> list[dict[str, A
         out.append({
             "instrument_key": r["instrument_key"],
             "symbol": r["symbol"],
+            "session_date": r["session_date"],
             "ts_epoch": int(r["ts_epoch"]),
             "time": r["time_ist"],
             "depth_levels": int(r["depth_levels"] or 5),
@@ -507,6 +509,15 @@ def _read_db_slices(instrument_key: str, *, limit: int = 90) -> list[dict[str, A
     return out
 
 
+def _session_date_of(ts_epoch: int | float | None, fallback: str | None = None) -> str | None:
+    if ts_epoch is None or int(ts_epoch) <= 0:
+        return fallback
+    try:
+        return _ist_dt(float(ts_epoch)).strftime("%Y-%m-%d")
+    except Exception:
+        return fallback
+
+
 def latest_orderbook_tip(
     symbol: str,
     instrument: str = "FUT",
@@ -516,13 +527,16 @@ def latest_orderbook_tip(
     """Latest DOM + slice for 1s WS telemetry broadcasts (with explicit 15s freshness)."""
     key, label, tick_sz = resolve_instrument(symbol, instrument, window=window)
     base: dict[str, Any] | None = None
+    from_mem = False
     with _MEM_LOCK:
         ring = _RINGS.get(key)
         dom = _LATEST_DOM.get(key)
         if ring:
             base = dict(ring[-1])
+            from_mem = True
         elif dom:
             base = {"prints": [], **dom}
+            from_mem = True
     if base is None:
         rows = _read_db_slices(key, limit=1)
         if rows:
@@ -533,15 +547,22 @@ def latest_orderbook_tip(
     ts_ep = int(base.get("ts_epoch") or 0)
     age_s = max(0, now_s - ts_ep) if ts_ep > 0 else None
     is_live = bool(ts_ep > 0 and age_s is not None and age_s <= 15)
-    return {
+    sess = base.get("session_date") or _session_date_of(ts_ep)
+    source = "live_ws" if from_mem else "sqlite_wal"
+    prefill = bool(not from_mem and not is_live)
+    tip = {
         "instrument": str(instrument or "FUT").upper(),
         "instrument_key": key,
         "label": label,
         "tick_size": tick_sz,
+        **base,
+        "session_date": sess,
+        "source": source,
+        "prefill": prefill,
         "is_live": is_live,
         "age_s": age_s,
-        **base,
     }
+    return tip
 
 
 def get_heatmap_payload(
@@ -551,7 +572,11 @@ def get_heatmap_payload(
     window: str | None = None,
     limit: int = 90,
 ) -> dict[str, Any]:
-    """Full Orderbook Heatmap + Live DOM payload for `/api/orderbook-heatmap`."""
+    """Full Orderbook Heatmap + Live DOM payload for `/api/orderbook-heatmap`.
+
+    Memory miss falls back to WAL slices (any recent session). Prefill is never Live;
+    the UI must replace slices when a live tip for a new session arrives.
+    """
     sym = config.index_key(symbol)
     idx = config.get_index(sym)
     pair = get_atm_pair(sym, window=window)
@@ -559,14 +584,19 @@ def get_heatmap_payload(
 
     slices: list[dict[str, Any]] = []
     dom: dict[str, Any] | None = None
+    from_mem = False
     with _MEM_LOCK:
         ring = _RINGS.get(key)
         if ring:
             slices = [dict(s) for s in list(ring)[-int(limit):]]
+            from_mem = True
         dom = dict(_LATEST_DOM[key]) if key in _LATEST_DOM else None
+        if dom is not None:
+            from_mem = True
 
     if not slices:
         slices = _read_db_slices(key, limit=int(limit))
+        from_mem = False
     if dom is None and slices:
         dom = dict(slices[-1])
 
@@ -575,6 +605,13 @@ def get_heatmap_payload(
     age_s = max(0, now_s - ts_ep) if ts_ep > 0 else None
     is_live = bool(dom and ts_ep > 0 and age_s is not None and age_s <= 15)
     depth_levels = int((dom or {}).get("depth_levels") or (slices[-1].get("depth_levels") if slices else 5) or 5)
+    sess = None
+    if slices:
+        sess = slices[-1].get("session_date") or _session_date_of(slices[-1].get("ts_epoch"))
+    elif dom:
+        sess = dom.get("session_date") or _session_date_of(ts_ep)
+    source = "live_ws" if from_mem else ("sqlite_wal" if slices else "none")
+    prefill = bool(slices and not from_mem and not is_live)
 
     return {
         "symbol": sym,
@@ -586,6 +623,9 @@ def get_heatmap_payload(
         "lot_size": int(idx.lot_size),
         "tick_size": tick_sz,
         "depth_levels": depth_levels,
+        "session_date": sess,
+        "source": source,
+        "prefill": prefill,
         "is_live": is_live,
         "age_s": age_s,
         "atm_strike": pair["strike"] if pair else None,
@@ -594,7 +634,8 @@ def get_heatmap_payload(
         "slices": slices,
         "dom": dom,
         "note": (
-            f"Dhan {'20-level' if depth_levels >= 20 else '5-level'} live DOM · "
+            f"Dhan {'20-level' if depth_levels >= 20 else '5-level'} "
+            f"{'live' if is_live else ('DB' if prefill else 'DOM')} · "
             "Aggregated exchange book (no participant IDs)."
         ),
     }
