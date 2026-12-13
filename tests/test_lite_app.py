@@ -67,6 +67,8 @@ def test_lite_static_assets_exist_and_contract():
     assert "/api/session-commentary" in js
     assert "/api/options-analytics" not in js  # analytics cards removed from index tabs
     assert "paintPreMarket" in js
+    assert "paintStructuralMap" in js
+    assert "structural-map-card" in js
     assert "paintCommentary" in js
     assert "cubera_audio_muted" in js
     assert "maybeWatchAlertSound" in js

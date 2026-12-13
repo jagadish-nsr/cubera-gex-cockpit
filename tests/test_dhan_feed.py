@@ -37,6 +37,10 @@ def test_decode_full():
     # best bid/ask from depth level 1, bracketing/near the LTP
     assert abs(t.bid - 23996.0) < 0.01 and abs(t.ask - 24003.0) < 0.01
     assert t.bid < t.ask
+    assert t.depth_bids is not None and len(t.depth_bids) == 5
+    assert t.depth_asks is not None and len(t.depth_asks) == 5
+    assert t.depth_bids[0]["qty"] == 650 and t.depth_bids[0]["orders"] == 1
+    assert t.depth_asks[0]["qty"] == 650 and t.depth_asks[0]["orders"] == 4
 
 
 def test_decode_full_aggressor_indeterminate_here():

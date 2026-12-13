@@ -45,6 +45,8 @@
     /** Per-tab in-flight guard so polls never overlap. */
     inflight: {},
     lastGoodAt: {},
+    smFilter: {},
+    lastStructuralMap: {},
   };
 
   const ALERT_BELL_COOLDOWN_MS = 180000; // 3 min shared — same as Pro
@@ -195,6 +197,31 @@
             <span class="session-desk-meta" id="${id("session-meta")}"></span>
           </div>
           <div id="${id("session-body")}" class="session-desk-sub">Waiting for session strip…</div>
+        </article>
+
+        <article class="ladder-card lite-card structural-map-card" id="${id("structural-map-card")}" aria-label="Structural reaction map">
+          <div class="structural-map-head">
+            <div class="structural-map-title-group">
+              <h3>Structural map</h3>
+              <span class="structural-map-mode-pill">Chase ladder</span>
+            </div>
+            <div class="structural-map-pills">
+              <span id="${id("sm-va-pill")}" class="structural-map-meta-pill" hidden>—</span>
+              <span id="${id("sm-basis-pill")}" class="structural-map-meta-pill" hidden>Basis —</span>
+              <span id="${id("sm-spot")}" class="structural-map-spot-pill">Spot —</span>
+            </div>
+          </div>
+          <div class="structural-map-toolbar">
+            <div id="${id("sm-filters")}" class="structural-map-filters" role="tablist" aria-label="Structural map filter">
+              <button type="button" class="sm-filter-btn active" data-sm-filter="focus" aria-selected="true">Nearest</button>
+              <button type="button" class="sm-filter-btn" data-sm-filter="all" aria-selected="false">All</button>
+              <button type="button" class="sm-filter-btn" data-sm-filter="tpovp" aria-selected="false">TPO + VP</button>
+              <button type="button" class="sm-filter-btn" data-sm-filter="conf" aria-selected="false">Confluence</button>
+            </div>
+            <p id="${id("sm-summary")}" class="structural-map-summary">TPO + VP + GEX + Session · Confluence first.</p>
+          </div>
+          <div id="${id("sm-focus")}" class="structural-map-focus" aria-label="Structural chase ladder"></div>
+          <div id="${id("sm-chase")}" class="structural-map-chase"></div>
         </article>
 
         <section class="direction-confluence lite-card" id="${id("confluence")}" aria-label="Direction confluence heatmap">
@@ -2357,6 +2384,158 @@
     if (pane) pane.classList.toggle("is-stale", Boolean(message));
   }
 
+  function paintStructuralMap(sym, smap) {
+    const spotEl = el(sym, "sm-spot");
+    const vaPill = el(sym, "sm-va-pill");
+    const basisPill = el(sym, "sm-basis-pill");
+    const filtersEl = el(sym, "sm-filters");
+    const summaryEl = el(sym, "sm-summary");
+    const focusEl = el(sym, "sm-focus");
+    const chaseEl = el(sym, "sm-chase");
+    if (!focusEl) return;
+
+    const map = smap || {};
+    state.lastStructuralMap[sym] = map;
+    const cl = map.chase_ladder && typeof map.chase_ladder === "object" ? map.chase_ladder : null;
+    const spot = (cl && cl.spot != null) ? Number(cl.spot) : (map.spot != null ? Number(map.spot) : null);
+    const fmtInr = (n) => Math.round(Number(n) || 0).toLocaleString("en-IN");
+
+    if (spotEl) spotEl.textContent = spot != null ? `Spot ₹${spot.toLocaleString("en-IN")}` : "Spot —";
+    if (vaPill) {
+      if (cl && cl.inside_tpo_va === true) {
+        vaPill.textContent = "Inside Prior VA";
+        vaPill.className = "structural-map-meta-pill is-inside";
+        vaPill.hidden = false;
+      } else if (cl && cl.inside_tpo_va === false) {
+        vaPill.textContent = "Outside Prior VA";
+        vaPill.className = "structural-map-meta-pill is-outside";
+        vaPill.hidden = false;
+      } else {
+        vaPill.hidden = true;
+      }
+    }
+    if (basisPill) {
+      if (cl && cl.basis != null) {
+        const b = Number(cl.basis);
+        basisPill.textContent = `Basis ${b >= 0 ? "+" : ""}${Math.round(b)}`;
+        basisPill.hidden = false;
+      } else {
+        basisPill.hidden = true;
+      }
+    }
+    if (filtersEl && !filtersEl.dataset.bound) {
+      filtersEl.dataset.bound = "1";
+      filtersEl.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-sm-filter]");
+        if (!btn) return;
+        state.smFilter[sym] = btn.getAttribute("data-sm-filter") || "focus";
+        if (state.lastStructuralMap[sym]) paintStructuralMap(sym, state.lastStructuralMap[sym]);
+      });
+    }
+
+    const zonesAll = cl && Array.isArray(cl.zones) ? cl.zones : [];
+    if (!zonesAll.length) {
+      if (summaryEl) summaryEl.textContent = "No structural levels on this read.";
+      focusEl.innerHTML = '<div class="structural-map-empty">No structural levels on this read.</div>';
+      if (chaseEl) chaseEl.innerHTML = "";
+      return;
+    }
+
+    const counts = {
+      focus: zonesAll.filter((z) => z.focus).length,
+      all: zonesAll.length,
+      tpovp: zonesAll.filter((z) => z.is_tpovp).length,
+      conf: zonesAll.filter((z) => z.confluence).length,
+    };
+    const activeFilter = state.smFilter[sym] || "focus";
+    if (filtersEl) {
+      filtersEl.querySelectorAll("[data-sm-filter]").forEach((btn) => {
+        const key = btn.getAttribute("data-sm-filter");
+        const on = key === activeFilter;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-selected", on ? "true" : "false");
+        const base = key === "focus" ? "Nearest" : key === "all" ? "All" : key === "tpovp" ? "TPO + VP" : "Confluence";
+        btn.textContent = `${base} (${counts[key] ?? 0})`;
+      });
+    }
+
+    const filtered = zonesAll.filter((z) => {
+      if (activeFilter === "focus") return Boolean(z.focus);
+      if (activeFilter === "tpovp") return Boolean(z.is_tpovp);
+      if (activeFilter === "conf") return Boolean(z.confluence);
+      return true;
+    });
+    if (summaryEl) {
+      summaryEl.textContent = `${filtered.length} of ${cl.n_zones} zones · ${cl.n_confluence} confluence${cl.tpo_shape ? ` · ${cl.tpo_shape}` : ""}`;
+    }
+
+    if (!filtered.length) {
+      focusEl.innerHTML = '<div class="structural-map-empty">No zones match this filter.</div>';
+    } else {
+      const vaBits = [];
+      if (cl.tpo_va && cl.tpo_va.val && cl.tpo_va.vah) {
+        vaBits.push(`TPO VA ${fmtInr(cl.tpo_va.val)}–${fmtInr(cl.tpo_va.vah)}`);
+      }
+      if (cl.vp_va && cl.vp_va.val && cl.vp_va.vah) {
+        vaBits.push(`VP VA ${fmtInr(cl.vp_va.val)}–${fmtInr(cl.vp_va.vah)}`);
+      }
+      const spotBanner = spot != null
+        ? `<div class="structural-map-spot-row"><strong>▶ spot ${fmtInr(spot)}</strong><span>${esc(vaBits.join(" · "))}</span></div>`
+        : "";
+      const rowsHtml = [];
+      let spotPlaced = spot == null;
+      filtered.forEach((z) => {
+        if (!spotPlaced && Number(z.price) < spot) {
+          rowsHtml.push(spotBanner);
+          spotPlaced = true;
+        }
+        const cls = ["structural-map-row"];
+        if (z.role === "chase") cls.push("is-chase");
+        else if (z.role === "next") cls.push("is-next");
+        else if (z.confluence) cls.push("is-overlap");
+        if (z.status === "developing") cls.push("is-developing");
+        if (z.status === "swept" || z.status === "run") cls.push("is-mitigated");
+
+        const tagsHtml = (z.tags || [])
+          .map((t) => `<span class="sm-tag tone-${esc(t.tone || "mute")}">${esc(t.text)}</span>`)
+          .join("");
+        const subHtml = z.sub ? `<span class="sm-sub" title="${esc(z.sub)}">${esc(z.sub)}</span>` : "";
+        const badges = [];
+        if (z.badge) badges.push(`<span class="sm-badge tone-${esc(z.badge_tone || "mute")}">${esc(z.badge)}</span>`);
+        if (z.unverified) badges.push('<span class="sm-badge tone-warn">UNCHECKED</span>');
+        const sign = Number(z.dist_pts) >= 0 ? "+" : "−";
+        const absPts = Math.abs(Math.round(Number(z.dist_pts) || 0)).toLocaleString("en-IN");
+        const absSt = Math.abs(Number(z.dist_steps) || 0).toFixed(1);
+        const distTxt = spot != null ? `${sign}${absPts} (${sign}${absSt} st)` : "";
+
+        rowsHtml.push(`<div class="${cls.join(" ")}">
+          <span class="sm-price">${esc(z.price_text)}</span>
+          <span class="sm-tags">${tagsHtml}${subHtml}</span>
+          <span class="sm-badges">${badges.join("")}</span>
+          <span class="sm-dist">${esc(distTxt)}</span>
+        </div>`);
+      });
+      if (!spotPlaced) rowsHtml.push(spotBanner);
+      focusEl.innerHTML = rowsHtml.join("");
+    }
+
+    if (chaseEl) {
+      const ch = cl.chase;
+      let chaseLine = "";
+      if (ch) {
+        const tgt = ch.target
+          ? `${fmtInr(ch.target.price)} (${esc(ch.target.label)}, ${Math.abs(Number(ch.target.distance_steps || 0)).toFixed(1)} st)`
+          : "none stored";
+        chaseLine = `<div class="sm-chase-line"><b>CHASE ${esc(ch.direction)}</b> · After ${esc(ch.because)}: next unmitigated → <b>${tgt}</b></div>`;
+      } else {
+        const up = cl.next_above ? `above ${fmtInr(cl.next_above.price)} (${esc(cl.next_above.tag || cl.next_above.label)})` : "above —";
+        const dn = cl.next_below ? `below ${fmtInr(cl.next_below.price)} (${esc(cl.next_below.tag || cl.next_below.label)})` : "below —";
+        chaseLine = `<div class="sm-chase-line">Next unmitigated TPO/VP: ${up} · ${dn}</div>`;
+      }
+      chaseEl.innerHTML = `${chaseLine}<div>${esc(cl.rule || "")}</div>`;
+    }
+  }
+
   async function loadIndex(sym) {
     if (state.inflight[sym]) return;
     state.inflight[sym] = true;
@@ -2373,6 +2552,7 @@
       paintStatus(sym, status);
       paintPreMarket(sym, cockpit, status);
       paintSessionMap(sym, cockpit.session_desk);
+      paintStructuralMap(sym, cockpit.structural_map);
       paintConfluence(sym, cockpit.direction_confluence);
       paintAlertTape(sym, cockpit);
       const sigs = sentinel.signals || sentinel.alerts || sentinel.items || [];
