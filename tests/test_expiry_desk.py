@@ -351,6 +351,21 @@ def test_tpo_half_range_floor_and_off_scale():
     assert "put wall" not in labels
 
 
+def test_bucket_histogram_bins_caps_rungs_and_preserves_order():
+    """Session-map histograms collapse to ≤14 descending rungs for TPO and VP."""
+    from app.expiry_desk import _bucket_histogram_bins
+
+    centers = [100.0 + i * 5.0 for i in range(28)]
+    weights = [float(i + 1) for i in range(28)]
+    bins = _bucket_histogram_bins(centers, weights, 5.0, weight_key="volume")
+    assert 1 <= len(bins) <= 14
+    assert bins[0]["price"] > bins[-1]["price"]
+    # First two raw bins (100, 105) group with weight 1+2=3 when group size is 2
+    assert bins[-1]["volume"] == pytest.approx(3.0)
+    assert bins[-1]["lo"] == pytest.approx(100.0 - 2.5)
+    assert bins[-1]["hi"] == pytest.approx(105.0 + 2.5)
+
+
 def test_study_live_emits_trade_action(desk):
     """_study surfaces the replay action (ENTER/HOLD/EXIT/—) as study_trade."""
     from app.expiry_desk import _study

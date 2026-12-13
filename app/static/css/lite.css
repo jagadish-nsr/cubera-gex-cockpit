@@ -436,6 +436,39 @@
   padding-right: 6px;
 }
 
+.lite-session-qa-faqs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.lite-session-qa-ask-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.lite-session-qa-ask-row .form-control {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.85rem;
+}
+
+.lite-session-qa-ask-row .btn {
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.lite-session-qa-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
 .lite-hk-groups {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

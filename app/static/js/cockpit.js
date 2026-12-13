@@ -92,6 +92,7 @@
     fpBinMult: 1,
     fpPayload: null,
     fpHover: null,
+    lastLiquidation: null,
     sentinelChart: null,
     candlestickSeries: null,
     cvdSeries: null,
@@ -2607,9 +2608,18 @@
     if (desk.error) return `<div class="session-desk-sub" style="color:var(--warn)">Session map unavailable: ${esc(desk.error)}. Not a fresh read.</div>`;
     const lv = desk.levels || {};
     const va = desk.value || {};
+    const vol = desk.volume || {};
     const bm = desk.big_money || {};
     const fl = desk.flow || {};
     const fut = desk.futures || {};
+    const fmtVol = (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return "—";
+      if (n >= 1e7) return `${(n / 1e7).toFixed(1)} Cr`;
+      if (n >= 1e5) return `${(n / 1e5).toFixed(1)} L`;
+      if (n >= 1e3) return `${(n / 1e3).toFixed(1)} K`;
+      return String(Math.round(n));
+    };
 
     // 1. Big-money profile card (dominant futures contract, single prints >= ₹1 cr, bursts stay out)
     let bmHtml = "";
@@ -2649,13 +2659,76 @@
         </div>`;
     }
 
-    // 2. Three-column shared-axis Value map (Minutes at price + Today's candle + Book levels rail)
+    // 2. Value map: Minutes at price (TPO) + Volume profile side by side + Book levels rail
+    // Today's candle moves to the flow row (between rupees added and aggregate OI).
     let vmapHtml = "";
+    let candleHtml = "";
+    const spotForVp = Number(va.live_spot || va.close || 0);
+    const renderVpPanel = (spotPx) => {
+      if (vol.waiting || !(vol.bins || []).length) {
+        return `
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Volume at each price (VP)</span><span>${vol.n_bars || 0}/20 bars</span></div>
+            <div class="session-desk-sub">Waiting for futures volume bars (${vol.n_bars || 0}/20). Map only — not a direction call.</div>
+          </div>`;
+      }
+      const vpBins = vol.bins || [];
+      const maxVol = Math.max(1, ...vpBins.map((b) => Number(b.volume || 0)));
+      const vpocPx = Number(vol.vpoc || 0);
+      const vpVal = Number(vol.val || 0);
+      const vpVah = Number(vol.vah || 0);
+      const vpRows = vpBins.map((b) => {
+        const inVa = b.hi >= vpVal && b.lo <= vpVah;
+        const isSpot = spotPx >= b.lo && spotPx <= b.hi;
+        const isVpoc = vpocPx >= b.lo && vpocPx <= b.hi;
+        const role = isSpot ? "spot" : isVpoc ? "vpoc" : inVa ? "value" : "outside";
+        const tags = [];
+        if (isSpot) tags.push("Spot");
+        if (isVpoc) tags.push("VPOC");
+        const w = Math.max(3, (Number(b.volume || 0) / maxVol) * 100);
+        const volLbl = fmtVol(b.volume);
+        return `
+          <div class="sd-tpo-row">
+            <span class="sd-tpo-px">${fmt(b.price)}</span>
+            <div class="sd-tpo-track"><div class="sd-vp-fill is-${role}" style="width:${w.toFixed(1)}%"></div></div>
+            <span class="sd-tpo-lbl" title="${volLbl}${tags.length ? ` · ${tags.join(" · ")}` : ""}">${volLbl}${tags.length ? ` · ${tags.join(" · ")}` : ""}</span>
+          </div>`;
+      }).join("");
+      const basisTxt = vol.basis != null
+        ? ` Futures basis ${vol.basis >= 0 ? "+" : ""}${fmt(vol.basis)} pts → cash.`
+        : "";
+      return `
+        <div class="session-desk-panel">
+          <div class="session-desk-panel-label">
+            <span>Volume at each price (VP)</span>
+            <span>${vol.n_bars || 0} bars · ${esc(vol.bin_pts || 5)}-pt bins</span>
+          </div>
+          <div class="session-desk-kpis">
+            <span>VAL <b>${fmt(vol.val)}</b></span>
+            <span>VPOC <b>${fmt(vol.vpoc)}</b></span>
+            <span>VAH <b>${fmt(vol.vah)}</b></span>
+          </div>
+          <div class="sd-tpo-list">${vpRows || `<div class="session-desk-sub">No volume bins.</div>`}</div>
+          <div class="session-desk-sub" style="margin-top:6px">Futures volume · total ${fmtVol(vol.total_volume)}.${basisTxt} Map only.</div>
+        </div>`;
+    };
     if (va.waiting) {
       vmapHtml = `
-        <div class="session-desk-panel">
-          <div class="session-desk-panel-label"><span>Value map (TPO)</span><span>${va.n_bars || 0}/30 bars</span></div>
-          <div class="session-desk-sub">Under 30 one-minute bars this map waits (${va.n_bars || 0}/30).</div>
+        <div class="sd-vmap-grid">
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Minutes at each price (TPO)</span><span>${va.n_bars || 0}/30 bars</span></div>
+            <div class="session-desk-sub">Under 30 one-minute bars this map waits (${va.n_bars || 0}/30).</div>
+          </div>
+          ${renderVpPanel(spotForVp)}
+          <div class="session-desk-panel">
+            <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
+            <div class="session-desk-sub">Waiting for the cash TPO path before the book rail paints.</div>
+          </div>
+        </div>`;
+      candleHtml = `
+        <div class="session-desk-panel sd-candle-panel">
+          <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+          <div class="session-desk-sub">Waiting for the cash session path (${va.n_bars || 0}/30).</div>
         </div>`;
     } else {
       const bins = va.bins || [];
@@ -2684,6 +2757,8 @@
           </div>`;
       }).join("");
 
+      const vpPanel = renderVpPanel(spotPx);
+
       // Today's vertical candle on the floored axis (0.4% half-range) so off-scale pins match.
       const sessHi = Number(va.high || 0), sessLo = Number(va.low || 0);
       const hi = Number(va.axis_high != null ? va.axis_high : sessHi);
@@ -2700,6 +2775,17 @@
         const above = Number(o.price) >= midPx;
         return `<div class="sd-off-scale is-${above ? "top" : "bot"}"><b>${fmt(o.price)}</b> ${esc(o.label)} · ${above ? "↑" : "↓"} off scale</div>`;
       }).join("");
+      candleHtml = `
+        <div class="session-desk-panel sd-candle-panel">
+          <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+          <div class="session-desk-sub">Open ${fmt(op)} · Close ${fmt(cl)}</div>
+          <div class="sd-candle-stage" style="height:${cH}px">
+            <div class="sd-candle-wick" style="top:${cy(hi).toFixed(1)}px;height:${Math.max(2, cy(lo) - cy(hi)).toFixed(1)}px"></div>
+            <div class="sd-candle-body ${up ? "is-up" : "is-down"}" style="top:${bTop.toFixed(1)}px;height:${bH.toFixed(1)}px"></div>
+          </div>
+          <div class="session-desk-sub" style="font-family:var(--mono)">H ${fmt(hi)} · L ${fmt(lo)}</div>
+          ${offItems}
+        </div>`;
 
       const bl = va.book_levels || {};
       const railList = [
@@ -2739,24 +2825,23 @@
               ${va.weekly ? `<button type="button" class="btn btn-secondary sd-5d-btn" onclick="window.toggleSessionDesk5d()">5-day overlay: ${_sessionDesk5dOn ? "ON" : "OFF"}</button>` : ""}
             </div>
           </div>
-          <div class="session-desk-panel sd-candle-panel">
-            <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
-            <div class="session-desk-sub">Open ${fmt(op)} · Close ${fmt(cl)}</div>
-            <div class="sd-candle-stage" style="height:${cH}px">
-              <div class="sd-candle-wick" style="top:${cy(hi).toFixed(1)}px;height:${Math.max(2, cy(lo) - cy(hi)).toFixed(1)}px"></div>
-              <div class="sd-candle-body ${up ? "is-up" : "is-down"}" style="top:${bTop.toFixed(1)}px;height:${bH.toFixed(1)}px"></div>
-            </div>
-            <div class="session-desk-sub" style="font-family:var(--mono)">H ${fmt(hi)} · L ${fmt(lo)}</div>
-            ${offItems}
-          </div>
+          ${vpPanel}
           <div class="session-desk-panel">
             <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
             <div class="sd-rail-list">${railList}</div>
             <div class="session-desk-sub" style="margin-top:6px">
               Top put OI ${fmt(lv.support_top)} · Top call OI ${fmt(lv.resistance_top)}. ${priorTxt}${weekTxt}${bl.expired_note ? " Near-expiry walls that print as zero are shown as —." : ""}
             </div>
-            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC · purple prior POC · light blue value area.</div>
+            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC/VPOC · purple prior POC · light blue value area · green VP.</div>
           </div>
+        </div>`;
+    }
+
+    if (!candleHtml) {
+      candleHtml = `
+        <div class="session-desk-panel sd-candle-panel">
+          <div class="session-desk-panel-label"><span>Today's candle</span><span>Close = spot</span></div>
+          <div class="session-desk-sub">Candle unavailable.</div>
         </div>`;
     }
 
@@ -2824,13 +2909,14 @@
             <div class="session-desk-panel-label"><span>Rupees added, nearest expiry</span><span>Additions only · ≥20% share</span></div>
             ${flowHtml}
           </div>
+          ${candleHtml}
           <div class="session-desk-panel">
             <div class="session-desk-panel-label"><span>Futures, aggregate OI</span><span>Near px · All serial OI</span></div>
             ${futHtml}
           </div>
         </div>
       </div>
-      <div class="session-desk-foot">Map of big-money prints, time, standing OI, flow, and futures inventory · Sign model: ${esc(desk.sign || "short_call_short_put")} · Not a forecast.</div>`;
+      <div class="session-desk-foot">Map of big-money prints, time, volume, standing OI, flow, and futures inventory · Sign model: ${esc(desk.sign || "short_call_short_put")} · Not a forecast.</div>`;
   }
 
   window.freezeExpiryAnchors = async function () {
@@ -4419,6 +4505,7 @@
     const flags = document.getElementById("liquidation-flags");
     const canvas = document.getElementById("liquidation-canvas");
     const payload = data || {};
+    state.lastLiquidation = payload;
     if (reading) {
       reading.textContent = payload.reading || "Margin-stress map unavailable.";
     }
@@ -7278,12 +7365,13 @@
         }
       }
 
-      // OrderFlow Alerts (Tape) Quadrant
+      // OrderFlow Alerts (Tape) Quadrant — last 3 only, scrollable
       const alertsContainer = document.getElementById("cockpit-orderflow-alerts-container");
       if (alertsContainer && data.orderflow_alerts) {
         processSentinelSignals(data.orderflow_alerts, requestedSym);
         alertsContainer.innerHTML = "";
-        data.orderflow_alerts.forEach((a) => {
+        const tapeAlerts = data.orderflow_alerts.slice(0, 3);
+        tapeAlerts.forEach((a) => {
           const div = document.createElement("div");
           const st = (a.status || (a.outcome ? a.outcome.status : null) || "ACTIVE").toUpperCase();
 
@@ -7312,8 +7400,8 @@
               </div>
               <span style="font-size:0.72rem;font-weight:800;color:${scoreClr}">${a.score}/100</span>
             </div>
-            <div style="font-size:0.76rem;color:var(--ink);line-height:1.4">${a.insight_text}</div>
-            <div style="display:flex;justify-content:space-between;font-size:0.68rem;color:var(--ink-mute);font-family:var(--mono);border-top:1px dashed var(--line);padding-top:4px">
+            <div class="signal-insight" style="font-size:0.72rem;color:var(--ink);line-height:1.3">${a.insight_text}</div>
+            <div style="display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:0.66rem;color:var(--ink-mute);font-family:var(--mono);border-top:1px dashed var(--line);padding-top:3px">
               <span>Delta: <b style="color:${a.delta >= 0 ? "var(--go)" : "var(--stop)"}">${a.delta >= 0 ? "+" : ""}${a.delta}</b></span>
               <span>RVOL: <b>${a.rvol_tod}x</b></span>
               <span>5m Inval: <b style="color:var(--stop)">${invalText}</b></span>
@@ -12819,6 +12907,7 @@
   async function loadOptionsAnalytics() {
     try {
       const ctx = requestContext();
+      refreshLiquidationMap(ctx.symbol);
       const res = await fetch(`/api/options-analytics?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Options Analytics", res, data))) return;
@@ -13374,6 +13463,7 @@
     if (askBtn) askBtn.disabled = true;
     const displayQ = q || (faq_id ? `FAQ: ${faq_id}` : "…");
     state.sessionQaThread.push({ role: "user", text: displayQ });
+    openSessionQaMore();
     renderSessionQaThread();
     if (input && question == null) input.value = "";
     try {
@@ -13422,16 +13512,28 @@
     } finally {
       state.sessionQaBusy = false;
       if (askBtn) askBtn.disabled = false;
+      openSessionQaMore();
       renderSessionQaThread();
     }
   }
 
+  function clearSessionQa() {
+    state.sessionQaThread = [];
+    const input = document.getElementById("session-qa-input");
+    if (input) input.value = "";
+    renderSessionQaThread();
+  }
+
+  function openSessionQaMore() {
+    const more = document.getElementById("session-qa-more");
+    if (more) more.open = true;
+  }
+
   window.askSessionQa = askSessionQa;
+  window.clearSessionQa = clearSessionQa;
 
   async function loadCommentary() {
     try {
-      ensureSessionQaFaqs(true);
-      renderSessionQaThread();
       const ctx = requestContext();
       const res = await fetch(`/api/session-commentary?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
@@ -13918,6 +14020,15 @@
           if (cockpitGexChart && mount) {
             cockpitGexChart.applyOptions({ width: mount.clientWidth || 850 });
           }
+          try { if (state.obPayload) drawOrderbookHeatmap(); } catch (e) { }
+          try { if (state.fpPayload) drawFootprint5m(); } catch (e) { }
+        }, 80);
+      }
+
+      if (targetId === "tab-analytics") {
+        setTimeout(() => {
+          if (state.lastLiquidation) paintLiquidationMap(state.lastLiquidation);
+          else refreshLiquidationMap(state.symbol);
         }, 80);
       }
 
@@ -13930,6 +14041,23 @@
         }, 80);
       }
     };
+
+    const tvCard = document.getElementById("cockpit-tv-card");
+    if (tvCard && !tvCard.dataset.collapseWired) {
+      tvCard.dataset.collapseWired = "1";
+      tvCard.addEventListener("toggle", () => {
+        if (!tvCard.open) return;
+        setTimeout(() => {
+          const mount = document.getElementById("cockpit-gex-canvas-container");
+          if (cockpitGexChart && mount) {
+            cockpitGexChart.applyOptions({
+              width: mount.clientWidth || 850,
+              height: mount.clientHeight || 520,
+            });
+          }
+        }, 60);
+      });
+    }
 
     const tabBtns = document.querySelectorAll(".tab-btn");
     tabBtns.forEach((btn) => {
@@ -14281,7 +14409,7 @@
       });
     }
 
-    // Session Desk Ask
+    // Session Desk Ask (lives on cockpit, under KPI cards)
     const btnSessionQa = document.getElementById("session-qa-ask-btn");
     if (btnSessionQa) {
       btnSessionQa.addEventListener("click", () => askSessionQa());
@@ -14295,6 +14423,12 @@
         }
       });
     }
+    const btnSessionQaClear = document.getElementById("session-qa-clear-btn");
+    if (btnSessionQaClear) {
+      btnSessionQaClear.addEventListener("click", () => clearSessionQa());
+    }
+    ensureSessionQaFaqs(true);
+    renderSessionQaThread();
 
     // Manual Trade Logging
     const btnManual = document.getElementById("btn-manual-submit");
@@ -14386,6 +14520,10 @@
   function refreshActiveTab() {
     switch (state.activeTab) {
       case "tab-cockpit":
+        ensureSessionQaFaqs();
+        renderSessionQaThread();
+        loadCockpit();
+        break;
       case "tab-expiry":
         loadCockpit();
         break;
