@@ -1118,9 +1118,13 @@ def _bucket_histogram_bins(
     weight_key: str,
     max_rungs: int = 14,
 ) -> list[dict]:
-    """Collapse raw histogram centers into ≤ max_rungs visual rungs (same as TPO)."""
-    raw = list(centers or [])
-    wts = list(weights or [])
+    """Collapse raw histogram centers into ≤ max_rungs visual rungs (same as TPO).
+
+    ``centers`` / ``weights`` may be list or numpy array — never truth-test them
+    (``arr or []`` raises on multi-element ndarrays and blanked the TPO card).
+    """
+    raw = [] if centers is None else list(centers)
+    wts = [] if weights is None else list(weights)
     if not raw or len(raw) != len(wts):
         return []
     bp = float(bin_pts)
@@ -1134,6 +1138,69 @@ def _bucket_histogram_bins(
             "lo": round(float(min(px_slice)) - bp / 2.0, 1),
             "hi": round(float(max(px_slice)) + bp / 2.0, 1),
             weight_key: round(float(sum(wt_slice)), 1),
+        })
+    bins.sort(key=lambda r: r["price"], reverse=True)
+    return bins
+
+
+def _shared_session_bins(
+    tpo_centers,
+    tpo_counts,
+    vp_centers,
+    vp_volumes,
+    bin_pts: float,
+    *,
+    max_rungs: int = 14,
+) -> list[dict]:
+    """One cash-price ladder with both TPO minutes and VP volume on matching bins.
+
+    Snap every center onto the ``bin_pts`` grid (needed after futures→cash basis
+    shift), accumulate both series, then collapse to ≤ ``max_rungs`` visual rows.
+    """
+    import math
+
+    bp = float(bin_pts)
+    if bp <= 0:
+        return []
+    grid: dict[float, dict[str, float]] = {}
+
+    def _add(centers, weights, key: str) -> None:
+        if centers is None or weights is None:
+            return
+        raw_c = list(centers)
+        raw_w = list(weights)
+        if not raw_c or len(raw_c) != len(raw_w):
+            return
+        for c, w in zip(raw_c, raw_w):
+            try:
+                px = float(c)
+                wt = float(w)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(px) or not math.isfinite(wt) or wt <= 0:
+                continue
+            mid = round((math.floor(px / bp) * bp) + 0.5 * bp, 1)
+            cell = grid.setdefault(mid, {"minutes": 0.0, "volume": 0.0})
+            cell[key] += wt
+
+    _add(tpo_centers, tpo_counts, "minutes")
+    _add(vp_centers, vp_volumes, "volume")
+    if not grid:
+        return []
+
+    centers = sorted(grid.keys())
+    group = max(1, (len(centers) + max_rungs - 1) // max_rungs)
+    bins: list[dict] = []
+    for i in range(0, len(centers), group):
+        slice_c = centers[i : i + group]
+        minutes = sum(grid[c]["minutes"] for c in slice_c)
+        volume = sum(grid[c]["volume"] for c in slice_c)
+        bins.append({
+            "price": round(float(sum(slice_c) / len(slice_c)), 1),
+            "lo": round(float(min(slice_c)) - bp / 2.0, 1),
+            "hi": round(float(max(slice_c)) + bp / 2.0, 1),
+            "minutes": int(round(minutes)),
+            "volume": round(volume, 1),
         })
     bins.sort(key=lambda r: r["price"], reverse=True)
     return bins
@@ -1166,7 +1233,6 @@ def _session_volume_desk(symbol: str, day: str, *, allow_basis: bool = True) -> 
     shift = float(basis) if basis is not None else 0.0
     centers = [float(c) - shift for c in hist["centers"]]
     volumes = [float(v) for v in hist["volumes"]]
-    bins = _bucket_histogram_bins(centers, volumes, bp, weight_key="volume")
 
     def _shift(px):
         if px is None:
@@ -1184,7 +1250,10 @@ def _session_volume_desk(symbol: str, day: str, *, allow_basis: bool = True) -> 
         "basis": round(float(basis), 1) if basis is not None else None,
         "basis_adjusted": basis is not None,
         "source": "futures_volume",
-        "bins": bins,
+        # Raw cash-shifted series — merged onto the shared TPO/VP ladder below.
+        "_raw_centers": centers,
+        "_raw_volumes": volumes,
+        "bins": [],
     }
 
 
@@ -1218,10 +1287,14 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
         weighted = None
     out["levels"] = weighted
 
+    tpo_raw_centers = None
+    tpo_raw_counts = None
+    tpo_bin_pts = None
     try:
         from app.market_profile import BIN_PTS, _spot_for, overlay_profiles, profile_regime
 
         bp = BIN_PTS.get(key, 5.0)
+        tpo_bin_pts = bp
         series = _spot_for(key, day, source)
         if series is None or len(series) < 30:
             out["value"] = {"waiting": True, "n_bars": 0 if series is None else int(len(series))}
@@ -1243,14 +1316,9 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
             axis_hi = scale["axis_high"]
             axis_lo = scale["axis_low"]
             off = session_off_scale(levels, mid, half)
-            bins = []
             if prof and prof.get("centers") is not None and prof.get("counts") is not None:
-                # Bucket into at most ~14 visual rungs (preserving POC / VAL / VAH / spot visibility)
-                bins = _bucket_histogram_bins(
-                    prof["centers"], prof["counts"], bp, weight_key="minutes",
-                )
-                for row in bins:
-                    row["minutes"] = int(round(float(row.pop("minutes", 0))))
+                tpo_raw_centers = prof["centers"]
+                tpo_raw_counts = prof["counts"]
             def _level_px(raw):
                 try:
                     val = float(raw)
@@ -1258,13 +1326,28 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
                     return None
                 return round(val, 1) if val > 0 else None
 
+            # Levels.flip = GEX zero-crossing; Levels.dex_flip = DEX inventory zero-crossing.
+            flip_raw = None
+            dex_flip_raw = None
+            if levels is not None:
+                flip_raw = getattr(levels, "flip", None)
+                if flip_raw is None:
+                    flip_raw = getattr(levels, "gamma_flip", None)
+                dex_flip_raw = getattr(levels, "dex_flip", None)
             book_levels = {
                 "call_wall": _level_px(getattr(levels, "call_wall", None) if levels is not None else None),
+                "call_delta_wall": _level_px(
+                    getattr(levels, "call_delta_wall", None) if levels is not None else None
+                ),
                 "resistance_w": (weighted or {}).get("resistance_w"),
                 "magnet": _level_px(getattr(levels, "magnet", None) if levels is not None else None),
-                "flip": _level_px(getattr(levels, "gamma_flip", None) if levels is not None else None),
+                "flip": _level_px(flip_raw),
+                "dex_flip": _level_px(dex_flip_raw),
                 "max_pain": _level_px(getattr(levels, "max_pain", None) if levels is not None else None),
                 "support_w": (weighted or {}).get("support_w"),
+                "put_delta_wall": _level_px(
+                    getattr(levels, "put_delta_wall", None) if levels is not None else None
+                ),
                 "put_wall": _level_px(getattr(levels, "put_wall", None) if levels is not None else None),
                 "support_top": (weighted or {}).get("support_top"),
                 "resistance_top": (weighted or {}).get("resistance_top"),
@@ -1291,7 +1374,7 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
                 "shape": shape.get("shape"),
                 "concentration": shape.get("pin"),
                 "off_scale": off,
-                "bins": bins,
+                "bins": [],
                 "prior": ({
                     "day": bundle.get("prior_day"),
                     "poc": prior.get("poc"),
@@ -1317,6 +1400,39 @@ def build_session_desk(symbol: str, dash, now=None, is_expiry: bool = False) -> 
         out["volume"] = _session_volume_desk(symbol, day, allow_basis=allow_basis)
     except Exception:
         out["volume"] = {"waiting": True, "n_bars": 0}
+
+    # One shared visual ladder: TPO minutes + VP volume on matching cash bins.
+    vol = out.get("volume") or {}
+    shared_bp = float(
+        (out.get("value") or {}).get("bin_pts")
+        or vol.get("bin_pts")
+        or tpo_bin_pts
+        or 5.0
+    )
+    shared = _shared_session_bins(
+        tpo_raw_centers,
+        tpo_raw_counts,
+        None if vol.get("waiting") else vol.pop("_raw_centers", None),
+        None if vol.get("waiting") else vol.pop("_raw_volumes", None),
+        shared_bp,
+    )
+    vol.pop("_raw_centers", None)
+    vol.pop("_raw_volumes", None)
+    if shared:
+        if out.get("value") is not None and not out["value"].get("waiting"):
+            out["value"]["bins"] = shared
+        if not vol.get("waiting"):
+            vol["bins"] = shared
+    elif out.get("value") is not None and not out["value"].get("waiting") and tpo_raw_centers is not None:
+        # TPO-only fallback if VP absent
+        alone = _bucket_histogram_bins(
+            tpo_raw_centers, tpo_raw_counts, shared_bp, weight_key="minutes",
+        )
+        for row in alone:
+            row["minutes"] = int(round(float(row.pop("minutes", 0))))
+            row["volume"] = 0.0
+        out["value"]["bins"] = alone
+
     out["big_money"] = _big_money_profile(symbol, day, spot, allow_basis=allow_basis)
     out["flow"] = _flow_windows(symbol, day, spot, band, lot, is_expiry, source)
     out["futures"] = _futures_windows(symbol, day, dt, is_expiry, source)

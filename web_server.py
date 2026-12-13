@@ -1659,12 +1659,29 @@ def _dash_or_503(dash: Optional[DashboardData], symbol: str) -> DashboardData:
 
 
 def _extract_active_gamma_flip(dash, sym: str) -> Optional[float]:
-    """The chain's zero-crossing. No quote-row stand-in and no second flip field."""
+    """The chain's GEX zero-crossing. No quote-row stand-in and no second flip field."""
     del sym
     lv = getattr(dash, "levels", None)
     if lv is None:
         return None
     raw = getattr(lv, "flip", None)
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or val <= 0:
+        return None
+    return val
+
+
+def _extract_active_dex_flip(dash) -> Optional[float]:
+    """DEX inventory zero-crossing from Levels.dex_flip (None if no cross in range)."""
+    lv = getattr(dash, "levels", None)
+    if lv is None:
+        return None
+    raw = getattr(lv, "dex_flip", None)
     if raw is None:
         return None
     try:
@@ -3528,6 +3545,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     # 8 KPI cards (including Max Pain and IOAS Directional Bias)
     _ensure_dash_dex(dash)
     flip_val = _extract_active_gamma_flip(dash, sym)
+    dex_flip_val = _extract_active_dex_flip(dash)
     net_gex_val = float(getattr(dash.levels, "total_net_gex", 0.0) or 0.0)
     net_dex_val = float(getattr(dash.levels, "total_net_dex", 0.0) or 0.0)
     call_d_wall = float(getattr(dash.levels, "call_delta_wall", 0.0) or 0.0)
@@ -3605,10 +3623,15 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         "net_gex": {"val": _fmt_gex(net_gex_val), "sub": "Writer imbalance (call−put GEX)"},
         "net_dex": {
             "val": _fmt_gex(net_dex_val),
-            "sub": "Inventory δ map (not direction)",
+            "sub": (
+                "Inventory δ map (not direction)"
+                if dex_flip_val is None
+                else f"DEX flip {dex_flip_val:,.0f} · inventory map (not direction)"
+            ),
             "raw": net_dex_val,
             "call_delta_wall": call_d_wall or None,
             "put_delta_wall": put_d_wall or None,
+            "dex_flip": dex_flip_val,
         },
         "hedge_pressure": {
             "val": getattr(dash.view, "hedge_pressure", None),
@@ -3671,6 +3694,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     for zone in tape_struct.get("supply_demand") or []:
         vp_extra.extend([zone.get("lo"), zone.get("hi"), zone.get("mid")])
     for key in (dash.levels.call_wall, dash.levels.put_wall, magnet_val, mp_val,
+                call_d_wall, put_d_wall, dex_flip_val, flip_val,
                 standing_oi.get("put_centre"), standing_oi.get("call_centre"),
                 (prior_marks or {}).get("high"), (prior_marks or {}).get("low"),
                 (prior_marks or {}).get("close"),
@@ -3684,6 +3708,13 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
 
     closest_flip_stk = min(ladder_strikes, key=lambda s: abs(s - flip_val)) if flip_val else None
     is_flip_in_band = (flip_val is not None and closest_flip_stk is not None and abs(closest_flip_stk - flip_val) <= step)
+
+    closest_dex_flip_stk = min(ladder_strikes, key=lambda s: abs(s - dex_flip_val)) if dex_flip_val else None
+    is_dex_flip_in_band = (
+        dex_flip_val is not None
+        and closest_dex_flip_stk is not None
+        and abs(closest_dex_flip_stk - dex_flip_val) <= step
+    )
 
     closest_mp_stk = min(ladder_strikes, key=lambda s: abs(s - mp_val)) if mp_val else None
     is_mp_in_band = True
@@ -3774,6 +3805,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
                 stk, getattr(dash.levels, "put_delta_wall", 0) or 0, step
             ),
             "is_gamma_flip": (stk == closest_flip_stk) if is_flip_in_band else False,
+            "is_dex_flip": (stk == closest_dex_flip_stk) if is_dex_flip_in_band else False,
             "is_max_pain": (stk == closest_mp_stk) if is_mp_in_band else False,
             "is_magnet": (stk == closest_magnet_stk) if is_magnet_in_band else False,
             "is_put_oi": put_oi_mark is not None and _same_strike(stk, put_oi_mark, step),
@@ -3833,6 +3865,11 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
                         "magnet": magnet_val or None,
                         "max_pain": mp_val,
                     },
+                    "dex": {
+                        "dex_flip": dex_flip_val,
+                        "call_delta_wall": call_d_wall or None,
+                        "put_delta_wall": put_d_wall or None,
+                    },
                     "prior_marks": prior_marks,
                     "day_ohlc": day_ohlc,
                 },
@@ -3843,6 +3880,9 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             call_wall=None if expired_book else float(dash.levels.call_wall or 0) or None,
             put_wall=None if expired_book else float(dash.levels.put_wall or 0) or None,
             gamma_flip=flip_val,
+            dex_flip=dex_flip_val,
+            call_delta_wall=call_d_wall or None,
+            put_delta_wall=put_d_wall or None,
             magnet=magnet_val or None,
             max_pain=mp_val,
             prior_marks=prior_marks,
@@ -4180,6 +4220,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         "spot_held_s": sot.get("spot_held_s") or 0.0,
         "chain_spot_missing": bool(sot.get("chain_spot_missing")),
         "gamma_flip": flip_val or 0.0,
+        "dex_flip": dex_flip_val or 0.0,
         "kpis": kpis,
         "gamma_blast": gamma_blast,
         "session_desk": session_desk,
@@ -6909,6 +6950,9 @@ def _go_structural_map(sym: str, dash) -> dict | None:
             call_wall=float(getattr(levels, "call_wall", 0) or 0) or None,
             put_wall=float(getattr(levels, "put_wall", 0) or 0) or None,
             gamma_flip=float(getattr(levels, "flip", 0) or 0) or None,
+            dex_flip=float(getattr(levels, "dex_flip", 0) or 0) or None,
+            call_delta_wall=float(getattr(levels, "call_delta_wall", 0) or 0) or None,
+            put_delta_wall=float(getattr(levels, "put_delta_wall", 0) or 0) or None,
             magnet=float(getattr(levels, "magnet", 0) or 0) or None,
             max_pain=float(getattr(levels, "max_pain", 0) or 0) or None,
             prior_marks=prior_marks,
@@ -8595,6 +8639,8 @@ def _to_ist_chart_timestamp(dt_val) -> int:
 
 def _build_sentinel_tape(sym: str, tf: str, dash) -> dict:
     """SQLite and bar math for the tape. Runs off the event loop."""
+    if dash is not None:
+        _ensure_dash_dex(dash)
     sot = _spot_sot_pack(dash, sym) if dash is not None else {"spot": 0.0, "chain_spot": 0.0, "spot_source": None}
     spot = float(sot["spot"] or 0)
     cw = float(getattr(getattr(dash, "levels", None), "call_wall", 0) or 0)
@@ -8838,6 +8884,7 @@ def _build_sentinel_tape(sym: str, tf: str, dash) -> dict:
         "call_wall": cw,
         "put_wall": pw,
         "gamma_flip": _extract_active_gamma_flip(dash, sym),
+        "dex_flip": _extract_active_dex_flip(dash),
         "magnet": float(getattr(getattr(dash, "levels", None), "magnet", 0.0) or 0) or None,
         "kpis": {
             "cvd_regime": session_regime,

@@ -56,8 +56,24 @@ def test_ensure_dex_backfills_zero_snapshot():
 
 
 def test_ensure_dex_noop_when_already_populated():
+    from gex.flip import FlipResult
+
+    levels = _levels_without_dex()
+    levels.total_net_dex = 12345.0
+    levels.per_strike["net_dex"] = [1.0, 2.0, 3.0]
+    levels.dex_flip = 100.0
+    levels.dex_flip_result = FlipResult(flip=100.0, profile=pd.DataFrame())
+    out = ensure_dex(levels, _contracts(), contract_size=100)
+    assert out.total_net_dex == 12345.0
+    assert out.dex_flip == 100.0
+
+
+def test_ensure_dex_backfills_missing_dex_flip_on_populated_dex():
     levels = _levels_without_dex()
     levels.total_net_dex = 12345.0
     levels.per_strike["net_dex"] = [1.0, 2.0, 3.0]
     out = ensure_dex(levels, _contracts(), contract_size=100)
     assert out.total_net_dex == 12345.0
+    assert out.dex_flip_result is not None
+    assert out.dex_flip is None or out.dex_flip > 0
+    assert any("DEX flip backfilled" in f for f in out.flags)

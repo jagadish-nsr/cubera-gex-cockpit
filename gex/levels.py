@@ -19,7 +19,7 @@ from data.parity import attach_parity_rates
 from data.schema import OptionsSnapshot
 from gex import core
 from gex.bs import bs_delta, bs_gamma
-from gex.flip import FlipResult, gamma_flip_profile
+from gex.flip import FlipResult, dex_flip_profile, gamma_flip_profile
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +81,8 @@ class Levels:
     total_net_dex: float = 0.0
     call_delta_wall: float = 0.0
     put_delta_wall: float = 0.0
+    dex_flip: float | None = None
+    dex_flip_result: FlipResult | None = None
     underlying: str = "NIFTY"
 
 
@@ -225,9 +227,10 @@ def compute_levels(
     )
     per_strike = core.merge_gex_dex(per_gex, per_dex)
 
-    # 5. Gamma flip as a zero-crossing profile (recomputes gamma over the grid).
+    # 5. Gamma / DEX flips as zero-crossing profiles (recompute γ / δ over the grid).
+    flip_cols = usable[["strike", "type", "oi", "iv", "T", "r", "q", "weight"]]
     flip_res = gamma_flip_profile(
-        usable[["strike", "type", "oi", "iv", "T", "r", "q", "weight"]],
+        flip_cols,
         spot=spot,
         contract_size=contract_size,
         grid_range=grid_range,
@@ -236,6 +239,16 @@ def compute_levels(
     )
     if flip_res.flagged:
         flags.append(f"flip: {flip_res.note}")
+    dex_flip_res = dex_flip_profile(
+        flip_cols,
+        spot=spot,
+        contract_size=contract_size,
+        grid_range=grid_range,
+        grid_step=grid_step,
+        dealer_sign_model=snapshot.dealer_sign_model,
+    )
+    if dex_flip_res.flagged:
+        flags.append(f"dex_flip: {dex_flip_res.note}")
 
     # 6. Max pain (over OI only).
     from gex.maxpain import max_pain
@@ -326,6 +339,8 @@ def compute_levels(
         total_net_dex=core.total_net_dex(per_dex) if not per_dex.empty else 0.0,
         call_delta_wall=float(call_d_wall or 0.0),
         put_delta_wall=float(put_d_wall or 0.0),
+        dex_flip=dex_flip_res.flip,
+        dex_flip_result=dex_flip_res,
         underlying=str(getattr(snapshot, "underlying", None) or "NIFTY"),
     )
 
@@ -335,17 +350,20 @@ def ensure_dex(
     contracts: pd.DataFrame | None,
     contract_size: int | None,
 ) -> Levels:
-    """Backfill DEX on a Levels object pickled before DEX shipped.
+    """Backfill DEX / DEX-flip on a Levels object pickled before those shipped.
 
     Live ``compute_levels`` already fills these. Off-session / mirrored snaps
     often still carry a pre-DEX ``Levels`` with ``total_net_dex=0`` and no
-    ``net_dex`` column — the cockpit then shows ``DEX 0``. Recompute δ from IV
+    ``net_dex`` column — the cockpit then shows ``DEX 0``. Pre-DEX-flip snaps
+    may already have walls but no ``dex_flip_result``. Recompute δ from IV
     (r/q from columns when present, else 0) and attach without touching GEX.
     """
     existing = float(getattr(levels, "total_net_dex", 0.0) or 0.0)
     ps = getattr(levels, "per_strike", None)
     has_col = ps is not None and hasattr(ps, "columns") and "net_dex" in ps.columns
-    if abs(existing) > 0 and has_col:
+    need_dex = not (abs(existing) > 0 and has_col)
+    need_flip = getattr(levels, "dex_flip_result", None) is None
+    if not need_dex and not need_flip:
         return levels
     if contract_size is None or int(contract_size) <= 0:
         return levels
@@ -373,47 +391,70 @@ def ensure_dex(
         usable["weight"] = 1.0
 
     spot = float(levels.spot)
-    usable["delta"] = bs_delta(
-        spot,
-        usable["strike"].to_numpy(float),
-        usable["T"].to_numpy(float),
-        usable["iv"].to_numpy(float),
-        usable["r"].to_numpy(float),
-        usable["q"].to_numpy(float),
-        option_type=usable["type"].to_numpy(),
-    )
     sign = getattr(levels, "dealer_sign_model", None) or core.SIGN_MODEL
-    try:
-        per_dex = core.per_strike_dex(
-            usable[["strike", "type", "delta", "oi", "weight"]],
-            spot=spot,
-            contract_size=int(contract_size),
-            dealer_sign_model=sign,
-        )
-    except ValueError:
-        return levels
-    if per_dex.empty:
-        return levels
-
-    if ps is None or not hasattr(ps, "columns"):
-        levels.per_strike = per_dex
-    elif "net_dex" not in ps.columns:
-        levels.per_strike = core.merge_gex_dex(ps, per_dex)
-    else:
-        # Column present but aggregate was zero — refresh from recompute
-        levels.per_strike = core.merge_gex_dex(
-            ps.drop(columns=["call_dex", "put_dex", "net_dex"], errors="ignore"),
-            per_dex,
-        )
-
-    levels.total_net_dex = core.total_net_dex(per_dex)
-    levels.call_delta_wall = float(core.call_delta_wall(per_dex))
-    levels.put_delta_wall = float(core.put_delta_wall(per_dex))
     flags = list(getattr(levels, "flags", None) or [])
-    note = "DEX backfilled on serve (pre-DEX snapshot)"
-    if note not in flags:
-        flags.append(note)
-        levels.flags = flags
+
+    if need_dex:
+        usable["delta"] = bs_delta(
+            spot,
+            usable["strike"].to_numpy(float),
+            usable["T"].to_numpy(float),
+            usable["iv"].to_numpy(float),
+            usable["r"].to_numpy(float),
+            usable["q"].to_numpy(float),
+            option_type=usable["type"].to_numpy(),
+        )
+        try:
+            per_dex = core.per_strike_dex(
+                usable[["strike", "type", "delta", "oi", "weight"]],
+                spot=spot,
+                contract_size=int(contract_size),
+                dealer_sign_model=sign,
+            )
+        except ValueError:
+            return levels
+        if per_dex.empty:
+            return levels
+
+        if ps is None or not hasattr(ps, "columns"):
+            levels.per_strike = per_dex
+        elif "net_dex" not in ps.columns:
+            levels.per_strike = core.merge_gex_dex(ps, per_dex)
+        else:
+            # Column present but aggregate was zero — refresh from recompute
+            levels.per_strike = core.merge_gex_dex(
+                ps.drop(columns=["call_dex", "put_dex", "net_dex"], errors="ignore"),
+                per_dex,
+            )
+
+        levels.total_net_dex = core.total_net_dex(per_dex)
+        levels.call_delta_wall = float(core.call_delta_wall(per_dex))
+        levels.put_delta_wall = float(core.put_delta_wall(per_dex))
+        note = "DEX backfilled on serve (pre-DEX snapshot)"
+        if note not in flags:
+            flags.append(note)
+
+    if need_flip:
+        try:
+            dex_flip_res = dex_flip_profile(
+                usable[["strike", "type", "oi", "iv", "T", "r", "q", "weight"]],
+                spot=spot,
+                contract_size=int(contract_size),
+                dealer_sign_model=sign,
+            )
+            levels.dex_flip = dex_flip_res.flip
+            levels.dex_flip_result = dex_flip_res
+            if dex_flip_res.flagged:
+                note_flip = f"dex_flip: {dex_flip_res.note}"
+                if note_flip not in flags:
+                    flags.append(note_flip)
+            note_flip_bf = "DEX flip backfilled on serve"
+            if note_flip_bf not in flags:
+                flags.append(note_flip_bf)
+        except Exception:
+            pass
+
+    levels.flags = flags
     return levels
 
 

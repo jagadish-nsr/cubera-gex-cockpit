@@ -627,67 +627,17 @@
         </div>`;
     }
 
-    // 2. Value map: Minutes at price (TPO) + Volume profile side by side + Book levels rail
-    // Today's candle moves to the flow row (between rupees added and aggregate OI).
+    // 2. Value map: one shared TPO+VP histogram (matching bins) + Book levels rail
+    // Today's candle sits in the flow row (between rupees added and aggregate OI).
     let vmapHtml = "";
     let candleHtml = "";
-    const spotForVp = Number(va.live_spot || va.close || 0);
-    const renderVpPanel = (spotPx) => {
-      if (vol.waiting || !(vol.bins || []).length) {
-        return `
-          <div class="session-desk-panel">
-            <div class="session-desk-panel-label"><span>Volume at each price (VP)</span><span>${vol.n_bars || 0}/20 bars</span></div>
-            <div class="session-desk-sub">Waiting for futures volume bars (${vol.n_bars || 0}/20). Map only — not a direction call.</div>
-          </div>`;
-      }
-      const vpBins = vol.bins || [];
-      const maxVol = Math.max(1, ...vpBins.map((b) => Number(b.volume || 0)));
-      const vpocPx = Number(vol.vpoc || 0);
-      const vpVal = Number(vol.val || 0);
-      const vpVah = Number(vol.vah || 0);
-      const vpRows = vpBins.map((b) => {
-        const inVa = b.hi >= vpVal && b.lo <= vpVah;
-        const isSpot = spotPx >= b.lo && spotPx <= b.hi;
-        const isVpoc = vpocPx >= b.lo && vpocPx <= b.hi;
-        const role = isSpot ? "spot" : isVpoc ? "vpoc" : inVa ? "value" : "outside";
-        const tags = [];
-        if (isSpot) tags.push("Spot");
-        if (isVpoc) tags.push("VPOC");
-        const w = Math.max(3, (Number(b.volume || 0) / maxVol) * 100);
-        const volLbl = fmtVol(b.volume);
-        return `
-          <div class="sd-tpo-row">
-            <span class="sd-tpo-px">${fmt(b.price)}</span>
-            <div class="sd-tpo-track"><div class="sd-vp-fill is-${role}" style="width:${w.toFixed(1)}%"></div></div>
-            <span class="sd-tpo-lbl" title="${volLbl}${tags.length ? ` · ${tags.join(" · ")}` : ""}">${volLbl}${tags.length ? ` · ${tags.join(" · ")}` : ""}</span>
-          </div>`;
-      }).join("");
-      const basisTxt = vol.basis != null
-        ? ` Futures basis ${vol.basis >= 0 ? "+" : ""}${fmt(vol.basis)} pts → cash.`
-        : "";
-      return `
-        <div class="session-desk-panel">
-          <div class="session-desk-panel-label">
-            <span>Volume at each price (VP)</span>
-            <span>${vol.n_bars || 0} bars · ${esc(vol.bin_pts || 5)}-pt bins</span>
-          </div>
-          <div class="session-desk-kpis">
-            <span>VAL <b>${fmt(vol.val)}</b></span>
-            <span>VPOC <b>${fmt(vol.vpoc)}</b></span>
-            <span>VAH <b>${fmt(vol.vah)}</b></span>
-          </div>
-          <div class="sd-tpo-list">${vpRows || `<div class="session-desk-sub">No volume bins.</div>`}</div>
-          <div class="session-desk-sub" style="margin-top:6px">Futures volume · total ${fmtVol(vol.total_volume)}.${basisTxt} Map only.</div>
-        </div>`;
-    };
     if (va.waiting) {
       vmapHtml = `
         <div class="sd-vmap-grid">
           <div class="session-desk-panel">
-            <div class="session-desk-panel-label"><span>Minutes at each price (TPO)</span><span>${va.n_bars || 0}/30 bars</span></div>
+            <div class="session-desk-panel-label"><span>Minutes + volume at each price</span><span>${va.n_bars || 0}/30 bars</span></div>
             <div class="session-desk-sub">Under 30 one-minute bars this map waits (${va.n_bars || 0}/30).</div>
           </div>
-          ${renderVpPanel(spotForVp)}
           <div class="session-desk-panel">
             <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
             <div class="session-desk-sub">Waiting for the cash TPO path before the book rail paints.</div>
@@ -701,31 +651,44 @@
     } else {
       const bins = va.bins || [];
       const maxMin = Math.max(1, ...bins.map((b) => Number(b.minutes || 0)));
+      const maxVol = Math.max(1, ...bins.map((b) => Number(b.volume || 0)));
       const priorPoc = va.prior && va.prior.poc != null ? Number(va.prior.poc) : null;
       const spotPx = Number(va.live_spot || va.close || 0);
       const pocPx = Number(va.poc || 0);
       const valPx = Number(va.val || 0);
       const vahPx = Number(va.vah || 0);
-      const tpoRows = bins.map((b) => {
-        const inVa = b.hi >= valPx && b.lo <= vahPx;
+      const vpocPx = Number(vol.vpoc || 0);
+      const vpVal = Number(vol.val || 0);
+      const vpVah = Number(vol.vah || 0);
+      const hasVp = !vol.waiting && bins.some((b) => Number(b.volume || 0) > 0);
+      const dualRows = bins.map((b) => {
+        const inTpoVa = b.hi >= valPx && b.lo <= vahPx;
+        const inVpVa = hasVp && b.hi >= vpVal && b.lo <= vpVah;
         const isSpot = spotPx >= b.lo && spotPx <= b.hi;
         const isPoc = pocPx >= b.lo && pocPx <= b.hi;
+        const isVpoc = hasVp && vpocPx >= b.lo && vpocPx <= b.hi;
         const isPrior = priorPoc != null && priorPoc >= b.lo && priorPoc <= b.hi;
-        const role = isSpot ? "spot" : isPoc ? "poc" : isPrior ? "prior" : inVa ? "value" : "outside";
+        const tpoRole = isSpot ? "spot" : isPoc ? "poc" : isPrior ? "prior" : inTpoVa ? "value" : "outside";
+        const vpRole = isSpot ? "spot" : isVpoc ? "vpoc" : inVpVa ? "value" : "outside";
         const tags = [];
         if (isSpot) tags.push("Spot");
         if (isPoc) tags.push("POC");
+        if (isVpoc) tags.push("VPOC");
         if (isPrior) tags.push("Prior POC");
-        const w = Math.max(3, (Number(b.minutes || 0) / maxMin) * 100);
+        const tw = Number(b.minutes || 0) > 0 ? Math.max(3, (Number(b.minutes || 0) / maxMin) * 100) : 0;
+        const vw = hasVp && Number(b.volume || 0) > 0 ? Math.max(3, (Number(b.volume || 0) / maxVol) * 100) : 0;
+        const minLbl = `${b.minutes || 0}m`;
+        const volLbl = hasVp ? fmtVol(b.volume) : "—";
+        const tip = `${fmt(b.price)} · ${minLbl} TPO · ${volLbl} VP${tags.length ? ` · ${tags.join(" · ")}` : ""}`;
         return `
-          <div class="sd-tpo-row">
-            <span class="sd-tpo-px">${fmt(b.price)}</span>
-            <div class="sd-tpo-track"><div class="sd-tpo-fill is-${role}" style="width:${w.toFixed(1)}%"></div></div>
-            <span class="sd-tpo-lbl" title="${b.minutes}m${tags.length ? ` · ${tags.join(" · ")}` : ""}">${b.minutes}m${tags.length ? ` · ${tags.join(" · ")}` : ""}</span>
+          <div class="sd-mirror-row" title="${tip}">
+            <span class="sd-mirror-lbl is-tpo">${minLbl}</span>
+            <div class="sd-mirror-track is-tpo"><div class="sd-tpo-fill is-${tpoRole}" style="width:${tw.toFixed(1)}%"></div></div>
+            <span class="sd-mirror-px">${fmt(b.price)}</span>
+            <div class="sd-mirror-track is-vp"><div class="sd-vp-fill is-${vpRole}" style="width:${vw.toFixed(1)}%"></div></div>
+            <span class="sd-mirror-lbl is-vp">${volLbl}</span>
           </div>`;
       }).join("");
-
-      const vpPanel = renderVpPanel(spotPx);
 
       // Today's vertical candle on the floored axis (0.4% half-range) so off-scale pins match.
       const sessHi = Number(va.high || 0), sessLo = Number(va.low || 0);
@@ -758,11 +721,14 @@
       const bl = va.book_levels || {};
       const railList = [
         { name: "Call wall", px: bl.call_wall },
+        { name: "Call δ-wall", px: bl.call_delta_wall },
         { name: "Resistance, OI-weighted", px: bl.resistance_w != null ? bl.resistance_w : lv.resistance_w },
         { name: "Magnet", px: bl.magnet },
-        { name: "Flip", px: bl.flip },
+        { name: "Gamma flip", px: bl.flip },
+        { name: "DEX flip", px: bl.dex_flip },
         { name: "Max pain", px: bl.max_pain },
         { name: "Support, OI-weighted", px: bl.support_w != null ? bl.support_w : lv.support_w },
+        { name: "Put δ-wall", px: bl.put_delta_wall },
         { name: "Put wall", px: bl.put_wall },
       ].map((r) => `
         <div class="sd-rail-row">
@@ -774,32 +740,39 @@
       const weekTxt = false && va.weekly
         ? ` 5-day composite: ${fmt(va.weekly.val)}–${fmt(va.weekly.vah)} (POC ${fmt(va.weekly.poc)}).`
         : "";
+      const basisTxt = vol.basis != null
+        ? ` · VP basis ${vol.basis >= 0 ? "+" : ""}${fmt(vol.basis)} → cash`
+        : "";
+      const vpMeta = hasVp
+        ? ` · VP ${vol.n_bars || 0} bars · VPOC ${fmt(vol.vpoc)} · total ${fmtVol(vol.total_volume)}${basisTxt}`
+        : " · VP waiting";
 
       vmapHtml = `
         <div class="sd-vmap-grid">
           <div class="session-desk-panel">
             <div class="session-desk-panel-label">
-              <span>Minutes at each price (TPO)</span>
+              <span>Minutes + volume at each price</span>
               <span>${va.n_bars || 0} bars · ${esc(va.bin_pts || 5)}-pt bins</span>
             </div>
             <div class="session-desk-kpis">
-              <span>VAL <b>${fmt(va.val)}</b></span>
+              <span>TPO VAL <b>${fmt(va.val)}</b></span>
               <span>POC <b>${fmt(va.poc)}</b></span>
               <span>VAH <b>${fmt(va.vah)}</b></span>
+              ${hasVp ? `<span>VPOC <b>${fmt(vol.vpoc)}</b></span>` : ""}
             </div>
-            <div class="sd-tpo-list">${tpoRows || `<div class="session-desk-sub">No histogram bins.</div>`}</div>
+            <div class="sd-dual-legend"><span class="is-tpo">← TPO minutes</span><span class="is-vp">VP volume →</span></div>
+            <div class="sd-tpo-list">${dualRows || `<div class="session-desk-sub">No histogram bins.</div>`}</div>
             <div class="session-desk-sub" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-              <span>${esc(va.shape)} · time-at-POC ${esc(va.concentration)}</span>
+              <span>${esc(va.shape)} · time-at-POC ${esc(va.concentration)}${vpMeta}</span>
             </div>
           </div>
-          ${vpPanel}
           <div class="session-desk-panel">
             <div class="session-desk-panel-label"><span>Levels on the same prices</span><span>Lot ${esc(desk.lot)}</span></div>
             <div class="sd-rail-list">${railList}</div>
             <div class="session-desk-sub" style="margin-top:6px">
               Top put OI ${fmt(lv.support_top)} · Top call OI ${fmt(lv.resistance_top)}. ${priorTxt}${weekTxt}${bl.expired_note ? " Near-expiry walls that print as zero are shown as —." : ""}
             </div>
-            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC/VPOC · purple prior POC · light blue value area · green VP.</div>
+            <div class="session-desk-sub" style="margin-top:4px">Legend: blue spot · orange POC/VPOC · purple prior · blue TPO VA · green VP.</div>
           </div>
         </div>`;
     }
