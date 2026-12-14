@@ -363,12 +363,23 @@ class LiveSentinelManager:
             sec_id = front_fut["security_id"]
             seg = "BSE_FNO" if symbol == "SENSEX" else "NSE_FNO"
 
-            df = fetch_futures_intraday(sec_id, target_date_str, target_date_str, interval="1", segment=seg)
+            # Dhan charts/intraday matches the parquet backfill window: from ``day``
+            # through the next calendar day. Same-day toDate often returns empty.
+            to_date = (
+                date.fromisoformat(target_date_str) + timedelta(days=1)
+            ).isoformat()
+            df = fetch_futures_intraday(
+                sec_id, target_date_str, to_date, interval="1", segment=seg,
+            )
             if df is None or df.empty:
                 log.info("No intraday bars returned for %s (date %s)", instrument_id, target_date_str)
+                # Charts may be down (TLS / quota). Still arm a live aggregator so
+                # WebSocket ticks are not dropped until the next successful sync.
+                self._ensure_live_fut_aggregator(instrument_id, symbol)
                 return False
         except Exception as exc:
             log.error("Failed to fetch live session bars for %s: %s", instrument_id, exc, exc_info=True)
+            self._ensure_live_fut_aggregator(instrument_id, symbol)
             return False
 
         with _LOCK:
@@ -587,6 +598,50 @@ class LiveSentinelManager:
                 log.error("Failed to sync live session bars for %s: %s", instrument_id, exc, exc_info=True)
                 return False
 
+    def _ensure_live_fut_aggregator(self, instrument_id: str, symbol: str) -> None:
+        """Cold-start a futures aggregator so live ticks are not blocked on charts sync.
+
+        Cash ticks already do this. Futures used to wait for ``sync_live_session``;
+        when charts/intraday returns empty (TLS / same-day toDate), every tick was
+        dropped and the OrderFlow tape stayed blank for the whole session.
+        """
+        with _LOCK:
+            if self._aggregators.get(instrument_id) is not None:
+                return
+            levels = resolve_gex_levels_for_symbol(symbol)
+            try:
+                import config as _cfg
+                sym_key = _cfg.index_key(symbol)
+            except Exception:
+                sym_key = (symbol or "NIFTY").upper().replace("-FUT", "")
+            self._aggregators[instrument_id] = BarAggregator(
+                instrument_id=instrument_id, timeframe="1m",
+            )
+            self._classifiers.setdefault(instrument_id, SignalClassifierEngine())
+            self._contexts.setdefault(
+                instrument_id,
+                MarketContext(
+                    call_wall=levels.get("call_wall"),
+                    put_wall=levels.get("put_wall"),
+                    gamma_flip=levels.get("flip"),
+                    magnet=levels.get("magnet"),
+                    symbol=sym_key,
+                ),
+            )
+            self._instrument_symbol[instrument_id] = symbol
+            self._pending_gex[sym_key] = {
+                "call_wall": levels.get("call_wall"),
+                "put_wall": levels.get("put_wall"),
+                "flip": levels.get("flip"),
+                "magnet": levels.get("magnet"),
+                "symbol": sym_key,
+            }
+            log.warning(
+                "Sentinel cold-started live aggregator for %s without charts backfill — "
+                "tape builds from WebSocket ticks only until a sync succeeds",
+                instrument_id,
+            )
+
     def on_tick(self, pkt: dict, symbol: str) -> None:
         """Process incoming WebSocket tick for futures contract in real time."""
         from sentinel.storage.db import sentinel_writes_allowed
@@ -603,10 +658,12 @@ class LiveSentinelManager:
 
         agg = self._aggregators.get(instrument_id)
         if agg is None:
-            # A restart drops the in-memory aggregator while today's bars remain
-            # in sqlite. Ticks must start one session sync, off this thread.
+            # Prefer a charts backfill when it works; never block ticks on it.
             self._schedule_session_sync(instrument_id, symbol)
-            return
+            self._ensure_live_fut_aggregator(instrument_id, symbol)
+            agg = self._aggregators.get(instrument_id)
+            if agg is None:
+                return
 
         self._arm_recommendations_if_needed()
 

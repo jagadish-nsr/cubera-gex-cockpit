@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -81,6 +81,15 @@ class TestSentinelLive(unittest.TestCase):
         self.assertEqual(bars[-1].close, 22518.0)
         self.assertEqual(bars[-1].volume_units, 6500)
         self.assertGreater(bars[-1].vwap, 0.0)
+        # charts window must be [day, day+1) like the parquet backfill
+        args, _kwargs = mock_fetch.call_args
+        self.assertEqual(args[1], args[1])  # from_date present
+        from_d = args[1]
+        to_d = args[2]
+        self.assertEqual(
+            date.fromisoformat(to_d),
+            date.fromisoformat(from_d) + timedelta(days=1),
+        )
 
     def _session_clock(self):
         """A market-hours clock that is not in the future relative to the machine."""
@@ -352,6 +361,42 @@ class TestSentinelLive(unittest.TestCase):
         self.assertIn("call_wall", calls[0][2])
         sync_started = [n for n in started if n and str(n).startswith("sentinel-sync-")]
         self.assertEqual(len(sync_started), 1)
+        # Charts may fail — cold-start still arms the aggregator so ticks are not dropped.
+        self.assertIn("TEST-FUT", mgr._aggregators)
+
+    def test_on_tick_cold_starts_when_charts_sync_unavailable(self):
+        """14-Dec: empty charts/intraday left FUT aggregators unarmed all morning."""
+        mgr = LiveSentinelManager()
+        clear_sentinel_data("TEST-FUT")
+        now = datetime.now(IST).replace(second=0, microsecond=0)
+        # Two ticks a minute apart so a completed bar is saved.
+        pkt1 = {
+            "ltp": 22500.0, "ltq": 65, "volume": 1000,
+            "ltt": int((now - timedelta(minutes=1)).astimezone(timezone.utc).timestamp()),
+        }
+        pkt2 = {
+            "ltp": 22510.0, "ltq": 65, "volume": 1100,
+            "ltt": int(now.astimezone(timezone.utc).timestamp()),
+        }
+
+        class _NoopThread:
+            def __init__(self, target=None, name=None, daemon=None):
+                pass
+
+            def start(self):
+                return
+
+        with patch("sentinel.feed.live.threading.Thread", _NoopThread):
+            with patch(
+                "sentinel.feed.live.resolve_gex_levels_for_symbol",
+                return_value={"call_wall": 22600.0, "put_wall": 22400.0, "flip": None, "magnet": None},
+            ):
+                mgr.on_tick(pkt1, "TEST")
+                mgr.on_tick(pkt2, "TEST")
+        self.assertIn("TEST-FUT", mgr._aggregators)
+        bars = list_recent_bars("TEST-FUT", "1m", limit=5, session_only=False, _auto_populate=False)
+        self.assertGreaterEqual(len(bars), 1)
+        self.assertEqual(bars[-1].close, 22500.0)
 
     def test_live_session_isolation_never_returns_yesterday_data(self):
         """Verify that during an active live market session, list_recent_bars strictly isolates to today."""
