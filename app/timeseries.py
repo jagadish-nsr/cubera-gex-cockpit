@@ -326,6 +326,20 @@ def last_strike_snapshot(path) -> list[dict]:
     return frame[frame["timestamp_utc"] == last].to_dict("records")
 
 
+def first_strike_snapshot(path) -> list[dict]:
+    """Rows from the first timestamp in a per-strike day file. Empty if none.
+
+    Used as the session volume baseline for ΔVol (vendor has no option prev-day volume).
+    """
+    if path is None or not path.exists():
+        return []
+    frame = pd.read_csv(path)
+    if frame.empty or "timestamp_utc" not in frame.columns:
+        return []
+    first = frame["timestamp_utc"].iloc[0]
+    return frame[frame["timestamp_utc"] == first].to_dict("records")
+
+
 def build_strike_rows(data) -> list[dict]:
     """Flatten a DashboardData bundle's per-strike OI into long-format rows
     (keys == STRIKE_FIELDS). Empty list if the bundle carries no per-strike OI

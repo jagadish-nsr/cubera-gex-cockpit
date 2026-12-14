@@ -1198,10 +1198,10 @@ body {
   font-size: 0.68rem;
 }
 
-/* Orderbook + footprint under recommendations */
+/* Orderbook + footprint under recommendations — stacked full-width rows */
 #tab-cockpit .cockpit-depth-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: 1fr;
   gap: 8px;
   align-items: stretch;
   margin-bottom: 8px;
@@ -2468,6 +2468,39 @@ body {
   .sd-ftiles-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* Strike Leaders */
+.strike-leaders-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.strike-leaders-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+@media (max-width: 720px) {
+  .strike-leaders-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.strike-leaders-wing-title {
+  font-size: 0.78rem;
+  font-weight: 750;
+  margin-bottom: 6px;
+  letter-spacing: 0.04em;
+}
+
+.strike-leaders-table th:first-child,
+.strike-leaders-table td:first-child {
+  width: 2.2rem;
+  text-align: center;
 }
 
 /* Gamma Price Ladder */

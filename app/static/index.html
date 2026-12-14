@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.72">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.73">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -976,6 +976,50 @@
             <p style="font-size:0.72rem;color:var(--ink-mute);margin:8px 0 0">Paper only. You confirm. Nothing is
               sent.</p>
           </div>
+
+          <!-- Strike Leaders: top-3 CE|PE by metric -->
+          <details class="ladder-card cockpit-collapse" id="strike-leaders-card" open>
+            <summary class="cockpit-collapse-summary">
+              <span class="cockpit-collapse-title">Strike Leaders</span>
+              <span id="strike-leaders-asof"
+                style="font-size:0.72rem;color:var(--ink-mute);font-family:var(--mono);font-weight:600">OI —</span>
+              <span class="cockpit-collapse-hint">Click to collapse / expand</span>
+            </summary>
+            <div class="cockpit-collapse-body">
+              <p style="font-size:0.74rem;color:var(--ink-mute);margin:0 0 10px">
+                Top 3 CE and PE by metric. Concentration / activity map — not a direction call.
+              </p>
+              <div class="strike-leaders-tabs" id="strike-leaders-tabs" role="tablist">
+                <button type="button" class="subtab-btn active" data-leaders-metric="gamma" role="tab" aria-selected="true">Gamma</button>
+                <button type="button" class="subtab-btn" data-leaders-metric="oi" role="tab" aria-selected="false">OI</button>
+                <button type="button" class="subtab-btn" data-leaders-metric="volume" role="tab" aria-selected="false">Volume</button>
+                <button type="button" class="subtab-btn" data-leaders-metric="doi" role="tab" aria-selected="false">ΔOI</button>
+                <button type="button" class="subtab-btn" data-leaders-metric="dvol" role="tab" aria-selected="false">ΔVol</button>
+                <button type="button" class="subtab-btn" data-leaders-metric="dltp" role="tab" aria-selected="false">ΔLTP</button>
+              </div>
+              <div class="strike-leaders-grid">
+                <div class="strike-leaders-wing">
+                  <div class="strike-leaders-wing-title" style="color:var(--stop)">CE</div>
+                  <table class="ladder-table strike-leaders-table">
+                    <thead>
+                      <tr><th>#</th><th>Strike</th><th>Value</th><th>LTP</th></tr>
+                    </thead>
+                    <tbody id="strike-leaders-ce-body"></tbody>
+                  </table>
+                </div>
+                <div class="strike-leaders-wing">
+                  <div class="strike-leaders-wing-title" style="color:var(--go)">PE</div>
+                  <table class="ladder-table strike-leaders-table">
+                    <thead>
+                      <tr><th>#</th><th>Strike</th><th>Value</th><th>LTP</th></tr>
+                    </thead>
+                    <tbody id="strike-leaders-pe-body"></tbody>
+                  </table>
+                </div>
+              </div>
+              <p id="strike-leaders-note" style="font-size:0.72rem;color:var(--ink-mute);margin:10px 0 0"></p>
+            </div>
+          </details>
 
           <!-- Gamma Price Ladder -->
           <details class="ladder-card cockpit-collapse" id="gamma-ladder-card">

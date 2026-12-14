@@ -4324,6 +4324,45 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
     else:
         exec_status_text = f"{regime_val} Mode · Spot ₹{spot:,.1f}"
 
+    # Strike Leaders: top-N CE|PE by gamma / OI / volume / ΔOI / ΔVol / ΔLTP.
+    strike_leaders: dict = {"top_n": 3, "metrics": {}, "dvol_note": "session_vs_first_journal",
+                            "dvol_partial": True, "oi_asof": None}
+    try:
+        from analytics.strike_leaders import build_strike_leaders, session_volume_delta
+        from app.timeseries import first_strike_snapshot, oistrikes_dir_for, strikes_path_for
+
+        oi_rows = getattr(dash, "oi_strikes", None) or []
+        gex_rows: list[dict] = []
+        ps = getattr(dash.levels, "per_strike", None)
+        if ps is not None and hasattr(ps, "empty") and not ps.empty:
+            for _, prow in ps.iterrows():
+                gex_rows.append({
+                    "strike": float(prow["strike"]),
+                    "call_gex": float(prow.get("call_gex") or 0.0),
+                    "put_gex": float(prow.get("put_gex") or 0.0),
+                })
+        day_ist = _get_ist_now().strftime("%Y-%m-%d")
+        src = getattr(dash, "source", None)
+        baseline = first_strike_snapshot(
+            strikes_path_for(day_ist, sym, directory=oistrikes_dir_for(src))
+        )
+        dvol_partial = not bool(baseline)
+        dvol_map = session_volume_delta(oi_rows, baseline)
+        oi_asof = None
+        try:
+            oi_ts = getattr(dash.levels, "oi_timestamp", None)
+            if oi_ts is not None:
+                oi_asof = str(oi_ts)
+        except Exception:
+            oi_asof = None
+        strike_leaders = build_strike_leaders(
+            oi_rows, gex_rows, top_n=3,
+            dvol_by_strike=dvol_map, dvol_partial=dvol_partial,
+        )
+        strike_leaders["oi_asof"] = oi_asof
+    except Exception as exc:
+        log.debug("strike_leaders: %s", exc)
+
     payload = {
         "symbol": sym,
         "spot": spot,
@@ -4343,6 +4382,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
         "prior_marks": prior_marks,
         "strike_doi": doi_rows,
         "ladder": ladder,
+        "strike_leaders": strike_leaders,
         "pinned_setups": pinned_records,
         "cockpit_recommendations": cockpit_cards,
         "pinned_count": pinned_count,
