@@ -100,6 +100,11 @@ FIELDS = [
     "news_count", "news_impact", "news_top",
     # provenance
     "dealer_sign_model", "expiry_weighting", "n_contracts", "source", "stale",
+    # Wall migration (expiry-scoped; appended so older CSVs stay readable)
+    "active_expiry",
+    "cw_dom", "pw_dom", "cw_runner", "pw_runner",
+    "cw_challenger", "pw_challenger", "cw_state", "pw_state",
+    "cw_mag", "pw_mag",
 ]
 
 
@@ -209,6 +214,17 @@ def build_row(data) -> dict:
         "source": data.source,
         # OI staleness alone was never true all of 25/26-Nov while chains served degraded.
         "stale": bool(L.oi_stale) or bool(getattr(data, "is_degraded", False)),
+        "active_expiry": getattr(data, "active_expiry", None) or "",
+        "cw_dom": _f(getattr(data, "cw_dom", None), 4),
+        "pw_dom": _f(getattr(data, "pw_dom", None), 4),
+        "cw_runner": _f(getattr(data, "cw_runner", None)),
+        "pw_runner": _f(getattr(data, "pw_runner", None)),
+        "cw_challenger": _f(getattr(data, "cw_challenger", None)),
+        "pw_challenger": _f(getattr(data, "pw_challenger", None)),
+        "cw_state": getattr(data, "cw_state", None) or "",
+        "pw_state": getattr(data, "pw_state", None) or "",
+        "cw_mag": _f(getattr(data, "cw_mag", None)),
+        "pw_mag": _f(getattr(data, "pw_mag", None)),
     }
 
 
@@ -428,8 +444,17 @@ def append_row(row: dict, date_ist: str | None = None, symbol: str | None = None
     path = ts_path_for(date_ist, symbol)
     path.parent.mkdir(parents=True, exist_ok=True)
     new_file = not path.exists()
+    fieldnames = FIELDS
+    if not new_file:
+        # Older day files keep their header; new migration columns are dropped for
+        # the rest of that day (same pattern as strike journals).
+        with open(path, "r", encoding="utf-8") as fh:
+            existing = next(csv.reader(fh), None) or []
+        if existing and existing != FIELDS:
+            log.warning("timeseries %s has an older header; writing its columns only", path)
+            fieldnames = existing
     with open(path, "a", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        w = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
         if new_file:
             w.writeheader()
         w.writerow(row)

@@ -55,6 +55,8 @@ class RegimeView:
     dex_conflict: bool = False
     hedge_pressure: str | None = None
     hedge_pressure_strike: float | None = None
+    # Gated wall-migration clause (contested/weakening only); never a defend claim.
+    wall_migration_clause: str | None = None
 
 
 def book_flip_conflict(regime: str, in_positive_zone: bool | None) -> bool:

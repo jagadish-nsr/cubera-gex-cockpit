@@ -2242,23 +2242,12 @@
   function homeKpiPairs(data) {
     const k = (data && data.kpis) || {};
     const mb = (data && data.market_breadth) || {};
-    let flip = "—";
-    if (k.gamma_flip) {
-      const rawGf = k.gamma_flip.raw !== undefined ? Number(k.gamma_flip.raw) : Number(k.gamma_flip.val);
-      flip = rawGf > 0 ? fmtStrike(rawGf) : strikeKpiText(k.gamma_flip);
-      if (flip === "—") flip = "None (Unbounded)";
-    }
-    const mp = k.max_pain ? Number(k.max_pain.val != null ? k.max_pain.val : k.max_pain.raw) : NaN;
-    const maxPain = Number.isFinite(mp) && mp > 0 ? fmtStrike(mp) : kpiText(k.max_pain);
+    // Walls / flip / max-pain stay on structural map + API kpis; omitted from Home KPI card.
     const pcrNode = k.pcr_oi || k.pcr;
     const breadth = mb.advances == null || mb.declines == null
       ? "—"
       : `${mb.advances} Adv / ${mb.declines} Dec (${mb.ratio == null ? "—" : mb.ratio + "x"})`;
     return [
-      ["Call wall", strikeKpiText(k.call_wall)],
-      ["Put wall", strikeKpiText(k.put_wall)],
-      ["Gamma flip", flip],
-      ["Max pain", maxPain],
       ["Directional bias", kpiText(k.directional_bias)],
       ["Regime", kpiText(k.regime)],
       ["Writer imbalance", kpiText(k.net_gex)],

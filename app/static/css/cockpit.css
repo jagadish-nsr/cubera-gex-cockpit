@@ -842,7 +842,7 @@ body {
   color: var(--ink-faint);
 }
 
-/* Cockpit KPI cards: five equal columns, two rows, text centered. */
+/* Cockpit KPI cards: five equal columns (bias / regime / GEX / PCR / breadth). */
 #tab-cockpit .kpi-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -5786,3 +5786,52 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 .ci-modal-box { background: var(--surface-2); color: var(--ink); max-width: 760px; width: 92vw;
   max-height: 88vh; overflow: auto; padding: 18px; border-radius: 10px; border: 1px solid var(--line-strong); }
 .ci-modal-box .form-control { display: block; width: 100%; margin: 4px 0; }
+
+/* Wall migration path — state colors (concentration map, not a forecast) */
+.wall-spark-line {
+  font-size: 0.78rem;
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  line-height: 1.45;
+}
+.wall-spark-line + .wall-spark-line { margin-top: 4px; }
+.wall-spark-label {
+  font-weight: 750;
+  color: var(--ink-mute);
+  margin-right: 4px;
+}
+.wall-spark-edge {
+  font-weight: 650;
+}
+.wall-spark-arrow {
+  color: var(--ink-faint);
+  margin: 0 3px;
+}
+.wall-spark-meta {
+  color: var(--ink-mute);
+}
+.wall-spark-st {
+  font-weight: 750;
+  letter-spacing: 0.02em;
+}
+.wall-spark-st-dominant,
+.wall-spark-edge-dominant { color: var(--go); }
+.wall-spark-st-contested,
+.wall-spark-edge-contested { color: var(--warn); }
+.wall-spark-st-weakening,
+.wall-spark-edge-weakening { color: var(--stop); }
+.wall-spark-st-migrating,
+.wall-spark-edge-migrating { color: var(--spark); }
+.wall-spark-st-expired,
+.wall-spark-edge-expired { color: var(--ink-faint); }
+#kpi-call-wall-sub.wall-kpi-dominant,
+#kpi-put-wall-sub.wall-kpi-dominant { color: var(--go); }
+#kpi-call-wall-sub.wall-kpi-contested,
+#kpi-put-wall-sub.wall-kpi-contested { color: var(--warn); }
+#kpi-call-wall-sub.wall-kpi-weakening,
+#kpi-put-wall-sub.wall-kpi-weakening { color: var(--stop); }
+#kpi-call-wall-sub.wall-kpi-migrating,
+#kpi-put-wall-sub.wall-kpi-migrating { color: var(--spark); }
+#kpi-call-wall-sub.wall-kpi-expired,
+#kpi-put-wall-sub.wall-kpi-expired { color: var(--ink-faint); }
