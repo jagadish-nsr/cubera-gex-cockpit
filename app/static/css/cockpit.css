@@ -2875,6 +2875,25 @@ body {
   border: 1px solid var(--line);
   background: var(--surface-2);
 }
+#orderbook-heatmap-card:fullscreen {
+  background: var(--surface);
+  padding: 16px 18px;
+  overflow: auto;
+  border-radius: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+#orderbook-heatmap-card:fullscreen .ob-grid {
+  min-height: calc(100vh - 160px);
+  align-items: stretch;
+}
+#orderbook-heatmap-card:fullscreen .ob-canvas-wrap {
+  min-height: calc(100vh - 180px);
+}
+#orderbook-heatmap-card:fullscreen .ob-dom-rows {
+  max-height: calc(100vh - 260px);
+}
 .ob-dom-panel {
   display: flex;
   flex-direction: column;
@@ -3074,16 +3093,31 @@ body {
 }
 .fp-canvas-wrap {
   width: 100%;
-  overflow-x: auto;
+  max-height: min(420px, 55vh);
+  overflow: auto;
+  overscroll-behavior: contain;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   padding: 6px 0;
+  -webkit-overflow-scrolling: touch;
 }
 .fp-canvas-wrap canvas {
   display: block;
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--surface-2);
+}
+#footprint-5m-card:fullscreen {
+  background: var(--surface);
+  padding: 16px 18px;
+  overflow: auto;
+  border-radius: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+#footprint-5m-card:fullscreen .fp-canvas-wrap {
+  max-height: calc(100vh - 180px);
 }
 .fp-footer {
   display: flex;
