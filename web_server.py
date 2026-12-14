@@ -1405,36 +1405,6 @@ def _overlay_sqlite_kpis(dash, sym: str):
     return dash
 
 
-def _ingest_snapshot_quote_fresh(snap: dict | None, *, max_age_s: float = 45.0) -> bool:
-    """True when EXTERNAL serve can treat the ingest SQLite LTP as a live quote.
-
-    Dual-process prod: serve has no in-memory WS store. Ingest persists WS ticks
-    to session_snapshots (source ``ws-tick``). A fresh row is the live quote path,
-    not a stale sealed close — so the UI must not paint it as ``held``.
-    """
-    if not snap:
-        return False
-    src = str(snap.get("source") or "").lower()
-    if src.startswith("ws"):
-        return True
-    try:
-        from data.market_snapshot import as_of_datetime
-        from datetime import datetime as _dt
-    except Exception:
-        return False
-    for key in ("updated_at", "as_of"):
-        stamp = as_of_datetime(snap.get(key))
-        if stamp is None:
-            continue
-        try:
-            age = (_dt.now(stamp.tzinfo) - stamp).total_seconds()
-        except Exception:
-            continue
-        if age == age and 0.0 <= float(age) <= float(max_age_s):
-            return True
-    return False
-
-
 def _overlay_live_spot(dash, sym: str):
     """Stamp live index/futures prints onto a published GEX snapshot. No network.
 
@@ -1466,10 +1436,7 @@ def _overlay_live_spot(dash, sym: str):
                 snap_ltp = snap.get("spot")
                 if snap_ltp is not None and float(snap_ltp) > 0:
                     ohlc = {"ltp": float(snap_ltp)}
-                    # Fresh ingest WS persistence is the live quote on EXTERNAL serve.
-                    overlay_src = (
-                        "quote" if _ingest_snapshot_quote_fresh(snap) else "snapshot"
-                    )
+                    overlay_src = "snapshot"
         except Exception:
             ohlc = None
     if not ohlc:
