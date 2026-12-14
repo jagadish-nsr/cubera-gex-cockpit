@@ -861,6 +861,24 @@
                 </span>
               </div>
             </section>
+
+            <section class="ladder-card orderflow-insights-card" id="orderflow-insights-card" aria-label="Orderflow heatmap and footprint insights">
+              <div class="structural-map-head">
+                <div class="structural-map-title-group">
+                  <h3>OrderFlow levels</h3>
+                  <span id="ofi-meta-pill" class="structural-map-mode-pill">Heatmap · Footprint</span>
+                </div>
+                <div class="structural-map-pills">
+                  <span id="ofi-cov-pill" class="structural-map-meta-pill">Coverage —</span>
+                  <span id="ofi-n-pill" class="structural-map-spot-pill">0 levels</span>
+                </div>
+              </div>
+              <div id="ofi-levels-row" class="ofi-levels-row" aria-label="Persisted insight price levels"></div>
+              <div id="ofi-list" class="ofi-list">
+                <div class="structural-map-empty">Waiting for heatmap / footprint tape…</div>
+              </div>
+              <p id="ofi-note" class="structural-map-summary" style="margin-top:6px">Persisted location map from depth stacks + 5m footprint. Not a direction call.</p>
+            </section>
           </div>
 
           <!-- TradingView Chart Card for Selected Index (1m, 5min, 15m Timeframes) -->
