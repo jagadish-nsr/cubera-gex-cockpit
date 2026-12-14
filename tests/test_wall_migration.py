@@ -170,6 +170,32 @@ def test_seal_immutable(tmp_path, monkeypatch):
     assert prior["high_dwell_call"] in (24550.0, 24550)
 
 
+def test_persist_gate_rejects_demo_and_off_session():
+    assert wm.should_persist_wall_ledger(
+        symbol="NIFTY", spot=25920.0, source="dhan", market_open=True,
+    ) is True
+    assert wm.should_persist_wall_ledger(
+        symbol="NIFTY", spot=24500.0, source="dhan", market_open=True,
+    ) is False
+    assert wm.should_persist_wall_ledger(
+        symbol="NIFTY", spot=25920.0, source="demo", market_open=True,
+    ) is False
+    assert wm.should_persist_wall_ledger(
+        symbol="NIFTY", spot=25920.0, source="dhan", market_open=False,
+    ) is False
+    assert wm.is_demo_spot("NIFTY", 24500.0) is True
+    trusted = wm.filter_trusted_history(
+        [
+            {"spot": 25920.0, "call_wall": 26000},
+            {"spot": 24500.0, "call_wall": 24600},
+            {"spot": 25921.0, "call_wall": 26000, "payload": {"source": "demo"}},
+        ],
+        symbol="NIFTY",
+    )
+    assert len(trusted) == 1
+    assert trusted[0]["call_wall"] == 26000
+
+
 def test_spark_collapses_repeats_and_marks_migration_time():
     base = datetime(2026, 4, 14, 4, 0, tzinfo=timezone.utc)
     hist = []

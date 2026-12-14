@@ -4044,8 +4044,11 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             active_expiry=active_exp,
             oi_asof=oi_asof,
             strike_frames=strike_frames,
-            persist=True,
+            persist=True,  # still gated inside pack: session + non-demo only
             in_blast_window=bool(gamma_blast.get("in_blast_window")),
+            source=getattr(dash, "source", None),
+            market_open=bool(config.is_market_open()),
+            is_degraded=bool(getattr(dash, "is_degraded", False)),
         )
         call_m = wall_expiry_pack.get("call") or {}
         put_m = wall_expiry_pack.get("put") or {}
