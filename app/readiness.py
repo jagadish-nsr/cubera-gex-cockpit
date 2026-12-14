@@ -413,7 +413,7 @@ def _resolve_degrade_mode(
     any_degraded = any(c.get("degraded") for c in chains.values())
     if any_degraded or "no_fresh_chain" in reasons:
         return MODE_CHAIN_DEGRADED
-    # Fresh book on the NSE scrape path is a source warning, not a dark chain.
+    # Scrape paints BOOK_NSE_SCRAPE (and burns ready via reasons); not a green desk.
     if nse.get("active"):
         return MODE_BOOK_NSE_SCRAPE
     if reasons:
@@ -501,11 +501,11 @@ def build_readiness(*, market_open: bool | None = None) -> dict[str, Any]:
         reasons.append(ingest.get("reason") or "ingest_heartbeat_stale")
     if not token.get("ok"):
         reasons.append(token.get("reason") or "token_dead")
-    # NSE scrape with a fresh chain is a source note on degrade_mode, not a
-    # readiness burn. Only fail ready when scrape is the only book *and*
-    # nothing is fresh.
-    if nse.get("active") and not any_chain_ok:
-        reasons.append(nse.get("reason") or "nse_fallback")
+    # Strict source honesty (14 Dec): scrape is never a green desk. Fresh
+    # scrape books stay visible for display and paint BOOK_NSE_SCRAPE, but
+    # ready burns — Dhan entitlement failure must not look live.
+    if nse.get("active"):
+        reasons.append(nse.get("reason") or "book_from_nse_scrape")
 
     mode = _resolve_degrade_mode(
         market_open=True, reasons=reasons, token=token, feed=feed, chains=chains, nse=nse,

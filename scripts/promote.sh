@@ -9,6 +9,7 @@
 #   ./scripts/promote.sh v5.4.0       # Explicit semantic version tag
 #   ./scripts/promote.sh --sync-db    # Include Dev->Prod SQLite DB overwrite (opt-in only!)
 #   ./scripts/promote.sh patch --sync-db
+#   ./scripts/promote.sh --force-cash-hours   # Allow promote during 09:15–15:30 IST (explicit)
 # ==============================================================================
 
 set -euo pipefail
@@ -99,10 +100,15 @@ LATEST_TAG=$(git -C "${DEV_DIR}" describe --tags --abbrev=0 2>/dev/null || echo 
 TARGET_TAG=""
 SYNC_DB=false
 
+FORCE_CASH_HOURS=false
+
 for arg in "$@"; do
     case "$arg" in
         --sync-db|--force-db-sync)
             SYNC_DB=true
+            ;;
+        --force-cash-hours)
+            FORCE_CASH_HOURS=true
             ;;
         *)
             if [[ -z "${TARGET_TAG}" ]]; then
@@ -114,6 +120,20 @@ done
 
 if [[ -z "${TARGET_TAG}" ]]; then
     TARGET_TAG="patch"
+fi
+
+# 14 Dec: eight mid-session promotes (10:04–11:47) amplified FEED_DOWN / tape gaps.
+# Refuse cash-hours promote unless the operator opts in explicitly.
+_IST_NOW="$(TZ=Asia/Kolkata date '+%u %H%M')"
+_IST_DOW="${_IST_NOW%% *}"
+_IST_HHMM="${_IST_NOW##* }"
+if [[ "${FORCE_CASH_HOURS}" != "true" ]] \
+   && [[ "${_IST_DOW}" -ge 1 && "${_IST_DOW}" -le 5 ]] \
+   && [[ "${_IST_HHMM}" -ge 915 && "${_IST_HHMM}" -lt 1530 ]]; then
+    echo "❌ ERROR: promote blocked during NSE cash hours (09:15–15:30 IST)."
+    echo "   14-Dec lesson: mid-session promote storms dark the desk."
+    echo "   Re-run after the close, or pass --force-cash-hours if deliberate."
+    exit 1
 fi
 
 if [[ "${TARGET_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then

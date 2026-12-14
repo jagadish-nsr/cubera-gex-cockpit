@@ -910,18 +910,34 @@ def _load_rec_sentinel_context(sym: str) -> tuple:
     12-Nov blackout: publisher called generate_trade_recommendations without
     latest_bar → permanent ``Missing session VWAP`` refuse. Always load bars
     here; empty tuple means refuse loud, never invent a VWAP envelope.
+
+    14-Dec: FUT tape can be dark while cash 1m IDX_I bars still carry VWAP
+    (scrape/entitlement / late futures map). Prefer FUT; fall back to cash
+    instrument id (``NIFTY``, not ``NIFTY-FUT``). Never invent VWAP.
     """
     latest_bar = None
     sentinel_bars = None
     sentinel_sigs = None
     try:
-        inst_id = f"{(sym or '').upper()}-FUT"
+        import config as _cfg
+        sym_u = _cfg.index_key(sym)
+        fut_id = f"{sym_u}-FUT"
+        cash_id = sym_u
         sentinel_bars = list_recent_bars(
-            inst_id, timeframe="1m", limit=60, session_only=True, _auto_populate=False,
+            fut_id, timeframe="1m", limit=60, session_only=True, _auto_populate=False,
         )
         if sentinel_bars:
             latest_bar = sentinel_bars[-1]
-        sentinel_sigs = list_recent_signals(inst_id, limit=12)
+        else:
+            cash_bars = list_recent_bars(
+                cash_id, timeframe="1m", limit=60, session_only=True, _auto_populate=False,
+            )
+            if cash_bars:
+                sentinel_bars = cash_bars
+                latest_bar = cash_bars[-1]
+        sentinel_sigs = list_recent_signals(fut_id, limit=12)
+        if not sentinel_sigs and cash_id != fut_id:
+            sentinel_sigs = list_recent_signals(cash_id, limit=12)
     except Exception as exc:
         log.warning("rec publisher Sentinel context %s: %s", sym, exc)
     return latest_bar, sentinel_bars, sentinel_sigs
@@ -4083,6 +4099,7 @@ def _build_cockpit_data_sync(sym: str, win: str, idx: Any, dash: DashboardData) 
             near_book_expired=expired_book,
             active_expiry=active_exp,
             oi_asof=oi_asof,
+            fetched_at=getattr(dash, "fetched_at", None),
             strike_frames=strike_frames,
             persist=True,  # still gated inside pack: session + non-demo only
             in_blast_window=bool(gamma_blast.get("in_blast_window")),
