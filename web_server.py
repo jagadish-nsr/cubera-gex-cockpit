@@ -1304,6 +1304,8 @@ def _ensure_chain_ingest(symbol: str, window: Optional[str] = None) -> None:
     from app.live_fetcher import ensure, ensure_term
     ensure(symbol, False, None, _CHAIN_INTERVAL_S, _CHAIN_LEAD_S, window=window)
     if (window or "current_week") in ("0dte", "current_week"):
+        # Staggered at 300s (100s apart per index via chain_fetch_phase_offset_s) with hi=False
+        # so term pulls yield to the 8s blast lane and 60s primary chain on the shared rate gate.
         ensure_term(symbol, False, None, 300, _CHAIN_LEAD_S, window="0dte_to_next_monthly")
 
 
@@ -3238,7 +3240,9 @@ async def get_strike_heatmap(
         from app.strike_heatmap_store import load_time_slices
         slices = await asyncio.to_thread(load_time_slices, sym, None, lim)
         sot = _spot_sot_pack(dash, sym) if dash is not None else {"spot": 0.0}
-        spot = float(sot.get("spot") or 0.0)
+        # Center Strike × Time on book/chain spot (never quote LTP) so rows align with stored greeks.
+        slice_spot = float(slices[-1].get("spot") or 0.0) if slices else 0.0
+        book_spot = float(sot.get("chain_spot") or slice_spot or sot.get("spot") or 0.0)
         levels = getattr(dash, "levels", None) if dash is not None else None
         walls = walls_from_dash(dash) if dash is not None else None
 
@@ -3250,20 +3254,21 @@ async def get_strike_heatmap(
                 if cur_rows:
                     fa = getattr(dash, "fetched_at", None)
                     ist_hm = ist_from_dt(fa if isinstance(fa, datetime) else None).strftime("%H:%M")
-                    book_px = float(sot.get("chain_spot") or spot or 0.0)
-                    slices = [{"time_ist": ist_hm, "spot": book_px, "rows": cur_rows}]
+                    slices = [{"time_ist": ist_hm, "spot": book_spot, "rows": cur_rows}]
 
         payload = await asyncio.to_thread(
             build_strike_heatmap_time,
             slices,
             symbol=sym,
-            spot=spot,
+            spot=book_spot,
             metric=m_metric,
             band_steps=steps_n,
             walls=walls,
             oi_stale=bool(getattr(levels, "oi_stale", False)) if levels is not None else False,
             is_degraded=bool(getattr(dash, "is_degraded", False)) if dash is not None else False,
             source=str(getattr(dash, "source", "") or "") if dash is not None else "",
+            oi_timestamp=getattr(levels, "oi_timestamp", None) if levels is not None else None,
+            fetched_at=getattr(dash, "fetched_at", None) if dash is not None else None,
         )
         return _attach_spot_sot(payload, dash, sym) if dash is not None else payload
     except Exception as exc:

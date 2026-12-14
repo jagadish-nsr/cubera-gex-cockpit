@@ -70,11 +70,14 @@ def test_expiry_heatmap_sign_and_all_metrics():
             expected_bal = -float(ps_map[mid_stk]["call_gex"]) + float(ps_map[mid_stk]["put_gex"])
             assert sum_bal == pytest.approx(expected_bal, rel=1e-3, abs=1.0)
 
-    # Verify net_doi populates nearest expiry and leaves subsequent expiries None
+    # Verify net_doi uses Call-Put sign (call_doi - put_doi) and only populates nearest expiry
     doi_payload = build_strike_heatmap_expiry(dash, symbol="NIFTY", metric="net_doi", band_steps=4)
     atm_idx = doi_payload["strikes"].index(atm_stk)
-    assert doi_payload["cells"][atm_idx][0]["v"] == 1300.0
+    assert doi_payload["cells"][atm_idx][0]["v"] == -1300.0
     assert doi_payload["cells"][atm_idx][1]["v"] is None
+    assert doi_payload["oi_timestamp"] is not None
+    assert doi_payload["oi_as_of_ist"] is not None
+    assert doi_payload["book_spot"] == pytest.approx(float(dash.levels.spot), abs=0.01)
 
     for metric in VALID_METRICS:
         res = build_strike_heatmap_expiry(dash, symbol="NIFTY", metric=metric, band_steps=4)
@@ -135,6 +138,11 @@ def test_expiry_weighting_and_missing_iv_uses_parity_forward():
     inverted = build_strike_heatmap_expiry(dash, symbol="NIFTY", metric="iv", band_steps=3)
     ivs = [c["v"] for r in inverted["cells"] for c in r if c.get("v") is not None]
     assert len(ivs) > 0
+
+    # Failure during missing-IV inversion logs loudly and surfaces a visible note
+    with patch("gex.levels._fill_missing_iv", side_effect=RuntimeError("iv boom")):
+        failed = build_strike_heatmap_expiry(dash, symbol="NIFTY", metric="iv", band_steps=3)
+        assert "Missing-IV inversion failed" in failed["note"]
 
 
 def test_extract_cells_never_inverts_oi_strikes_net_gex():
@@ -291,6 +299,38 @@ def test_api_strike_heatmap_endpoint(tmp_path, monkeypatch):
         data_t = json.loads(body_t.decode())
         assert data_t["mode"] == "time"
         assert data_t["x_labels"] == ["10:30"]
+        assert data_t["oi_as_of_ist"] is not None
+
+    # API attach path: quote LTP spot must NOT clobber book_spot or strike-grid centering
+    overlaid = _live_like_bundle("NIFTY")
+    book_px = float(overlaid.levels.spot)
+    overlaid.chain_spot = book_px
+    overlaid.levels.spot = book_px + 200.0
+    overlaid.spot_source = "quote"
+
+    async def _fake_overlaid(sym, win):
+        return overlaid
+
+    with patch.object(web_server, "_aload_active_dashboard", side_effect=_fake_overlaid):
+        st_ov, _, body_ov = asyncio.run(
+            asgi_request("GET", "/api/strike-heatmap?symbol=NIFTY&mode=expiry&metric=net_gex&band_steps=4")
+        )
+        assert st_ov == 200
+        ov_data = json.loads(body_ov.decode())
+        assert ov_data["book_spot"] == pytest.approx(book_px, abs=0.01)
+        assert ov_data["chain_spot"] == pytest.approx(book_px, abs=0.01)
+        assert ov_data["spot"] == pytest.approx(book_px + 200.0, abs=0.01)
+        mid_stk = ov_data["strikes"][len(ov_data["strikes"]) // 2]
+        assert abs(mid_stk - book_px) <= 50.0
+
+        st_ov_t, _, body_ov_t = asyncio.run(
+            asgi_request("GET", "/api/strike-heatmap?symbol=NIFTY&mode=time&metric=gross_gex&band_steps=4")
+        )
+        assert st_ov_t == 200
+        ov_t = json.loads(body_ov_t.decode())
+        assert ov_t["book_spot"] == pytest.approx(book_px, abs=0.01)
+        mid_stk_t = ov_t["strikes"][len(ov_t["strikes"]) // 2]
+        assert abs(mid_stk_t - book_px) <= 50.0
 
     async def _none_load(sym, win):
         return None

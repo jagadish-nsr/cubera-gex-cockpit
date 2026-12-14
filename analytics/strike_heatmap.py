@@ -12,6 +12,7 @@ Decision-support only. Never fabricates missing cells or second sign models.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import logging
 import math
 from typing import Any
 
@@ -23,6 +24,7 @@ from gex import core
 from gex.bs import bs_delta, bs_gamma
 from gex.weighting import expiry_weights
 
+log = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 VALID_MODES = ("expiry", "time")
 VALID_METRICS = ("net_gex", "gross_gex", "net_dex", "net_oi", "net_doi", "iv")
@@ -50,18 +52,18 @@ _METRIC_META = {
         "hi_label": "Long-δ (+)",
     },
     "net_oi": {
-        "label": "Put−Call OI",
+        "label": "Call−Put OI",
         "unit": "lots",
         "scale": "diverging",
-        "lo_label": "Call OI",
-        "hi_label": "Put OI",
+        "lo_label": "Put OI (−)",
+        "hi_label": "Call OI (+)",
     },
     "net_doi": {
-        "label": "Put−Call ΔOI",
+        "label": "Call−Put ΔOI",
         "unit": "lots",
         "scale": "diverging",
-        "lo_label": "Call ΔOI",
-        "hi_label": "Put ΔOI",
+        "lo_label": "Put ΔOI (−)",
+        "hi_label": "Call ΔOI (+)",
     },
     "iv": {
         "label": "Implied Vol (%)",
@@ -200,12 +202,14 @@ def _prepare_contracts_with_greeks(
                 T_s = df.loc[mask, "T"].clip(lower=1e-6)
                 df.loc[mask, "r"] = np.log(float(fit.forward) / float(spot)) / T_s
 
+    df["iv_fill_error"] = False
     if df["iv"].isna().any() and "mid" in df.columns:
         try:
             from gex.levels import _fill_missing_iv
             df = _fill_missing_iv(df, spot)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("strike_heatmap: missing-IV inversion failed: %s", exc)
+            df["iv_fill_error"] = True
 
     valid_iv = df["iv"].notna() & np.isfinite(df["iv"]) & (df["iv"] > 0)
     df["gamma"] = np.nan
@@ -288,6 +292,34 @@ def _metric_range(cells: list[list[dict[str, Any]]], metric: str) -> tuple[float
     return min(vals), max(vals)
 
 
+def _fmt_iso_utc(dt: Any) -> str | None:
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        return dt.strip() or None
+    if isinstance(dt, datetime):
+        d = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        return d.astimezone(timezone.utc).isoformat()
+    return str(dt)
+
+
+def _fmt_ist_hm(dt: Any) -> str | None:
+    if dt is None:
+        return None
+    if isinstance(dt, datetime):
+        return ist_from_dt(dt).strftime("%d-%b %H:%M IST")
+    if isinstance(dt, str):
+        s = dt.strip()
+        if len(s) == 5 and ":" in s:
+            return f"{s} IST"
+        try:
+            parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return ist_from_dt(parsed).strftime("%d-%b %H:%M IST")
+        except ValueError:
+            return s or None
+    return None
+
+
 def _base_payload(
     *,
     symbol: str,
@@ -305,16 +337,22 @@ def _base_payload(
     is_degraded: bool = False,
     source: str = "",
     note: str = "",
+    oi_timestamp: Any = None,
+    fetched_at: Any = None,
 ) -> dict[str, Any]:
     min_v, max_v = _metric_range(cells, metric)
     meta = _METRIC_META[metric]
-    clean_spot = _finite(spot) or 0.0
+    clean_spot = _round_opt(_finite(spot) or 0.0, 2) or 0.0
+    oi_iso = _fmt_iso_utc(oi_timestamp)
+    fetch_iso = _fmt_iso_utc(fetched_at)
+    as_of_ist = _fmt_ist_hm(oi_timestamp) or _fmt_ist_hm(fetched_at)
     return {
         "symbol": symbol,
         "mode": mode,
         "metric": metric,
         "metric_meta": dict(meta),
-        "spot": _round_opt(clean_spot, 2) or 0.0,
+        "spot": clean_spot,
+        "book_spot": clean_spot,
         "strike_step": float(step),
         "lot_size": int(lot_size),
         "dealer_sign_model": core.SIGN_MODEL,
@@ -327,6 +365,9 @@ def _base_payload(
         "walls": walls,
         "oi_stale": bool(oi_stale),
         "is_degraded": bool(is_degraded),
+        "oi_timestamp": oi_iso,
+        "fetched_at": fetch_iso,
+        "oi_as_of_ist": as_of_ist,
         "source": source,
         "note": note,
         "empty": len(x_labels) == 0 or len(strikes) == 0,
@@ -374,6 +415,8 @@ def build_strike_heatmap_expiry(
     oi_stale = bool(getattr(levels, "oi_stale", False)) if levels is not None else False
     is_degraded = bool(getattr(dash, "is_degraded", False)) if dash is not None else False
     source = str(getattr(dash, "source", "") or "") if dash is not None else ""
+    oi_ts = getattr(levels, "oi_timestamp", None) if levels is not None else None
+    fetched_at = getattr(dash, "fetched_at", None) if dash is not None else None
 
     contracts = getattr(dash, "contracts", None) if dash is not None else None
     if dash is None or spot <= 0 or contracts is None or getattr(contracts, "empty", True):
@@ -382,6 +425,7 @@ def build_strike_heatmap_expiry(
             strikes=[], x_labels=[], spot_series=[], cells=[], walls=walls,
             oi_stale=oi_stale, is_degraded=is_degraded, source=source,
             note="No live option contracts available for Strike × Expiry surface.",
+            oi_timestamp=oi_ts, fetched_at=fetched_at,
         )
 
     strikes = _strike_grid(spot, step, band_steps)
@@ -398,10 +442,10 @@ def build_strike_heatmap_expiry(
             strikes=strikes, x_labels=[], spot_series=[], cells=[], walls=walls,
             oi_stale=oi_stale, is_degraded=is_degraded, source=source,
             note="No usable contracts with positive time-to-expiry.",
+            oi_timestamp=oi_ts, fetched_at=fetched_at,
         )
 
     expiries = sorted(df["expiry"].dropna().unique())[:max(1, int(max_expiries))]
-    fetched_at = getattr(dash, "fetched_at", None)
     ref_date = ist_from_dt(fetched_at).date() if isinstance(fetched_at, datetime) else None
     x_labels = [_expiry_label(exp, ref_date=ref_date) for exp in expiries]
     sign_model = getattr(levels, "dealer_sign_model", None) or core.SIGN_MODEL
@@ -446,7 +490,7 @@ def build_strike_heatmap_expiry(
             p_oi = float(grp[grp["type"] == "P"]["oi"].sum())
             rec["call_oi"] = c_oi
             rec["put_oi"] = p_oi
-            rec["net_oi"] = p_oi - c_oi
+            rec["net_oi"] = c_oi - p_oi
 
             ivs = grp.loc[grp["iv"].notna() & np.isfinite(grp["iv"]) & (grp["iv"] > 0), "iv"].astype(float)
             rec["iv"] = float(ivs.mean()) * 100.0 if not ivs.empty else None
@@ -456,7 +500,7 @@ def build_strike_heatmap_expiry(
                 p_doi = doi_near_map[sk]["put_doi"]
                 rec["call_doi"] = c_doi
                 rec["put_doi"] = p_doi
-                rec["net_doi"] = p_doi - c_doi
+                rec["net_doi"] = c_doi - p_doi
             else:
                 rec["call_doi"] = None
                 rec["put_doi"] = None
@@ -467,6 +511,8 @@ def build_strike_heatmap_expiry(
     cells = _build_grid_cells(strikes, exp_maps, met)
 
     notes: list[str] = []
+    if bool(df["iv_fill_error"].any()):
+        notes.append("Missing-IV inversion failed for one or more contracts; affected greeks/IV omitted.")
     if len(expiries) == 1:
         notes.append(f"Single expiry in active snapshot ({x_labels[0]}). Run Dhan Sync or wait for multi-expiry refresh for term surface.")
     if met == "net_doi" and len(expiries) > 1:
@@ -490,6 +536,8 @@ def build_strike_heatmap_expiry(
         is_degraded=is_degraded,
         source=source,
         note=" ".join(notes),
+        oi_timestamp=oi_ts,
+        fetched_at=fetched_at,
     )
 
 
@@ -504,6 +552,8 @@ def build_strike_heatmap_time(
     oi_stale: bool = False,
     is_degraded: bool = False,
     source: str = "",
+    oi_timestamp: Any = None,
+    fetched_at: Any = None,
 ) -> dict[str, Any]:
     """Build a Strike × Time intraday heatmap payload from ordered snapshot slices."""
     sym = config.index_key(symbol)
@@ -521,6 +571,7 @@ def build_strike_heatmap_time(
             x_labels=[], spot_series=[], cells=[], walls=clean_walls,
             oi_stale=oi_stale, is_degraded=is_degraded, source=source,
             note="Waiting for intraday per-strike snapshots (captured during market hours).",
+            oi_timestamp=oi_timestamp, fetched_at=fetched_at,
         )
 
     latest_spot = clean_spot or (_finite(slices[-1].get("spot")) or 0.0)
@@ -564,11 +615,11 @@ def build_strike_heatmap_time(
 
             c_oi = _finite(r.get("call_oi"))
             p_oi = _finite(r.get("put_oi"))
-            net_oi = (p_oi - c_oi) if (c_oi is not None and p_oi is not None) else None
+            net_oi = (c_oi - p_oi) if (c_oi is not None and p_oi is not None) else None
 
             c_doi = _finite(r.get("call_doi"))
             p_doi = _finite(r.get("put_doi"))
-            net_doi = (p_doi - c_doi) if (c_doi is not None and p_doi is not None) else None
+            net_doi = (c_doi - p_doi) if (c_doi is not None and p_doi is not None) else None
 
             # Stored rows carry `iv` in percent; CSV/quote fallback carries decimal `call_iv`/`put_iv`.
             iv = _finite(r.get("iv"))
@@ -618,6 +669,8 @@ def build_strike_heatmap_time(
         is_degraded=is_degraded,
         source=source,
         note=note,
+        oi_timestamp=oi_timestamp or x_labels[-1],
+        fetched_at=fetched_at,
     )
 
 

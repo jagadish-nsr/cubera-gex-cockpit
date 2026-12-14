@@ -5698,8 +5698,8 @@
       return isLight ? "rgba(148,163,184,0.08)" : "rgba(30,41,59,0.35)";
     }
     const n = Number(val);
-    const callRgb = isLight ? [22, 163, 74] : [34, 197, 94];
-    const putRgb = isLight ? [220, 38, 38] : [239, 68, 68];
+    const posRgb = isLight ? [22, 163, 74] : [34, 197, 94];
+    const negRgb = isLight ? [220, 38, 38] : [239, 68, 68];
     const grossRgb = isLight ? [124, 58, 237] : [168, 85, 247];
     const ivRgb = isLight ? [217, 119, 6] : [245, 158, 11];
     const diverging = metric === "net_gex" || metric === "net_dex" || metric === "net_oi" || metric === "net_doi";
@@ -5707,7 +5707,7 @@
       const absMax = Math.max(1e-6, Math.abs(minV || 0), Math.abs(maxV || 0));
       const norm = Math.max(-1, Math.min(1, n / absMax));
       const alpha = 0.08 + 0.78 * Math.pow(Math.abs(norm), 0.76);
-      const rgb = norm >= 0 ? callRgb : putRgb;
+      const rgb = norm >= 0 ? posRgb : negRgb;
       return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(2)})`;
     }
     const span = (maxV || 0) - (minV || 0);
@@ -5810,27 +5810,40 @@
     const spotPill = document.getElementById("shm-spot-pill");
     if (spotPill) {
       const sp = Number(p.spot || 0);
+      const bookSp = Number(p.book_spot || p.chain_spot || sp || 0);
       const fl = p.walls && p.walls.flip != null ? Number(p.walls.flip) : null;
+      const bookSuffix = (sp > 0 && bookSp > 0 && Math.abs(sp - bookSp) >= 5)
+        ? ` (Book ₹${Math.round(bookSp).toLocaleString("en-IN")})`
+        : "";
       spotPill.textContent = sp > 0
-        ? `Spot ₹${sp.toLocaleString("en-IN")}${fl ? ` · Flip ₹${Math.round(fl).toLocaleString("en-IN")}` : ""}`
+        ? `Spot ₹${sp.toLocaleString("en-IN")}${bookSuffix}${fl ? ` · Flip ₹${Math.round(fl).toLocaleString("en-IN")}` : ""}`
         : "Spot —";
     }
     const statusPill = document.getElementById("shm-status-pill");
     if (statusPill) {
       const stale = Boolean(p.oi_stale || p.is_degraded || p.fetch_error);
-      statusPill.hidden = !stale;
+      const asOf = p.oi_as_of_ist ? String(p.oi_as_of_ist) : "";
+      statusPill.hidden = !(stale || asOf);
       if (stale) {
-        statusPill.textContent = p.fetch_error ? "Stale cache" : (p.is_degraded ? "Degraded book" : "Stale OI");
+        statusPill.textContent = p.fetch_error
+          ? "Stale cache"
+          : `${p.is_degraded ? "Degraded book" : "Stale OI"}${asOf ? ` · ${asOf}` : ""}`;
         statusPill.className = "structural-map-meta-pill is-outside";
+      } else if (asOf) {
+        statusPill.textContent = `OI ${asOf}`;
+        statusPill.className = "structural-map-meta-pill";
       }
     }
     const noteEl = document.getElementById("shm-note");
     if (noteEl) {
-      noteEl.textContent = p.note || p.error || (
+      const baseNote = p.note || p.error || (
         p.mode === "time"
-          ? "Intraday per-strike snapshots under short_call_short_put. Line = chain spot."
-          : "Per-(strike, expiry) exposure under short_call_short_put. Dashed line = spot."
+          ? "Intraday per-strike snapshots under short_call_short_put. Line = book spot."
+          : "Per-(strike, expiry) exposure under short_call_short_put. Dashed line = book spot."
       );
+      noteEl.textContent = (p.oi_as_of_ist && !baseNote.includes(p.oi_as_of_ist))
+        ? `${baseNote} · As of ${p.oi_as_of_ist}`
+        : baseNote;
     }
 
     const met = p.metric || state.shmMetric || "net_gex";
@@ -5913,7 +5926,8 @@
     }
 
     const step = Number(p.strike_step || 50);
-    const spot = Number(p.spot || 0);
+    // Use book_spot/chain_spot for grid ATM row & dashed line so overlay never drifts from greeks.
+    const spot = Number(p.book_spot || p.chain_spot || p.spot || 0);
     const walls = p.walls || {};
     const closestRow = (lvl) => {
       if (lvl == null || !Number.isFinite(Number(lvl))) return -1;
