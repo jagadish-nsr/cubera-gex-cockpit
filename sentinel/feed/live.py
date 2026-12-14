@@ -57,6 +57,9 @@ _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES = 5
 # gap detection only ran on completed bars, so a silent feed never self-healed).
 _TICK_SILENCE_SEC = 90.0
 _SILENCE_POLL_SEC = 30.0
+# After this many no-progress resyncs, widen cool and emit CRITICAL (14-Dec: 56×).
+_RESYNC_NO_PROGRESS_LIMIT = 5
+_RESYNC_UNHEALABLE_COOLDOWN_SEC = 1800.0
 # Process-wide silence watchdog (one thread). Instance managers still poll via
 # the singleton + any registered managers so unit tests do not spawn N loops.
 _SILENCE_WATCHDOG_STARTED = False
@@ -200,6 +203,8 @@ class LiveSentinelManager:
         # Last known GEX levels per symbol (survives until MarketContext exists).
         self._pending_gex: dict[str, dict[str, float | None]] = {}
         self._gap_resync_at: dict[str, float] = {}
+        self._resync_no_progress: dict[str, int] = {}
+        self._resync_unhealable_until: dict[str, float] = {}
         self._instrument_symbol: dict[str, str] = {}
         # Last completed cash 5m tip that triggered strike S/R (ISO).
         self._last_cash_sr_5m: dict[str, str] = {}
@@ -1008,10 +1013,14 @@ class LiveSentinelManager:
         now = time.time()
         cool = float(_GAP_RESYNC_COOLDOWN_SEC if cooldown_s is None else cooldown_s)
         with _LOCK:
+            unheal_until = self._resync_unhealable_until.get(instrument_id, 0.0)
+            if unheal_until > now:
+                cool = max(cool, _RESYNC_UNHEALABLE_COOLDOWN_SEC)
             last = self._gap_resync_at.get(instrument_id, 0.0)
             if (now - last) < cool:
                 return
             self._gap_resync_at[instrument_id] = now
+            trail_before = trailing_gap_min
         try:
             from app.obs import event
             event(
@@ -1042,11 +1051,92 @@ class LiveSentinelManager:
                     magnet=levels.get("magnet"),
                     force=True,
                 )
+                trail_after: int | None = None
+                try:
+                    bars = list_recent_bars(
+                        instrument_id, timeframe="1m", limit=30,
+                        session_only=True, _auto_populate=False,
+                    )
+                    trail_after = trailing_1m_gap_minutes(bars) if bars else None
+                except Exception:
+                    trail_after = None
+                # Progress only on measured tip heal — never treat missing
+                # trail_before alone as success (Bugbot escalate predicate).
+                progressed = False
+                if ok and trail_after is not None:
+                    if trail_after < _GAP_RESYNC_MINUTES:
+                        progressed = True
+                    elif trail_before is not None and trail_after < int(trail_before):
+                        progressed = True
+                with _LOCK:
+                    if progressed:
+                        self._resync_no_progress[instrument_id] = 0
+                        self._resync_unhealable_until.pop(instrument_id, None)
+                    else:
+                        n = int(self._resync_no_progress.get(instrument_id, 0)) + 1
+                        self._resync_no_progress[instrument_id] = n
+                        if n >= _RESYNC_NO_PROGRESS_LIMIT:
+                            self._resync_unhealable_until[instrument_id] = (
+                                time.time() + _RESYNC_UNHEALABLE_COOLDOWN_SEC
+                            )
+                            try:
+                                from app.obs import event
+                                event(
+                                    "sentinel.tape_unhealable",
+                                    level="ERROR",
+                                    ok=False,
+                                    workflow="sentinel",
+                                    symbol=symbol,
+                                    instrument_id=instrument_id,
+                                    no_progress_count=n,
+                                    trailing_gap_before=trail_before,
+                                    trailing_gap_after=trail_after,
+                                    sync_ok=bool(ok),
+                                    message=(
+                                        "silence resync made no tape progress — "
+                                        "widening cool (entitlement/charts?)"
+                                    ),
+                                )
+                            except Exception:
+                                pass
+                            log.error(
+                                "Sentinel tape unhealable for %s after %d no-progress "
+                                "resyncs (ok=%s trail %s→%s)",
+                                instrument_id, n, ok, trail_before, trail_after,
+                            )
                 log.warning(
-                    "Sentinel gap resync for %s finished ok=%s", instrument_id, ok,
+                    "Sentinel gap resync for %s finished ok=%s trail=%s→%s progressed=%s",
+                    instrument_id, ok, trail_before, trail_after, progressed,
                 )
+                if not ok:
+                    try:
+                        from app.obs import event
+                        event(
+                            "sentinel.resync_failed",
+                            level="ERROR",
+                            ok=False,
+                            workflow="sentinel",
+                            symbol=symbol,
+                            instrument_id=instrument_id,
+                            message="forced sync returned False or empty charts",
+                        )
+                    except Exception:
+                        pass
             except Exception:
                 log.exception("Sentinel gap resync failed for %s", instrument_id)
+                try:
+                    from app.obs import event
+                    event(
+                        "sentinel.resync_failed",
+                        level="ERROR",
+                        ok=False,
+                        workflow="sentinel",
+                        symbol=symbol,
+                        instrument_id=instrument_id,
+                        message="forced sync raised",
+                    )
+                except Exception:
+                    pass
 
         threading.Thread(
             target=_run, name=f"sentinel-gap-resync-{symbol}", daemon=True,

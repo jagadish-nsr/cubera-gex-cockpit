@@ -92,6 +92,18 @@ def write_beat(*, role: str | None = None, detail: dict[str, Any] | None = None)
         write_chain_owner_lease()
     except Exception:  # noqa: BLE001 - the heartbeat must not fail on the lease
         pass
+    # Connected-but-silent WS + post-FEED_DOWN FUT charts heal. Never fail the beat.
+    # Separate try blocks so a watchdog raise cannot skip tape heal (Bugbot).
+    try:
+        from app.ws_spot_feed import reconnect_if_silent
+        reconnect_if_silent()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from app.ws_spot_feed import maybe_heal_tapes_after_feed_recovery
+        maybe_heal_tapes_after_feed_recovery()
+    except Exception:  # noqa: BLE001
+        pass
     return path
 
 

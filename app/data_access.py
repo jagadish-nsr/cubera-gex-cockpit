@@ -618,6 +618,13 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
                     return _mark_book_pristine(owned)
             else:
                 cb.record_failure(str(exc))
+                # Sticky no-expiries: force_live entitlement probe on a long cool
+                # (14-Dec). HALF_OPEN thrash is not recovery.
+                try:
+                    from app.entitlement_heal import maybe_reprobe_expiries
+                    maybe_reprobe_expiries(idx.symbol, str(exc))
+                except Exception:
+                    pass
             deg_data, is_deg, stale_sec, reason = lkgs.get_degraded_snapshot(
                 idx.symbol,
                 reason=f"Live feed error: {exc}",
