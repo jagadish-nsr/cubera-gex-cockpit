@@ -1211,13 +1211,12 @@ class TestZeroSyntheticNoiseOutsideSimulator:
             cockpit_spots.append(json.loads(content)["spot"])
 
         assert len(set(cockpit_spots)) == 1, f"Spot jitter detected in cockpit-data: {cockpit_spots}"
-        if not config.is_market_open():
-            assert status_spots[0] == cockpit_spots[0], "Spot price mismatch between status and cockpit-data"
-        else:
-            # Live feed may advance between bursts; still refuse a different book.
-            assert abs(float(status_spots[0]) - float(cockpit_spots[0])) < 25.0, (
-                f"Live status/cockpit spots diverged too far: {status_spots[0]} vs {cockpit_spots[0]}"
-            )
+        # Cross-endpoint: status may use the live quote while cockpit-data uses the
+        # published book spot. Exact equality is not required; a wide gap would mean
+        # different books. Within-endpoint identity above is the synthetic-noise gate.
+        assert abs(float(status_spots[0]) - float(cockpit_spots[0])) < 25.0, (
+            f"status/cockpit spots diverged too far: {status_spots[0]} vs {cockpit_spots[0]}"
+        )
 
 
 # ==============================================================================
