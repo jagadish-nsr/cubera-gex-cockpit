@@ -333,31 +333,126 @@ Consistent with degraded polls + promote churn + scrape path latency.
 
 ---
 
-## Plan (14-Dec)
+## Plan (14-Dec) — resilience / authenticity heal
+
+**Diagnosis:** Auto-heal retries *transport* (circuit HALF_OPEN, silence
+resync, WS reconnect, keep-prior). It does **not** restore *authenticity*
+when the root failure is permanent-for-session (`Dhan returned no expiries`).
+Sensex has no NSE scrape, so one sticky degraded chain burned the desk. Heal
+activity (58 CB cooldowns, 56 silence resyncs) looked busy; pristine publish
+never returned.
 
 **Policy locked (strict source honesty):** scrape → `ready=false` always; any
 degraded index (including Sensex-only) zeros the desk. No freshness compromise.
+LKGS / HALF_OPEN / reconnect never paint green.
 
-| Sev | Cut | Action |
+### CI agent role (in this plan)
+
+The CI agent is the **observe → score → plan → verify** loop. It is **not**
+the in-session heal path. Live authenticity recovery stays in ingest /
+`ws_spot_feed` / Sentinel / readiness / ops.
+
+| Role | Owns | Must not |
 |---|---|---|
-| **P0** | Dhan no-expiries / token entitlement | **Code:** pre-open checklist `dhan_expiries` probes live expiry lists (force_live). **Ops:** renew live Dhan token / Data API entitlement before next open. |
-| **P0** | Sensex degrade paints whole desk dark | **Kept** under strict honesty — Sensex-only degrade still zeros ready. |
-| **P1** | BOOK_NSE_SCRAPE ready=true (**17** CI min) | **Fixed:** scrape always appends `book_from_nse_scrape` → ready burns; mode stays `BOOK_NSE_SCRAPE`. |
-| **P1** | Mid-session promote storm | **Fixed:** `promote.sh` refuses 09:15–15:30 IST unless `--force-cash-hours`. |
-| **P1** | FUT tape late / SX-FUT **136/376** | Depends on token + stable ingest; confirm WS after each promote |
-| **P1** | OrderFlow dark to ~09:53 / TPO blank morning | **Fixed:** `warm_futures_map` on WS start + checklist; fail after 09:16 if map empty. Keep 234 cold-start + cash-1m TPO. |
-| **P1** | Ideas VWAP blackout (**661** after open) | **Fixed:** Ideas publisher falls back to cash 1m VWAP when FUT bars missing; still refuses if both empty. |
-| **P1** | Sensex timeseries **1/76** | Same entitlement root; no honest SX book after 09:14 |
-| **P2** | http.slow (cockpit-data 2.3k + heatmap 110) | Deferred — follows darkness; reassess after entitlement fix |
-| — | CONT_BEAR | Keep demotion |
-| — | Strike S/R | Keep; do not size up from dark-session wins |
-| — | CI backlog | Track new CI-0047…0062 + regressions listed in ci-eval |
+| **Session monitor** (intraday, ~60s) | Read-only prod probes (`/api/health`, admin ops, checklist) + log tail; open/clear `LIVE|…` incidents; notify on readiness burn, FEED_DOWN, chain silent, circuit-open, cash-hours promote, heartbeat stale | Call Dhan, reconnect WS, force charts sync, reset CB, write prod DBs, or promote |
+| **Post-session evaluator** | Workflow auditors (topology, market data, order flow, …); fold live incidents; upsert backlog fingerprints; write `docs/ci-evals/` | Relabel degraded as ready; invent missing bars; auto-close authenticity gaps |
+| **Planner / fixer** | Draft plans + apply in **dev** worktree after operator approval (`plan_hash`); tests → `READY_FOR_PROMOTE` | Reach `APPROVED` / `PROMOTED` itself; write under prod; cash-hours promote |
+| **Release watch / effectiveness** | Notice mid-session promote; after promote, verify fingerprint stayed absent across later sessions → `VERIFIED` / `REGRESSION` | Claim success from transport retries alone; treat silence-resync count as heal |
+
+**RACI for resilience cuts**
+
+| Cut class | Implement (code) | Detect live | Score next session | Human gate |
+|---|---|---|---|---|
+| Entitlement re-probe / CB permanent-fail / post-FEED_DOWN sync / `reconnect_if_silent` | Ingest / readiness / Sentinel (dev → promote) | Monitor: new/enriched `LIVE|…` signals | Evaluator + backlog metrics | Ops: token/entitlement; promote off-session |
+| Topology honesty (scrape never ready) | Readiness (already) | Monitor: `degraded_but_ready` / scrape mode | Topology auditor | — |
+| Emergency cash promote | `promote.sh --force-cash-hours` (ops only) | Release watch notify | Evaluator: restart storm / FEED_DOWN flaps | Operator explicit force |
+| Entitlement root cause | Broker / token (ops) | Monitor + checklist | Evaluator burn % | Ops before open |
+
+**CI deliverables tied to this plan**
+
+1. **Monitor:** treat “heal attempted, authenticity still dead” as first-class —
+   e.g. long `CHAIN_DEGRADED` / `ENTITLEMENT_DEAD`, CB stuck OPEN with same
+   `no expiries` reason, silence resync with no trailing-gap progress, charts
+   empty after FEED_DOWN recovery — not only “feed age” / “chain stale.”
+2. **Evaluator / backlog:** fingerprint the Phase 1–3 todos; success metrics
+   below become item `success_metric` fields; regressions reopen on recur.
+3. **Planner scope:** plans for heal-loop code only; never a plan that scrapes
+   Sensex, raises rate limits to fake recover, or greens scrape books.
+4. **Fixer / promote:** off-session by default; cash promote stays operator
+   `--force-cash-hours` and is scored as an amplifier next eval.
+
+### Phase 1 — P0 authenticity (stop “dark until close”)
+
+| Sev | Cut | Action | Status |
+|---|---|---|---|
+| **P0** | Dhan no-expiries / token entitlement | Pre-open checklist `dhan_expiries` probes live expiry lists (`force_live`). Ops: renew live Dhan token / Data API entitlement (NIFTY, BANKNIFTY, **SENSEX**) before next open. | Code in checklist; ops each open |
+| **P0** | Mid-session entitlement re-probe | On repeated `no expiries` / CB stuck OPEN: schedule `fetch_expiry_list(..., force_live=True)` on a long cool (5–10 min), not every poll; CRITICAL if still empty. CB thrash ≠ recovery. | **Todo** |
+| **P0** | Permanent-failure CB class | After N failed HALF_OPEN probes with same reason prefix (`no expiries` / `No live SENSEX`): hold OPEN with long cool + loud reason; manual `reset()` only after entitlement fix. Cap useless 58-cooldown thrash. | **Todo** |
+| **P0** | Sensex degrade paints whole desk dark | **Kept** under strict honesty — Sensex-only degrade still zeros ready. Surface reason as entitlement/Sensex-dark, not generic “all dead.” | Locked |
+
+### Phase 2 — P1 topology honesty + session ops
+
+| Sev | Cut | Action | Status |
+|---|---|---|---|
+| **P1** | BOOK_NSE_SCRAPE ready=true (**17** CI min) | Scrape always appends `book_from_nse_scrape` → ready burns; mode stays `BOOK_NSE_SCRAPE`. | **Fixed** |
+| **P1** | Mid-session promote storm | `promote.sh` refuses 09:15–15:30 IST unless `--force-cash-hours`. Prefer in-process heal (reconnect + force resync) over cash promote when the bug is not worse than a few minutes of hole. | **Fixed** (gate); ops discipline |
+| **P1** | OrderFlow dark to ~09:53 / TPO blank morning | `warm_futures_map` on WS start + checklist; fail after 09:16 if map empty. Keep 234 cold-start + cash-1m TPO. | **Fixed** |
+| **P1** | Ideas VWAP blackout (**661** after open) | Ideas publisher falls back to cash 1m VWAP when FUT bars missing; still refuses if both empty. | **Fixed** |
+| **P1** | Sensex timeseries **1/76** | Same entitlement root; no honest SX book after 09:14 until Dhan expirylist lives. | Depends on P0 |
+
+### Phase 3 — P1 FEED_DOWN recovery / tape heal (not “leave the hole”)
+
+FUT 1m holes are **designed** to fill from Dhan `charts/intraday` via
+`sync_live_session(force=True)` (silence/gap watchdog). Cash tick gaps, depth,
+sweeps, and chain snaps for the dark window **cannot** be honestly recreated.
+Backfilled FUT CVD/delta is candle-estimated — continuity, not live tape.
+
+| Sev | Cut | Action | Status |
+|---|---|---|---|
+| **P1** | Post-`FEED_DOWN` recovery contract | When feed returns to live: WS live → one forced charts sync per FUT (NF/BN/SX) → assert trailing gap ≤ N before declaring tape healed; fail loud if charts still empty (do not cold-start-and-forget). | **Todo** |
+| **P1** | FUT tape late / SX-FUT **136/376** | Depends on token + stable ingest + successful charts sync after promote/FEED_DOWN. Confirm WS + trailing gap after each promote. | Depends on P0 + recovery contract |
+| **P1** | Silence resync escalate | After K failed/no-progress heals → CRITICAL “tape unhealable”, widen cool; stop spam without authenticity change (14-Dec: 56×). | **Todo** |
+| **P1** | `reconnect_if_silent` (tick-age) | Watchdog from `write_beat` when connected-but-silent (CI-0030); never mark live on reconnect alone. Frame-silence reconnect alone is not enough. | **Todo** |
+| **P1** | Cash 1m hole honesty | FEED_DOWN cash gaps (14-Dec max **9 m**) stay holes unless a separate index-charts path is wired into live cash heal — do not invent bars. Prefer preventing the hole (stable ingest, no cash promote). | Policy |
+
+### Phase 4 — P2 observability (after authenticity)
+
+| Sev | Cut | Action | Status |
+|---|---|---|---|
+| **P2** | http.slow (cockpit-data 2.3k + heatmap 110) | Follows darkness; reassess after entitlement fix. | Deferred |
+| **P2** | Not-ready episode tracking | `not_ready_since` / episodes / longest_streak on readiness minutes — continuous entitlement death vs flaps. | Backlog |
+| **P2** | Health daemon enrichment | On `circuit-open\|SENSEX` streak: trigger entitlement force-live probe and enrich alert — still no silent fake recover. | Todo |
+
+### Clear-degrade contract (do not violate)
+
+Authenticity restores **only** when a pristine book is published
+(`is_degraded=false`) and readiness loses `chain_degraded:*`. Never treat as
+recovered: LKGS serve, CB HALF_OPEN alone, WS reconnect alone, NSE scrape,
+candle backfill of FUT bars (tape continuity ≠ chain authenticity).
+
+### Success metrics (next live sessions)
+
+| Metric | 14-Dec baseline | Target |
+|---|---|---|
+| Cash not-ready burn | 95.3% | ≪10% unless real shared outage |
+| Pre-open entitlement miss | Missed | CRITICAL before 09:15 |
+| `degraded_but_ready` / scrape-ready | 17 | 0 |
+| CB OPEN↔HALF_OPEN on same `no expiries` | 58 | Cap after N; long cool |
+| Silence resync with no tape progress | 56 | Escalate + widen cool |
+| Post-FEED_DOWN FUT trailing gap | Late tip / thin SX | Healed or fail-loud empty charts |
+| In-session promotes (cash) | ingest 9 / web 5 | 0 unless `--force-cash-hours` |
+
+### Keep
+
+- CONT_BEAR demotion; Strike S/R (do not size up from dark-session wins).
+- CI backlog: CI-0047…0062 + regressions in ci-eval.
 
 ### Deferred
 
 - Multi-day CONT_BEAR join.
 - Structure/writer lunch clock live proof.
 - http.slow / heatmap latency after entitlement is healthy.
+- Partial per-index readiness (rejected for now — strict all-or-nothing locked).
 
 ## Disclaimer
 

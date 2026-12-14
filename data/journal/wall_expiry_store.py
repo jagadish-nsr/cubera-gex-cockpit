@@ -160,16 +160,21 @@ def load_expiry_history(
     symbol: str,
     expiry: str,
     *,
-    limit: int = 500,
+    limit: int = 2000,
 ) -> list[dict[str, Any]]:
+    """Newest ``limit`` snapshots for the expiry, returned oldest → newest."""
     ensure_schema()
     with _conn() as conn:
+        # Take the latest N, then re-order ascending for dwell/spark walks.
         rows = conn.execute(
             """
-            SELECT * FROM wall_expiry_snapshots
-            WHERE symbol=? AND expiry=?
+            SELECT * FROM (
+                SELECT * FROM wall_expiry_snapshots
+                WHERE symbol=? AND expiry=?
+                ORDER BY timestamp_utc DESC
+                LIMIT ?
+            ) newest
             ORDER BY timestamp_utc ASC
-            LIMIT ?
             """,
             (symbol.upper(), str(expiry), int(limit)),
         ).fetchall()
