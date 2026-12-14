@@ -90,43 +90,6 @@ def test_overlay_preserves_chain_spot_when_quote_moves(monkeypatch):
     assert out2.levels.spot == pytest.approx(24680.0)
 
 
-def test_external_fresh_ingest_snapshot_is_quote_not_held(monkeypatch):
-    """Prod EXTERNAL serve: fresh ws-tick SQLite LTP must paint as live, not held."""
-    from datetime import datetime, timezone, timedelta
-    from web_server import _ingest_snapshot_quote_fresh
-
-    now = datetime.now(timezone.utc)
-    fresh = {
-        "spot": 25100.0,
-        "source": "ws-tick",
-        "updated_at": now.isoformat(),
-        "as_of": now.isoformat(),
-    }
-    stale = {
-        "spot": 25100.0,
-        "source": "disk-bootstrap",
-        "updated_at": (now - timedelta(minutes=10)).isoformat(),
-        "as_of": (now - timedelta(minutes=10)).isoformat(),
-    }
-    assert _ingest_snapshot_quote_fresh(fresh) is True
-    assert _ingest_snapshot_quote_fresh(stale) is False
-
-    dash = _dash(levels=_levels(spot=25000.0), chain_spot=None, spot_source=None)
-    monkeypatch.setattr("app.spot_ticker.latest", lambda sym: None)
-    monkeypatch.setattr("config.is_market_open", lambda: True)
-    monkeypatch.setattr("config.is_spot_ingest_open", lambda: True)
-    monkeypatch.setattr("data.market_snapshot.get_snapshot", lambda sym: fresh)
-    monkeypatch.setattr("app.spot_ticker.latest_quote", lambda sym: None)
-    out = _overlay_live_spot(dash, "NIFTY")
-    assert out.levels.spot == pytest.approx(25100.0)
-    assert out.spot_source == "quote"
-    assert out.chain_spot == pytest.approx(25000.0)
-
-    monkeypatch.setattr("data.market_snapshot.get_snapshot", lambda sym: stale)
-    out_stale = _overlay_live_spot(dash, "NIFTY")
-    assert out_stale.spot_source == "snapshot"
-
-
 def test_day_ohlc_does_not_mix_quote_and_snapshot_fields():
     dash = _dash(day_ohlc={"open": 100.0, "high": 110.0, "low": 90.0, "close": 105.0, "ltp": 105.0})
     quote = {"spot": 200.0, "open": 190.0, "high": 210.0, "low": 180.0, "prev_close": 195.0}

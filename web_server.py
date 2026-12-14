@@ -1405,36 +1405,6 @@ def _overlay_sqlite_kpis(dash, sym: str):
     return dash
 
 
-def _ingest_snapshot_quote_fresh(snap: dict | None, *, max_age_s: float = 45.0) -> bool:
-    """True when EXTERNAL serve can treat the ingest SQLite LTP as a live quote.
-
-    Dual-process prod: serve has no in-memory WS store. Ingest persists WS ticks
-    to session_snapshots (source ``ws-tick``). A fresh row is the live quote path,
-    not a stale sealed close — so the UI must not paint it as ``held``.
-    """
-    if not snap:
-        return False
-    src = str(snap.get("source") or "").lower()
-    if src.startswith("ws"):
-        return True
-    try:
-        from data.market_snapshot import as_of_datetime
-        from datetime import datetime as _dt
-    except Exception:
-        return False
-    for key in ("updated_at", "as_of"):
-        stamp = as_of_datetime(snap.get(key))
-        if stamp is None:
-            continue
-        try:
-            age = (_dt.now(stamp.tzinfo) - stamp).total_seconds()
-        except Exception:
-            continue
-        if age == age and 0.0 <= float(age) <= float(max_age_s):
-            return True
-    return False
-
-
 def _overlay_live_spot(dash, sym: str):
     """Stamp live index/futures prints onto a published GEX snapshot. No network.
 
@@ -1466,10 +1436,7 @@ def _overlay_live_spot(dash, sym: str):
                 snap_ltp = snap.get("spot")
                 if snap_ltp is not None and float(snap_ltp) > 0:
                     ohlc = {"ltp": float(snap_ltp)}
-                    # Fresh ingest WS persistence is the live quote on EXTERNAL serve.
-                    overlay_src = (
-                        "quote" if _ingest_snapshot_quote_fresh(snap) else "snapshot"
-                    )
+                    overlay_src = "snapshot"
         except Exception:
             ohlc = None
     if not ohlc:
@@ -2858,17 +2825,10 @@ async def get_status(symbol: Optional[str] = None, window: Optional[str] = None)
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     win = window or _ACTIVE_STATE["window"]
     idx = config.get_index(sym)
-    from app.spot_ticker import latest_quote, get_instant_quote
+    from app.spot_ticker import latest_quote
     from app.live_fetcher import latest as chain_latest
 
     q = latest_quote(sym) or {}
-    # EXTERNAL serve: in-memory quote store is empty — compile from ingest SQLite
-    # the same way get_instant_quote does, so Spot Live Quote is not stuck on chain.
-    if not q.get("spot") and (config.is_market_open() or config.is_spot_ingest_open()):
-        try:
-            q = get_instant_quote(sym) or q
-        except Exception:
-            pass
     pub = chain_latest(sym, win) or {}
     # Clone before any attribute read — never share the published store object.
     dash = _clone_dash_for_read(pub.get("data")) if pub.get("data") is not None else None
@@ -11826,7 +11786,6 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 last_send = 0.0
 
             is_live = config.is_market_open()
-            spot_ingest = bool(config.is_spot_ingest_open())
 
             from app.spot_ticker import latest_quote
             from app.live_fetcher import latest as chain_latest
@@ -11837,14 +11796,10 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
             lv = getattr(dash, "levels", None) if dash is not None else None
 
             snap = None
-            # EXTERNAL serve: quote memory is empty while the published book still
-            # has levels — still load ingest SQLite LTP so the header is not held.
-            need_snap = (quote is None) and (is_live or spot_ingest or lv is None)
-            if need_snap:
+            if lv is None:
                 now_mono = time.monotonic()
                 cached_snap = snap_cache.get(sym)
-                cache_ttl = 1.0 if (is_live or spot_ingest) else 5.0
-                if cached_snap is not None and (now_mono - cached_snap[0]) < cache_ttl:
+                if cached_snap is not None and (now_mono - cached_snap[0]) < 5.0:
                     snap = cached_snap[1]
                 else:
                     from data.market_snapshot import get_snapshot
@@ -11877,12 +11832,6 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
             except (TypeError, ValueError):
                 spot_held_s = 0.0
             quote_live = quote_px is not None
-            ingest_quote_live = (
-                (not quote_live)
-                and snap_px is not None
-                and (is_live or spot_ingest)
-                and _ingest_snapshot_quote_fresh(snap)
-            )
             if quote_live:
                 spot = float(quote_px)
                 spot_source = "quote"
@@ -11895,17 +11844,6 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 real_vix = {"last": vix_last, "change": None, "pct_change": vix_pct}
                 # Chain-held flag still rides along so the client can de-weight geometry.
                 spot_stale = bool(getattr(dash, "spot_stale", False)) if dash is not None else False
-            elif ingest_quote_live:
-                # Ingest-persisted WS tick — live quote path on EXTERNAL serve.
-                spot = float(snap_px)
-                spot_source = "quote"
-                spot_stale = False
-                fut = _ws_px(getattr(lv, "future_price", None) if lv is not None else None)
-                real_vix = {
-                    "last": _ws_px((snap or {}).get("vix")) or _ws_px(chain_vix),
-                    "change": None,
-                    "pct_change": None,
-                }
             elif levels_px is not None:
                 # No quote: this is the published book print, not a live LTP.
                 spot = float(levels_px)
@@ -11942,7 +11880,7 @@ async def websocket_telemetry(websocket: WebSocket, symbol: Optional[str] = None
                 # Wall-cross edges require a live quote lane. Chain-held prints must
                 # never fire call/put wall toasts during a quote gap.
                 wall_event = None
-                if (quote_live or ingest_quote_live) and not spot_stale:
+                if quote_live and not spot_stale:
                     prev_spot = client_prev_spot.get(sym)
                     if prev_spot is not None:
                         if cw and prev_spot < cw <= spot:
