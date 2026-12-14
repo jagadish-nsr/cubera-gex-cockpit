@@ -95,6 +95,11 @@
     fpPayload: null,
     fpHover: null,
     lastLiquidation: null,
+    shmMode: "expiry",
+    shmMetric: "net_gex",
+    shmPayload: null,
+    shmHover: null,
+    shmRenderMeta: null,
     sentinelChart: null,
     candlestickSeries: null,
     cvdSeries: null,
@@ -3520,6 +3525,9 @@
     if (typeof drawFootprint5m === "function" && state.fpPayload) {
       try { drawFootprint5m(); } catch (e) { }
     }
+    if (typeof drawStrikeHeatmap === "function" && state.shmPayload) {
+      try { drawStrikeHeatmap(); } catch (e) { }
+    }
 
     // If TradingView widget is rendered, re-render it with matching theme
     if (cockpitChartState && cockpitChartState.engine === "tradingview") {
@@ -5859,6 +5867,420 @@
     }
   }
 
+  // ── 2D Strike Heatmap (Strike × Expiry | Strike × Time) ──────────────────
+  let _shmReqSeq = 0;
+  let _shmAbortCtrl = null;
+
+  function _shmResetReadout() {
+    const ro = document.getElementById("shm-hover-readout");
+    if (ro) ro.textContent = "Hover a cell to inspect strike, GEX, OI & IV";
+  }
+
+  function _shmFmtCompact(val, unit, signed = true) {
+    if (val == null || !Number.isFinite(Number(val))) return "—";
+    const n = Number(val);
+    if (unit === "pct") return `${n.toFixed(1)}%`;
+    if (Math.abs(n) < 1e-9) return "0";
+    const sign = signed ? (n > 0 ? "+" : "−") : "";
+    const abs = Math.abs(n);
+    if (unit === "lots") {
+      const lotSign = signed ? (n > 0 ? "+" : "-") : "";
+      if (abs >= 1e5) return `${lotSign}${(abs / 1e5).toFixed(1)}L`;
+      if (abs >= 1e3) return `${lotSign}${(abs / 1e3).toFixed(1)}k`;
+      return `${lotSign}${Math.round(abs)}`;
+    }
+    if (abs >= 1e7) return `${sign}${(abs / 1e7).toFixed(1)}Cr`;
+    if (abs >= 1e5) return `${sign}${(abs / 1e5).toFixed(1)}L`;
+    if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(1)}k`;
+    return `${sign}${Math.round(abs)}`;
+  }
+
+  function _shmCellColor(val, minV, maxV, metric, isLight) {
+    if (val == null || !Number.isFinite(Number(val))) {
+      return isLight ? "rgba(148,163,184,0.08)" : "rgba(30,41,59,0.35)";
+    }
+    const n = Number(val);
+    const posRgb = isLight ? [22, 163, 74] : [34, 197, 94];
+    const negRgb = isLight ? [220, 38, 38] : [239, 68, 68];
+    const grossRgb = isLight ? [124, 58, 237] : [168, 85, 247];
+    const ivRgb = isLight ? [217, 119, 6] : [245, 158, 11];
+    const diverging = metric === "net_gex" || metric === "net_dex" || metric === "net_oi" || metric === "net_doi";
+    if (diverging) {
+      const absMax = Math.max(1e-6, Math.abs(minV || 0), Math.abs(maxV || 0));
+      const norm = Math.max(-1, Math.min(1, n / absMax));
+      const alpha = 0.08 + 0.78 * Math.pow(Math.abs(norm), 0.76);
+      const rgb = norm >= 0 ? posRgb : negRgb;
+      return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(2)})`;
+    }
+    const span = (maxV || 0) - (minV || 0);
+    const norm = span > 1e-6 ? Math.max(0, Math.min(1, (n - (minV || 0)) / span)) : (n > 0 ? 0.65 : 0);
+    const alpha = 0.12 + 0.78 * Math.pow(norm, 0.85);
+    const rgb = metric === "iv" ? ivRgb : grossRgb;
+    return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(2)})`;
+  }
+
+  function _bindStrikeHeatmapControls() {
+    const modeTabs = document.getElementById("shm-mode-tabs");
+    if (modeTabs && !modeTabs.dataset.bound) {
+      modeTabs.dataset.bound = "1";
+      modeTabs.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-shm-mode]");
+        if (!btn) return;
+        const nextMode = btn.getAttribute("data-shm-mode") || "expiry";
+        if (nextMode === state.shmMode) return;
+        state.shmMode = nextMode;
+        state.shmHover = null;
+        _shmResetReadout();
+        modeTabs.querySelectorAll("[data-shm-mode]").forEach((b) => {
+          const on = b.getAttribute("data-shm-mode") === nextMode;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-selected", on ? "true" : "false");
+        });
+        const badge = document.getElementById("shm-mode-badge");
+        if (badge) badge.textContent = nextMode === "time" ? "Strike × Time" : "Strike × Expiry";
+        refreshStrikeHeatmap(state.symbol);
+      });
+    }
+    const metSel = document.getElementById("shm-metric-select");
+    if (metSel && !metSel.dataset.bound) {
+      metSel.dataset.bound = "1";
+      metSel.addEventListener("change", () => {
+        state.shmMetric = metSel.value || "net_gex";
+        state.shmHover = null;
+        _shmResetReadout();
+        refreshStrikeHeatmap(state.symbol);
+      });
+    }
+    const canvas = document.getElementById("strike-heatmap-canvas");
+    if (canvas && !canvas.dataset.bound) {
+      canvas.dataset.bound = "1";
+      canvas.addEventListener("mousemove", (ev) => {
+        const meta = state.shmRenderMeta;
+        const p = state.shmPayload;
+        if (!meta || !p || !Array.isArray(p.strikes) || !p.strikes.length || !Array.isArray(p.x_labels) || !p.x_labels.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = ev.clientX - rect.left;
+        const y = ev.clientY - rect.top;
+        if (x < meta.padL || x > meta.padL + meta.plotW || y < meta.padT || y > meta.padT + meta.plotH) {
+          if (state.shmHover) { state.shmHover = null; drawStrikeHeatmap(); }
+          return;
+        }
+        const c = Math.max(0, Math.min(p.x_labels.length - 1, Math.floor((x - meta.padL) / meta.colW)));
+        const r = Math.max(0, Math.min(p.strikes.length - 1, Math.floor((y - meta.padT) / meta.rowH)));
+        state.shmHover = { r, c };
+        const cell = (p.cells && p.cells[r] && p.cells[r][c]) || {};
+        const stk = p.strikes[r];
+        const xLbl = p.x_labels[c];
+        const ro = document.getElementById("shm-hover-readout");
+        if (ro) {
+          const gexTxt = cell.net_gex == null ? "—" : _shmFmtCompact(cell.net_gex, "inr", true);
+          const cOi = cell.call_oi == null ? "—" : Number(cell.call_oi).toLocaleString("en-IN");
+          const pOi = cell.put_oi == null ? "—" : Number(cell.put_oi).toLocaleString("en-IN");
+          const ivTxt = cell.iv == null ? "—" : `${Number(cell.iv).toFixed(1)}%`;
+          const doiTxt = (cell.call_doi == null && cell.put_doi == null)
+            ? ""
+            : ` · ΔOI ${cell.call_doi == null ? "—" : Number(cell.call_doi).toLocaleString("en-IN")}/${cell.put_doi == null ? "—" : Number(cell.put_doi).toLocaleString("en-IN")}`;
+          ro.textContent = `K ${Number(stk).toLocaleString("en-IN")} · ${xLbl} · Bal ${gexTxt} · OI C ${cOi} / P ${pOi}${doiTxt} · IV ${ivTxt}`;
+        }
+        drawStrikeHeatmap();
+      });
+      canvas.addEventListener("mouseleave", () => {
+        state.shmHover = null;
+        _shmResetReadout();
+        drawStrikeHeatmap();
+      });
+    }
+    if (!window._shmResizeBound) {
+      window._shmResizeBound = true;
+      window.addEventListener("resize", () => {
+        if (state.shmPayload) drawStrikeHeatmap();
+      });
+    }
+  }
+
+  function drawStrikeHeatmap() {
+    const canvas = document.getElementById("strike-heatmap-canvas");
+    if (!canvas) return;
+    const parentW = canvas.parentElement ? canvas.parentElement.clientWidth : 0;
+    if (!parentW) return;
+
+    const p = state.shmPayload || {};
+    const pal = _obTheme();
+    const isLight = (document.documentElement.getAttribute("data-theme") === "light") ||
+      (document.body && document.body.classList.contains("theme-light"));
+
+    const spotPill = document.getElementById("shm-spot-pill");
+    if (spotPill) {
+      const sp = Number(p.spot || 0);
+      const bookSp = Number(p.book_spot || p.chain_spot || sp || 0);
+      const fl = p.walls && p.walls.flip != null ? Number(p.walls.flip) : null;
+      const bookSuffix = (sp > 0 && bookSp > 0 && Math.abs(sp - bookSp) >= 5)
+        ? ` (Book ₹${Math.round(bookSp).toLocaleString("en-IN")})`
+        : "";
+      spotPill.textContent = sp > 0
+        ? `Spot ₹${sp.toLocaleString("en-IN")}${bookSuffix}${fl ? ` · Flip ₹${Math.round(fl).toLocaleString("en-IN")}` : ""}`
+        : "Spot —";
+    }
+    const statusPill = document.getElementById("shm-status-pill");
+    if (statusPill) {
+      const stale = Boolean(p.oi_stale || p.is_degraded || p.fetch_error);
+      const asOf = p.oi_as_of_ist ? String(p.oi_as_of_ist) : "";
+      statusPill.hidden = !(stale || asOf);
+      if (stale) {
+        statusPill.textContent = p.fetch_error
+          ? "Stale cache"
+          : `${p.is_degraded ? "Degraded book" : "Stale OI"}${asOf ? ` · ${asOf}` : ""}`;
+        statusPill.className = "structural-map-meta-pill is-outside";
+      } else if (asOf) {
+        statusPill.textContent = `OI ${asOf}`;
+        statusPill.className = "structural-map-meta-pill";
+      }
+    }
+    const noteEl = document.getElementById("shm-note");
+    if (noteEl) {
+      const baseNote = p.note || p.error || (
+        p.mode === "time"
+          ? "Intraday per-strike snapshots under short_call_short_put. Line = book spot."
+          : "Per-(strike, expiry) exposure under short_call_short_put. Dashed line = book spot."
+      );
+      noteEl.textContent = (p.oi_as_of_ist && !baseNote.includes(p.oi_as_of_ist))
+        ? `${baseNote} · As of ${p.oi_as_of_ist}`
+        : baseNote;
+    }
+
+    const met = p.metric || state.shmMetric || "net_gex";
+    const meta = p.metric_meta || {};
+    const isSeq = meta.scale ? (meta.scale === "sequential") : (met === "gross_gex" || met === "iv");
+    const legLo = document.getElementById("shm-leg-lo");
+    const legHi = document.getElementById("shm-leg-hi");
+    const legGrad = document.getElementById("shm-leg-grad");
+    if (legLo) legLo.textContent = meta.lo_label || (met === "iv" ? "Low IV" : (met === "gross_gex" ? "Low |GEX|" : "Low"));
+    if (legHi) legHi.textContent = meta.hi_label || (met === "iv" ? "High IV" : (met === "gross_gex" ? "Peak |GEX|" : "High"));
+    if (legGrad) {
+      const cRgb = (isLight ? [22, 163, 74] : [34, 197, 94]).join(",");
+      const pRgb = (isLight ? [220, 38, 38] : [239, 68, 68]).join(",");
+      const gRgb = (isLight ? [124, 58, 237] : [168, 85, 247]).join(",");
+      const iRgb = (isLight ? [217, 119, 6] : [245, 158, 11]).join(",");
+      if (isSeq) {
+        const sRgb = met === "iv" ? iRgb : gRgb;
+        legGrad.style.background = `linear-gradient(90deg, rgba(${sRgb},0.12), rgba(${sRgb},0.90))`;
+      } else {
+        legGrad.style.background = `linear-gradient(90deg, rgba(${pRgb},0.86), transparent, rgba(${cRgb},0.86))`;
+      }
+    }
+
+    const strikes = Array.isArray(p.strikes) ? p.strikes : [];
+    const xLabels = Array.isArray(p.x_labels) ? p.x_labels : [];
+    const cells = Array.isArray(p.cells) ? p.cells : [];
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = Math.max(320, parentW);
+    const cssH = strikes.length ? Math.max(260, Math.min(390, strikes.length * 20 + 44)) : 240;
+    canvas.width = Math.floor(cssW * dpr);
+    canvas.height = Math.floor(cssH * dpr);
+    canvas.style.width = "100%";
+    canvas.style.height = `${cssH}px`;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    if (!strikes.length || !xLabels.length) {
+      state.shmRenderMeta = null;
+      ctx.fillStyle = pal.mute;
+      ctx.font = "600 12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(p.note || p.error || "No strike heatmap data available yet.", cssW / 2, cssH / 2);
+      return;
+    }
+
+    const padL = 72;
+    const padR = 110;
+    const padT = 12;
+    const padB = 26;
+    const plotW = Math.max(120, cssW - padL - padR);
+    const plotH = Math.max(100, cssH - padT - padB);
+    const rowH = plotH / strikes.length;
+    const colW = plotW / xLabels.length;
+    const minV = Number(p.min_val || 0);
+    const maxV = Number(p.max_val || 0);
+    const unit = meta.unit || (met === "iv" ? "pct" : (met === "net_oi" || met === "net_doi" ? "lots" : "inr"));
+    const signedFmt = !isSeq;
+
+    for (let r = 0; r < strikes.length; r++) {
+      const y = padT + r * rowH;
+      const row = cells[r] || [];
+      for (let c = 0; c < xLabels.length; c++) {
+        const x = padL + c * colW;
+        const cell = row[c] || {};
+        ctx.fillStyle = _shmCellColor(cell.v, minV, maxV, met, isLight);
+        ctx.fillRect(x + 0.5, y + 0.5, Math.max(1, colW - 1), Math.max(1, rowH - 1));
+        if (cell.v != null && colW >= 54 && rowH >= 17) {
+          ctx.fillStyle = pal.fg;
+          ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(_shmFmtCompact(cell.v, unit, signedFmt), x + colW / 2, y + rowH / 2);
+        }
+      }
+    }
+
+    const step = Number(p.strike_step || 50);
+    // Use book_spot/chain_spot for grid ATM row & dashed line so overlay never drifts from greeks.
+    const spot = Number(p.book_spot || p.chain_spot || p.spot || 0);
+    const walls = p.walls || {};
+    const closestRow = (lvl) => {
+      if (lvl == null || !Number.isFinite(Number(lvl))) return -1;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      strikes.forEach((s, idx) => {
+        const d = Math.abs(Number(s) - Number(lvl));
+        if (d < bestDist) { bestDist = d; bestIdx = idx; }
+      });
+      return bestDist <= step * 0.75 ? bestIdx : -1;
+    };
+    const cwRow = closestRow(walls.call_wall);
+    const pwRow = closestRow(walls.put_wall);
+    const magRow = closestRow(walls.magnet);
+    const flipRow = closestRow(walls.flip);
+    const atmRow = closestRow(spot);
+
+    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "middle";
+    for (let r = 0; r < strikes.length; r++) {
+      const stk = Number(strikes[r]);
+      const cy = padT + (r + 0.5) * rowH;
+      ctx.fillStyle = r === atmRow ? pal.primary : pal.mute;
+      ctx.textAlign = "right";
+      ctx.fillText(stk.toLocaleString("en-IN"), padL - 8, cy);
+
+      const tags = [];
+      if (r === cwRow) tags.push({ lbl: "CALL", color: pal.stop });
+      if (r === pwRow) tags.push({ lbl: "PUT", color: pal.go });
+      if (r === magRow) tags.push({ lbl: "MAG", color: "#a855f7" });
+      if (r === flipRow) tags.push({ lbl: "FLIP", color: pal.primary });
+      if (tags.length) {
+        let tx = padL + plotW + 8;
+        ctx.textAlign = "left";
+        ctx.font = "700 11px sans-serif";
+        tags.forEach((t, ti) => {
+          const text = ti < tags.length - 1 ? `${t.lbl}·` : t.lbl;
+          ctx.fillStyle = t.color;
+          ctx.fillText(text, tx, cy);
+          tx += ctx.measureText(text).width + 2;
+        });
+        ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      }
+    }
+
+    ctx.fillStyle = pal.mute;
+    ctx.font = "600 11px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    const lblStep = p.mode === "expiry" ? 1 : Math.max(1, Math.ceil(xLabels.length / (plotW < 420 ? 4 : 8)));
+    for (let c = 0; c < xLabels.length; c += lblStep) {
+      ctx.fillText(String(xLabels[c]), padL + (c + 0.5) * colW, padT + plotH + 6);
+    }
+
+    // Spot line / path overlay
+    const topStrike = Number(strikes[0]) + step / 2;
+    const botStrike = Number(strikes[strikes.length - 1]) - step / 2;
+    if (topStrike > botStrike) {
+      const yForSpot = (sp) => padT + ((topStrike - sp) / (topStrike - botStrike)) * plotH;
+      ctx.save();
+      ctx.strokeStyle = pal.primary;
+      ctx.lineWidth = 2;
+      if (p.mode === "time" && Array.isArray(p.spot_series) && p.spot_series.length > 1) {
+        ctx.beginPath();
+        let started = false;
+        p.spot_series.forEach((sp, c) => {
+          if (sp == null || Number(sp) <= 0) { started = false; return; }
+          const x = padL + (c + 0.5) * colW;
+          const y = Math.max(padT, Math.min(padT + plotH, yForSpot(Number(sp))));
+          if (!started) { ctx.moveTo(x, y); started = true; }
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      } else if (spot > 0) {
+        const sy = Math.max(padT, Math.min(padT + plotH, Math.round(yForSpot(spot)) + 0.5));
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(padL, sy);
+        ctx.lineTo(padL + plotW, sy);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (state.shmHover && state.shmHover.r >= 0 && state.shmHover.r < strikes.length && state.shmHover.c >= 0 && state.shmHover.c < xLabels.length) {
+      const hx = padL + state.shmHover.c * colW;
+      const hy = padT + state.shmHover.r * rowH;
+      ctx.strokeStyle = pal.fg;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(hx + 0.5, hy + 0.5, Math.max(1, colW - 1), Math.max(1, rowH - 1));
+    }
+
+    state.shmRenderMeta = { padL, padT, plotW, plotH, rowH, colW };
+  }
+
+  async function refreshStrikeHeatmap(symbol) {
+    _bindStrikeHeatmapControls();
+    const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
+    const mode = state.shmMode || "expiry";
+    const metric = state.shmMetric || "net_gex";
+    const win = state.window || "current_week";
+    const reqSeq = ++_shmReqSeq;
+    const prevKey = state.shmPayload && state.shmPayload.symbol ? `${state.shmPayload.symbol}:${state.shmPayload.mode}:${state.shmPayload.metric}` : "";
+    const curKey = `${sym}:${mode}:${metric}`;
+    if (prevKey !== curKey) {
+      state.shmHover = null;
+      _shmResetReadout();
+    }
+    if (_shmAbortCtrl) {
+      try { _shmAbortCtrl.abort(); } catch (e) { }
+    }
+    _shmAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    try {
+      const res = await fetch(
+        `/api/strike-heatmap?symbol=${encodeURIComponent(sym)}&mode=${encodeURIComponent(mode)}&metric=${encodeURIComponent(metric)}&window=${encodeURIComponent(win)}`,
+        _shmAbortCtrl ? { signal: _shmAbortCtrl.signal } : undefined
+      );
+      const data = await res.json().catch(() => ({}));
+      if (
+        reqSeq !== _shmReqSeq
+        || (state.symbol || "").toUpperCase() !== sym
+        || (state.shmMode || "expiry") !== mode
+        || (state.shmMetric || "net_gex") !== metric
+        || (state.window || "current_week") !== win
+      ) {
+        return;
+      }
+      if (!res.ok) {
+        const msg = data.note || data.error || `Strike heatmap unavailable (HTTP ${res.status})`;
+        if (state.shmPayload && !state.shmPayload.empty && String(state.shmPayload.symbol || "").toUpperCase() === sym) {
+          state.shmPayload = { ...state.shmPayload, fetch_error: true, note: msg };
+        } else {
+          state.shmPayload = { symbol: sym, mode, metric, empty: true, strikes: [], x_labels: [], cells: [], note: msg };
+        }
+        drawStrikeHeatmap();
+        return;
+      }
+      state.shmPayload = data;
+      drawStrikeHeatmap();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (reqSeq !== _shmReqSeq) return;
+      if (state.shmPayload && !state.shmPayload.empty && String(state.shmPayload.symbol || "").toUpperCase() === sym) {
+        state.shmPayload = { ...state.shmPayload, fetch_error: true };
+      } else {
+        state.shmPayload = { symbol: sym, mode, metric, empty: true, strikes: [], x_labels: [], cells: [], note: "Strike heatmap could not be loaded." };
+      }
+      drawStrikeHeatmap();
+    }
+  }
+
   function paintGoSrChip(sr) {
     const chip = document.getElementById("go-sr-chip");
     if (!chip) return;
@@ -7527,6 +7949,7 @@
       const ctx = requestContext();
       const requestedSym = ctx.symbol;
       refreshLiquidationMap(requestedSym);
+      refreshStrikeHeatmap(requestedSym);
       refreshOrderbookHeatmap(requestedSym);
       refreshFootprint5m(requestedSym);
       refreshOrderflowInsights(requestedSym);

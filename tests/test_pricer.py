@@ -358,3 +358,19 @@ class TestTargetSLRepricing:
         # Manual strike pricing works identically
         p_custom = price(spot, custom_strike, 10.0 / 365.0, 0.15, 0.065, "CE")
         assert p_custom > 0
+
+    def test_implied_vol_call_vec_preserves_early_converged_roots(self):
+        import numpy as np
+        from gex.bs import bs_call_price, implied_vol_call_vec
+
+        spot = 24500.0
+        strikes = np.array([24500.0, 24000.0, 25200.0])
+        T = np.array([0.025, 0.025, 0.025])
+        r = np.array([0.053, 0.053, 0.053])
+        q = np.zeros_like(T)
+        true_iv = np.array([0.13, 0.18, 0.24])
+        prices = bs_call_price(spot, strikes, T, true_iv, r, q)
+
+        recovered = implied_vol_call_vec(prices, np.full_like(strikes, spot), strikes, T, r, q)
+        assert np.all(np.isfinite(recovered)), f"early-converged roots wiped: {recovered}"
+        assert np.allclose(recovered, true_iv, atol=1e-4)

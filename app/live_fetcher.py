@@ -314,7 +314,65 @@ def publish_snapshot(symbol: str, window: str | None, data):
             "window": window,
         }
     _persist_pickle(sym, window, data)
+    _record_strike_heatmap(data)
     return fetched
+
+
+def publish_term_snapshot(symbol: str, data, window: str = "0dte_to_next_monthly"):
+    """Publish a multi-expiry term-structure snapshot without clobbering the primary book."""
+    if data is None:
+        return None
+    src = str(getattr(data, "source", "") or "").lower()
+    if any(k in src for k in ("demo", "synthetic", "mock", "test")):
+        return None
+    fetched = getattr(data, "fetched_at", None) or datetime.now(timezone.utc)
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    sym = (symbol or "").upper().strip()
+    store_key = _key(sym, window)
+    with _LOCK:
+        _STORE[store_key] = {
+            "data": data,
+            "as_of": fetched.astimezone(timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None),
+            "fetched": fetched,
+            "err": None,
+            "window": window,
+        }
+    _persist_term_pickle(sym, window, data)
+    return fetched
+
+
+def _record_strike_heatmap(data) -> None:
+    """Persist one per-strike snapshot slice for Strike × Time heatmap (best-effort)."""
+    try:
+        from app.strike_heatmap_store import record_dashboard_slice
+        record_dashboard_slice(data)
+    except Exception as exc:
+        log.debug("strike heatmap record skipped: %s", exc)
+
+
+def _persist_term_pickle(symbol: str, window: str | None, data) -> None:
+    """Atomic multi-expiry term-structure snapshot for Strike × Expiry."""
+    if data is None:
+        return
+    src = str(getattr(data, "source", "") or "").lower()
+    if any(k in src for k in ("demo", "synthetic", "mock", "test")):
+        return
+    try:
+        from app.latest_snap import term_snap_path_for, write_latest_snap
+
+        fetched_at = datetime.now(timezone.utc)
+        write_latest_snap(
+            term_snap_path_for(symbol, _SNAP_DIR),
+            {
+                "data": data,
+                "symbol": symbol.upper(),
+                "window": window,
+                "fetched_at": fetched_at,
+            },
+        )
+    except Exception as exc:
+        log.debug("term_snap persist failed for %s: %s", symbol, exc)
 
 
 def _persist_pickle(symbol: str, window: str | None, data) -> None:
@@ -345,6 +403,8 @@ def _persist_pickle(symbol: str, window: str | None, data) -> None:
             degraded_reason=str(getattr(data, "degraded_reason", "") or ""),
             directory=_SNAP_DIR,
         )
+        if len(getattr(data, "expiries", None) or []) > 1:
+            _persist_term_pickle(symbol, window, data)
     except Exception as exc:
         event(
             "chain.persist_failed",
@@ -541,6 +601,18 @@ def _loop(store_key) -> None:
                 if book_px > 0:
                     data.chain_spot = book_px
                     data.spot_source = "chain"
+                if bool(cfg.get("term_only")):
+                    with _LOCK:
+                        _STORE[store_key] = {
+                            "data": data,
+                            "as_of": as_of.replace(tzinfo=None),
+                            "fetched": datetime.now(timezone.utc),
+                            "err": None,
+                            "window": window,
+                        }
+                    _persist_term_pickle(symbol, window, data)
+                    served = stamp
+                    continue
                 with _LOCK:
                     _STORE[store_key] = {
                         "data": data,
@@ -550,6 +622,7 @@ def _loop(store_key) -> None:
                         "window": window,
                     }
                 _persist_pickle(symbol, window, data)
+                _record_strike_heatmap(data)
                 fields = book_fields(data)
                 fields["symbol"] = fields.get("symbol") or symbol
                 chain_spot = fields.get("spot")
@@ -591,7 +664,7 @@ def _loop(store_key) -> None:
         served = stamp
 
 
-def ensure(
+def _ensure_impl(
     symbol: str,
     use_demo: bool,
     live_source,
@@ -599,8 +672,8 @@ def ensure(
     lead_s: float = DEFAULT_LEAD_S,
     sign_model=None,
     window: str | None = None,
+    term_only: bool = False,
 ) -> None:
-    """Ensure a background fetcher is running for this symbol/window. Idempotent."""
     store_key = _key(symbol, window)
     with _LOCK:
         _CFG[store_key] = {
@@ -611,6 +684,7 @@ def ensure(
             "interval": int(interval_s),
             "lead": float(lead_s),
             "sign_model": sign_model,
+            "term_only": bool(term_only),
         }
         t = _THREADS.get(store_key)
         if t is None or not t.is_alive():
@@ -618,3 +692,35 @@ def ensure(
             t = threading.Thread(target=_loop, args=(store_key,), name=name, daemon=True)
             _THREADS[store_key] = t
             t.start()
+
+
+def ensure(
+    symbol: str,
+    use_demo: bool,
+    live_source,
+    interval_s: int,
+    lead_s: float = DEFAULT_LEAD_S,
+    sign_model=None,
+    window: str | None = None,
+) -> None:
+    """Ensure a background fetcher is running for this symbol/window. Idempotent."""
+    _ensure_impl(
+        symbol, use_demo, live_source, interval_s,
+        lead_s=lead_s, sign_model=sign_model, window=window, term_only=False,
+    )
+
+
+def ensure_term(
+    symbol: str,
+    use_demo: bool,
+    live_source,
+    interval_s: int = 300,
+    lead_s: float = DEFAULT_LEAD_S,
+    sign_model=None,
+    window: str = "0dte_to_next_monthly",
+) -> None:
+    """Ensure a low-priority multi-expiry term-structure fetcher is running."""
+    _ensure_impl(
+        symbol, use_demo, live_source, interval_s,
+        lead_s=lead_s, sign_model=sign_model, window=window, term_only=True,
+    )
