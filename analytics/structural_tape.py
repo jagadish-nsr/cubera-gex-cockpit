@@ -25,16 +25,60 @@ def prior_futures_day(symbol: str, today: str) -> str | None:
     return days[-1] if days else None
 
 
+def _sentinel_futures_day(symbol: str, day: str):
+    """1-min futures OHLC+volume from the Sentinel store for ``{SYMBOL}-FUT``.
+
+    Cash Sentinel bars (instrument ``NIFTY``) use tick-count volume — not for VP.
+    """
+    import pandas as pd
+    from sentinel.storage.db import _get_read_conn
+
+    iid = f"{str(symbol).upper()}-FUT"
+    rows = _get_read_conn().execute(
+        "SELECT start_ts, open, high, low, close, volume_units, oi FROM sentinel_bars "
+        "WHERE instrument_id=? AND timeframe='1m' AND start_ts>=? AND start_ts<? "
+        "ORDER BY start_ts",
+        (iid, day, f"{day}\uffff"),
+    ).fetchall()
+    data = []
+    for r in rows:
+        hhmm = str(r[0])[11:16]
+        if not ("09:15" <= hhmm <= "15:40"):
+            continue
+        vol = float(r[5] or 0)
+        if vol <= 0:
+            continue
+        data.append({
+            "time_ist": hhmm,
+            "open": float(r[1]),
+            "high": float(r[2]),
+            "low": float(r[3]),
+            "close": float(r[4]),
+            "volume": vol,
+            "oi": float(r[6] or 0),
+        })
+    if len(data) < 20:
+        return None
+    return pd.DataFrame(data)
+
+
 def load_futures_bars(symbol: str, day: str):
-    """OHLC+volume rows for one day, or None."""
+    """OHLC+volume rows for one day, or None.
+
+    Prefer the Dhan futures parquet; if today's file is missing (charts backfill
+    stalled), fall back to the live Sentinel ``{SYMBOL}-FUT`` 1m tape.
+    """
     try:
         from data.dhan import load_futures_intraday_day
         frame = load_futures_intraday_day(symbol.upper(), day)
     except Exception:
+        frame = None
+    if frame is not None and not getattr(frame, "empty", True):
+        return frame
+    try:
+        return _sentinel_futures_day(symbol, day)
+    except Exception:
         return None
-    if frame is None or getattr(frame, "empty", True):
-        return None
-    return frame
 
 
 def _shift_profile_to_cash(prof: dict | None, basis: float | None) -> dict | None:

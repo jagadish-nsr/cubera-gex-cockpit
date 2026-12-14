@@ -129,21 +129,71 @@ def _journal_spot(symbol: str, day: str, source: str | None):
     return s if len(s) >= 30 else None
 
 
+def _series_from_cash_frame(frame):
+    """HH:MM-indexed close series from a cash OHLC frame, or None if too short / bad ticks."""
+    import pandas as pd
+
+    if frame is None or getattr(frame, "empty", True) or "time_ist" not in frame.columns:
+        return None
+    col = "close" if "close" in frame.columns else ("spot" if "spot" in frame.columns else None)
+    if col is None:
+        return None
+    s = pd.to_numeric(frame.groupby("time_ist")[col].first().sort_index(), errors="coerce").dropna()
+    if len(s) < 30 or float(s.iloc[0]) <= 0:
+        return None
+    if (float(s.max()) - float(s.min())) / float(s.iloc[0]) > 0.12:
+        return None
+    return s
+
+
+def _one_min_cash_spot(symbol: str, day: str):
+    """True 1-min cash closes: dhan_index parquet first, else the Sentinel cash tape.
+
+    The oi_strikes journal is often a 5-min book snapshot — too coarse for TPO and
+    stays under the 30-bar gate for most of the morning. Cash 1m is the session-map path.
+    """
+    sym = str(symbol or "").upper()
+    try:
+        from data.dhan import load_index_intraday_day
+
+        s = _series_from_cash_frame(load_index_intraday_day(sym, day))
+        if s is not None:
+            return s
+    except Exception:
+        pass
+    try:
+        from analytics.level_ledger import _sentinel_cash_day
+
+        return _series_from_cash_frame(_sentinel_cash_day(sym, day))
+    except Exception:
+        return None
+
+
 def _spot_for(symbol: str, day: str, source: str | None):
-    """A day's 1-min spot: live journal first (current feed), else the Dhan intraday store."""
+    """A day's 1-min spot: cash 1m (index/Sentinel), else live journal, else options intraday store."""
+    s = _one_min_cash_spot(symbol, day)
+    if s is not None:
+        return s
     s = _journal_spot(symbol, day, source)
     return s if s is not None else spot_path(symbol, day)
 
 
 def _recent_days(symbol: str, source: str | None, before: str) -> list[str]:
     """Sorted trading days with data strictly before ``before`` — the live journal (source-routed)
-    first; if it has none yet before ``before`` (cold start / gap), fall back to the Dhan store."""
+    first; if it has none yet before ``before`` (cold start / gap), fall back to cash 1m stores."""
     from app.timeseries import oistrikes_dir_for
-    from data.dhan import available_intraday_days
+    from data.dhan import DHAN_INDEX_DIR, available_intraday_days
     jdir = oistrikes_dir_for(source) / symbol
     jdays = [d for d in (sorted(p.stem for p in jdir.glob("*.csv")) if jdir.exists() else []) if d < before]
     if jdays:
         return jdays
+    idx_dir = DHAN_INDEX_DIR / str(symbol).upper()
+    idx_days = [
+        d for d in (sorted(p.stem for p in idx_dir.glob("*.parquet")) if idx_dir.is_dir() else [])
+        if d < before
+    ]
+    if idx_days:
+        return idx_days
     return [d for d in available_intraday_days(symbol) if d < before]
 
 
@@ -155,7 +205,8 @@ def overlay_profiles(symbol: str, source: str | None, today: str, bin_pts: float
     import numpy as np
     import pandas as pd
     bp = bin_pts or BIN_PTS.get(symbol, 5.0)
-    ts = _journal_spot(symbol, today, source)
+    # Prefer true 1-min cash for today's developing profile (same order as _spot_for).
+    ts = _spot_for(symbol, today, source)
     if ts is not None and live_spot and live_spot == live_spot:
         ts = pd.concat([ts, pd.Series([float(live_spot)])])          # include the current live tick
     today_prof = tpo_histogram(ts, bp) if ts is not None else None
