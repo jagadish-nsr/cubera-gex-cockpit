@@ -93,11 +93,32 @@ _STATUS: dict = {
     "started_at": None,
     "silent_reconnects": 0,    # sockets dropped by the frame-silence watchdog this process
     "last_silent_reconnect_epoch": None,
+    # Tick-age watchdog (connected but no ticks) — distinct from frame-silence reconnects.
+    "stale_feed_reconnects": 0,
+    "last_stale_feed_reconnect_epoch": None,
+    # Armed while tick age exceeds FEED_STALE so recovery can force FUT charts sync.
+    "feed_recovery_armed": False,
+    "last_feed_recovery_heal_epoch": None,
+    "feed_recovery_attempts": 0,
+    "feed_recovery_in_flight": False,
 }
 # A socket that stays open but stops delivering frames (half-open TCP, upstream stall) never
 # raises, so the read loop would sit on its 1 s timeout forever. In the continuous session the
 # three index spots alone tick many times a second, so a minute of silence is a dead feed.
 FRAME_SILENCE_RECONNECT_S = 60.0
+# Connected-but-silent tick watchdog (CI-0030). Above FEED_STALE_S (30s) so brief gaps
+# do not churn; cooldown stops reconnect storms while readiness stays fail-loud.
+STALE_FEED_SILENCE_S = 60.0
+STALE_FEED_COOLDOWN_S = 120.0
+# After FEED_DOWN clears, force charts sync per FUT until tip healed or budget spent.
+FEED_RECOVERY_HEAL_COOLDOWN_S = 180.0
+FEED_RECOVERY_TRAIL_OK = 3
+FEED_RECOVERY_RETRY_BUDGET = 3
+_FEED_RECOVERY_INSTRUMENTS: tuple[tuple[str, str], ...] = (
+    ("NIFTY-FUT", "NIFTY"),
+    ("BANKNIFTY-FUT", "BANKNIFTY"),
+    ("SENSEX-FUT", "SENSEX"),
+)
 _STOP = threading.Event()
 _RECONNECT = threading.Event()
 _THREAD: threading.Thread | None = None
@@ -1061,6 +1082,201 @@ def request_reconnect(reason: str = "token_refresh") -> None:
         ensure_running()
 
 
+def reconnect_if_silent(
+    now: float | None = None,
+    *,
+    silence_s: float = STALE_FEED_SILENCE_S,
+    cooldown_s: float = STALE_FEED_COOLDOWN_S,
+) -> bool:
+    """Reconnect a connected-but-silent socket during market hours (CI-0030).
+
+    Never marks the feed live. If ticks do not resume, readiness stays FEED_DOWN
+    with feed_age_*. Returns True when a reconnect was requested.
+    """
+    import config
+
+    if not _this_process_owns_feed():
+        return False
+    if not config.is_market_open():
+        return False
+    if not _STATUS.get("ws_connected"):
+        return False
+    last = _STATUS.get("last_tick_epoch")
+    if last is None:
+        return False
+    wall = float(now if now is not None else time.time())
+    age = wall - float(last)
+    if age <= float(silence_s):
+        return False
+    prev = _STATUS.get("last_stale_feed_reconnect_epoch")
+    if prev is not None and (wall - float(prev)) < float(cooldown_s):
+        return False
+    _STATUS["last_stale_feed_reconnect_epoch"] = wall
+    _STATUS["stale_feed_reconnects"] = int(_STATUS.get("stale_feed_reconnects") or 0) + 1
+    _STATUS["feed_recovery_armed"] = True
+    log.warning(
+        "stale_feed watchdog: connected but silent age=%.0fs — request_reconnect",
+        age,
+    )
+    request_reconnect("stale_feed")
+    return True
+
+
+def maybe_heal_tapes_after_feed_recovery(
+    now: float | None = None,
+    *,
+    stale_arm_s: float = 30.0,
+    cooldown_s: float = FEED_RECOVERY_HEAL_COOLDOWN_S,
+    trail_ok: int = FEED_RECOVERY_TRAIL_OK,
+    retry_budget: int = FEED_RECOVERY_RETRY_BUDGET,
+) -> bool:
+    """After FEED_DOWN clears, force charts sync per FUT until tip healed (14-Dec).
+
+    Arms while tick age exceeds ``stale_arm_s`` (FEED_STALE_S). When ticks are
+    live again, schedules ``sync_live_session(force=True)`` for NF/BN/SX-FUT.
+    Stays armed until every FUT has a measured trailing gap &lt; ``trail_ok``, or
+    ``retry_budget`` attempts are exhausted (fail loud). Cooldown stamps only
+    after that outcome — never on schedule alone (Bugbot).
+    """
+    import config
+
+    if not _this_process_owns_feed():
+        return False
+    if not config.is_market_open(include_fno_extended=True):
+        return False
+    wall = float(now if now is not None else time.time())
+    last = _STATUS.get("last_tick_epoch")
+    age = (wall - float(last)) if last is not None else None
+    if age is not None and age > float(stale_arm_s):
+        _STATUS["feed_recovery_armed"] = True
+        _STATUS["feed_recovery_attempts"] = 0
+        return False
+    if not _STATUS.get("feed_recovery_armed"):
+        return False
+    if not is_ws_live(max_silence_s=min(15.0, float(stale_arm_s))):
+        return False
+    if _STATUS.get("feed_recovery_in_flight"):
+        return False
+    prev = _STATUS.get("last_feed_recovery_heal_epoch")
+    if prev is not None and (wall - float(prev)) < float(cooldown_s):
+        return False
+    attempts = int(_STATUS.get("feed_recovery_attempts") or 0) + 1
+    _STATUS["feed_recovery_attempts"] = attempts
+    _STATUS["feed_recovery_in_flight"] = True
+    log.warning(
+        "feed recovered — scheduling forced FUT charts sync (attempt %d/%d)",
+        attempts, retry_budget,
+    )
+    try:
+        from app.obs import event
+        event(
+            "feed.recovery_tape_heal",
+            level="WARNING",
+            ok=True,
+            workflow="sentinel",
+            attempt=attempts,
+            message="post-FEED_DOWN forced charts sync scheduled",
+        )
+    except Exception:
+        pass
+
+    def _run() -> None:
+        all_healed = True
+        try:
+            from sentinel.feed.live import (
+                sync_live_sentinel_if_needed,
+                trailing_1m_gap_minutes,
+            )
+            from sentinel.storage.db import list_recent_bars
+        except Exception:
+            log.exception("feed recovery heal: sentinel import failed")
+            _STATUS["feed_recovery_in_flight"] = False
+            # Keep armed so the next beat can retry.
+            return
+        for iid, sym in _FEED_RECOVERY_INSTRUMENTS:
+            try:
+                ok = sync_live_sentinel_if_needed(iid, sym, force=True)
+                trail = None
+                try:
+                    bars = list_recent_bars(
+                        iid, timeframe="1m", limit=30,
+                        session_only=True, _auto_populate=False,
+                    )
+                    trail = trailing_1m_gap_minutes(bars) if bars else None
+                except Exception:
+                    trail = None
+                # Measured tip only — trail None is fail-loud (Bugbot).
+                healed = bool(ok) and trail is not None and int(trail) < int(trail_ok)
+                if not healed:
+                    all_healed = False
+                log.warning(
+                    "feed recovery sync %s ok=%s trailing_gap=%s healed=%s",
+                    iid, ok, trail, healed,
+                )
+                try:
+                    from app.obs import event
+                    event(
+                        "feed.recovery_sync",
+                        level="INFO" if healed else "WARNING",
+                        ok=healed,
+                        workflow="sentinel",
+                        symbol=sym,
+                        instrument_id=iid,
+                        trailing_gap_min=trail,
+                        message=(
+                            "charts sync after FEED_DOWN"
+                            if healed
+                            else "charts sync incomplete after FEED_DOWN"
+                        ),
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                all_healed = False
+                log.exception("feed recovery sync failed for %s", iid)
+
+        _STATUS["feed_recovery_in_flight"] = False
+        if all_healed:
+            _STATUS["feed_recovery_armed"] = False
+            _STATUS["last_feed_recovery_heal_epoch"] = time.time()
+            _STATUS["feed_recovery_attempts"] = 0
+            log.warning("feed recovery tape heal complete (all FUT tips ok)")
+            return
+        if attempts >= int(retry_budget):
+            _STATUS["feed_recovery_armed"] = False
+            _STATUS["last_feed_recovery_heal_epoch"] = time.time()
+            _STATUS["feed_recovery_attempts"] = 0
+            log.error(
+                "feed recovery tape heal exhausted %d attempts — fail loud "
+                "(silence resync may continue)",
+                attempts,
+            )
+            try:
+                from app.obs import event
+                event(
+                    "feed.recovery_tape_heal_exhausted",
+                    level="ERROR",
+                    ok=False,
+                    workflow="sentinel",
+                    attempt=attempts,
+                    message="post-FEED_DOWN charts heal budget spent; tip still thin",
+                )
+            except Exception:
+                pass
+            return
+        # Keep armed; stamp a short cool via last_heal so we do not spin every beat.
+        _STATUS["last_feed_recovery_heal_epoch"] = time.time()
+        log.warning(
+            "feed recovery incomplete — stay armed for retry %d/%d after cool",
+            attempts + 1, retry_budget,
+        )
+
+    threading.Thread(
+        target=_run, name="feed-recovery-tape-heal", daemon=True,
+    ).start()
+    return True
+
+
 def is_ws_live(max_silence_s: float = 10.0) -> bool:
     """True when the socket is connected AND a tick arrived within ``max_silence_s`` seconds
     (trade ticks stop outside 09:15–15:30 IST, so we detect market-hours gap)."""
@@ -1085,4 +1301,10 @@ def get_status() -> dict:
         "is_live": is_ws_live(),
         "silent_reconnects": int(_STATUS.get("silent_reconnects") or 0),
         "last_silent_reconnect_epoch": _STATUS.get("last_silent_reconnect_epoch"),
+        "stale_feed_reconnects": int(_STATUS.get("stale_feed_reconnects") or 0),
+        "last_stale_feed_reconnect_epoch": _STATUS.get("last_stale_feed_reconnect_epoch"),
+        "feed_recovery_armed": bool(_STATUS.get("feed_recovery_armed")),
+        "last_feed_recovery_heal_epoch": _STATUS.get("last_feed_recovery_heal_epoch"),
+        "feed_recovery_attempts": int(_STATUS.get("feed_recovery_attempts") or 0),
+        "feed_recovery_in_flight": bool(_STATUS.get("feed_recovery_in_flight")),
     }

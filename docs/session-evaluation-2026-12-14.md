@@ -386,8 +386,8 @@ the in-session heal path. Live authenticity recovery stays in ingest /
 | Sev | Cut | Action | Status |
 |---|---|---|---|
 | **P0** | Dhan no-expiries / token entitlement | Pre-open checklist `dhan_expiries` probes live expiry lists (`force_live`). Ops: renew live Dhan token / Data API entitlement (NIFTY, BANKNIFTY, **SENSEX**) before next open. | Code in checklist; ops each open |
-| **P0** | Mid-session entitlement re-probe | On repeated `no expiries` / CB stuck OPEN: schedule `fetch_expiry_list(..., force_live=True)` on a long cool (5–10 min), not every poll; CRITICAL if still empty. CB thrash ≠ recovery. | **Todo** |
-| **P0** | Permanent-failure CB class | After N failed HALF_OPEN probes with same reason prefix (`no expiries` / `No live SENSEX`): hold OPEN with long cool + loud reason; manual `reset()` only after entitlement fix. Cap useless 58-cooldown thrash. | **Todo** |
+| **P0** | Mid-session entitlement re-probe | On repeated `no expiries` / CB stuck OPEN: schedule `fetch_expiry_list(..., force_live=True)` on a long cool (5–10 min), not every poll; CRITICAL if still empty. CB thrash ≠ recovery. | **Done** (`app/entitlement_heal.py` + `data_access` hook) |
+| **P0** | Permanent-failure CB class | After N failed HALF_OPEN probes with same reason prefix (`no expiries` / `No live SENSEX`): hold OPEN with long cool + loud reason; manual `reset()` only after entitlement fix. Cap useless 58-cooldown thrash. | **Done** (`resilience/circuit_breaker.py` sticky OPEN 600s) |
 | **P0** | Sensex degrade paints whole desk dark | **Kept** under strict honesty — Sensex-only degrade still zeros ready. Surface reason as entitlement/Sensex-dark, not generic “all dead.” | Locked |
 
 ### Phase 2 — P1 topology honesty + session ops
@@ -409,10 +409,10 @@ Backfilled FUT CVD/delta is candle-estimated — continuity, not live tape.
 
 | Sev | Cut | Action | Status |
 |---|---|---|---|
-| **P1** | Post-`FEED_DOWN` recovery contract | When feed returns to live: WS live → one forced charts sync per FUT (NF/BN/SX) → assert trailing gap ≤ N before declaring tape healed; fail loud if charts still empty (do not cold-start-and-forget). | **Todo** |
+| **P1** | Post-`FEED_DOWN` recovery contract | When feed returns to live: WS live → one forced charts sync per FUT (NF/BN/SX) → assert trailing gap ≤ N before declaring tape healed; fail loud if charts still empty (do not cold-start-and-forget). | **Done** (`maybe_heal_tapes_after_feed_recovery` from `write_beat`) |
 | **P1** | FUT tape late / SX-FUT **136/376** | Depends on token + stable ingest + successful charts sync after promote/FEED_DOWN. Confirm WS + trailing gap after each promote. | Depends on P0 + recovery contract |
-| **P1** | Silence resync escalate | After K failed/no-progress heals → CRITICAL “tape unhealable”, widen cool; stop spam without authenticity change (14-Dec: 56×). | **Todo** |
-| **P1** | `reconnect_if_silent` (tick-age) | Watchdog from `write_beat` when connected-but-silent (CI-0030); never mark live on reconnect alone. Frame-silence reconnect alone is not enough. | **Todo** |
+| **P1** | Silence resync escalate | After K failed/no-progress heals → CRITICAL “tape unhealable”, widen cool; stop spam without authenticity change (14-Dec: 56×). | **Done** (`sentinel.tape_unhealable` after 5 no-progress) |
+| **P1** | `reconnect_if_silent` (tick-age) | Watchdog from `write_beat` when connected-but-silent (CI-0030); never mark live on reconnect alone. Frame-silence reconnect alone is not enough. | **Done** (`ws_spot_feed.reconnect_if_silent`) |
 | **P1** | Cash 1m hole honesty | FEED_DOWN cash gaps (14-Dec max **9 m**) stay holes unless a separate index-charts path is wired into live cash heal — do not invent bars. Prefer preventing the hole (stable ingest, no cash promote). | Policy |
 
 ### Phase 4 — P2 observability (after authenticity)

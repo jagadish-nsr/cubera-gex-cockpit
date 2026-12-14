@@ -291,13 +291,22 @@ def _circuit_probe(symbol: str) -> dict[str, Any]:
         from resilience import get_circuit_breaker
         cb = get_circuit_breaker(symbol)
         state = cb.state.value if hasattr(cb.state, "value") else str(cb.state)
+        sticky = bool(getattr(cb, "sticky", False))
+        sticky_reason = str(getattr(cb, "sticky_reason", "") or "")
+        reason = ""
+        if state == "OPEN":
+            reason = "circuit_open_sticky" if sticky else "circuit_open"
+            if sticky and sticky_reason:
+                reason = f"{reason}:{sticky_reason[:80]}"
         return {
             "symbol": symbol,
             "state": state,
             "consecutive_failures": int(cb.consecutive_failures),
             "cooldown_remaining": round(float(cb.cooldown_remaining), 1),
+            "sticky": sticky,
+            "sticky_reason": sticky_reason,
             "ok": state != "OPEN",
-            "reason": "circuit_open" if state == "OPEN" else "",
+            "reason": reason,
         }
     except Exception as exc:
         return {
@@ -305,6 +314,8 @@ def _circuit_probe(symbol: str) -> dict[str, Any]:
             "state": "UNKNOWN",
             "consecutive_failures": 0,
             "cooldown_remaining": 0.0,
+            "sticky": False,
+            "sticky_reason": "",
             "ok": False,
             "reason": f"cb_probe_error:{exc}",
         }
