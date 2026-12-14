@@ -405,6 +405,11 @@ def _resolve_futures_map(symbols=("NIFTY", "BANKNIFTY", "SENSEX")) -> dict[int, 
             from datetime import date
             df = load_scrip_master()
             if df is None:
+                log.error(
+                    "futures map empty: scrip master unavailable (no today cache, "
+                    "download failed, no stale fallback) — Full FUT / orderbook / footprint dark"
+                )
+                _STATUS["ws_error"] = "scrip master unavailable — futures not subscribed"
                 return {}
             out: dict[int, dict] = {}
             for sym in symbols:
@@ -422,10 +427,23 @@ def _resolve_futures_map(symbols=("NIFTY", "BANKNIFTY", "SENSEX")) -> dict[int, 
                         "expiry": r["exp"].date().isoformat(),
                         "segment": seg,
                     }
+            if not out:
+                log.error(
+                    "futures map empty after scrip filter for %s — Full FUT / orderbook / footprint dark",
+                    ",".join(symbols),
+                )
+                _STATUS["ws_error"] = "futures map empty — check scrip master FUTIDX rows"
+            else:
+                log.info(
+                    "futures map resolved: %s",
+                    {v["symbol"]: {"sid": sid, "expiry": v["expiry"], "seg": v["segment"]}
+                     for sid, v in out.items()},
+                )
             _FUT_MAP = out
             _FUT_MAP_DAY = today
             return out
         except Exception:  # noqa: BLE001
+            log.exception("futures map resolve failed")
             return {}
 
 
@@ -633,7 +651,7 @@ def _handle_fut_tick(pkt: dict, fut_map: dict[int, dict]) -> None:
                 bid=pkt.get("bid"), ask=pkt.get("ask"), epoch=ep,
             )
         except Exception:
-            pass
+            log.warning("orderflow/footprint fut forward failed for %s", sym, exc_info=True)
 
 
 def _handle_opt_tick(pkt: dict, info: dict) -> None:
@@ -670,7 +688,7 @@ def _handle_opt_tick(pkt: dict, info: dict) -> None:
                 bid=pkt.get("bid"), ask=pkt.get("ask"), epoch=ep,
             )
         except Exception:
-            pass
+            log.warning("orderflow/footprint opt forward failed for %s", opt_key, exc_info=True)
 
 
 def frame_silence_exceeded(
@@ -1040,10 +1058,14 @@ def is_ws_live(max_silence_s: float = 10.0) -> bool:
 def get_status() -> dict:
     """Snapshot of feed health for the dashboard status bar."""
     last = _STATUS.get("last_tick_epoch")
+    ticks = dict(_STATUS.get("ws_symbol_ticks", {}))
+    fut_ticks = {k: v for k, v in ticks.items() if str(k).endswith("-FUT")}
     return {
         "ws_connected": _STATUS.get("ws_connected", False),
         "ws_error": _STATUS.get("ws_error"),
-        "ws_symbol_ticks": dict(_STATUS.get("ws_symbol_ticks", {})),
+        "ws_symbol_ticks": ticks,
+        "fut_map_n": len(_FUT_MAP),
+        "fut_tick_keys": sorted(fut_ticks.keys()),
         "last_tick_age_s": round(time.time() - last, 1) if last else None,
         "is_live": is_ws_live(),
         "silent_reconnects": int(_STATUS.get("silent_reconnects") or 0),

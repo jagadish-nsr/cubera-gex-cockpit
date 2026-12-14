@@ -37,6 +37,9 @@ DHAN_OPT_FLAG = {"NIFTY": "WEEK", "BANKNIFTY": "MONTH", "SENSEX": "WEEK"}
 # BSE. Confirmed live 2026-07-18 (BSE_FNO returns SENSEX candles; NSE_FNO returns none).
 DHAN_SEGMENT = {"NIFTY": "NSE_FNO", "BANKNIFTY": "NSE_FNO", "SENSEX": "BSE_FNO"}
 _SCRIP_MASTER = "https://images.dhan.co/api-data/api-scrip-master.csv"
+# Process-local cache so a CDN miss does not re-hit TLS + re-read a 28MB CSV on every caller.
+_SCRIP_MASTER_DF = None
+_SCRIP_MASTER_DAY: str | None = None
 
 
 def _lot_size_for_symbol(symbol: str | None) -> int:
@@ -415,34 +418,101 @@ DHAN_INDEX_DIR = ROOT / "data" / "journal" / "dhan_index"
 _FUT_MAX_DAYS = 90               # charts/intraday hard cap (both window size and lookback)
 
 
+def _scrip_master_cache_dir() -> Path:
+    """Prefer repo-root cache; keep cwd-relative as a second look for older launchers."""
+    primary = ROOT / "data" / ".cache"
+    cwd = Path("data/.cache")
+    if primary.exists() or not cwd.exists():
+        return primary
+    return cwd
+
+
+def _newest_scrip_master_cache(cache_dir: Path, *, min_bytes: int = 1_000_000) -> Path | None:
+    """Latest ``scrip_master_YYYY-MM-DD.csv`` that clears the size gate, or None."""
+    cands = [
+        p
+        for p in cache_dir.glob("scrip_master_*.csv")
+        if p.is_file() and p.stat().st_size > min_bytes
+    ]
+    if not cands:
+        return None
+    # Prefer ISO date in the filename; mtime is the tie-break.
+    def _key(p: Path) -> tuple:
+        stem = p.stem  # scrip_master_YYYY-MM-DD
+        day = stem.split("_")[-1] if "_" in stem else ""
+        return (day, p.stat().st_mtime)
+
+    return max(cands, key=_key)
+
+
 def load_scrip_master():
     """The Dhan scrip master as a DataFrame (or None). Caches locally per day so subsequent
-    calls take <50ms instead of downloading 30MB every time."""
+    calls take <50ms instead of downloading 30MB every time.
+
+    When today's file is missing and the CDN download fails (403 / TLS / offline weekend),
+    fall back to the newest on-disk cache and log it. An empty return used to leave
+    ``_resolve_futures_map`` blank — no Full futures → empty orderbook + footprint.
+    """
+    global _SCRIP_MASTER_DF, _SCRIP_MASTER_DAY
     from datetime import date
-    from pathlib import Path
     import io
+    import shutil
     import requests
     import pandas as pd
 
-    cache_dir = Path("data/.cache")
-    cache_dir.mkdir(parents=True, exist_ok=True)
     today = date.today().isoformat()
+    if _SCRIP_MASTER_DF is not None and _SCRIP_MASTER_DAY == today:
+        return _SCRIP_MASTER_DF
+
+    cache_dir = _scrip_master_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / f"scrip_master_{today}.csv"
+    df = None
 
     if cache_file.exists() and cache_file.stat().st_size > 1_000_000:
         try:
-            return pd.read_csv(cache_file, low_memory=False)
+            df = pd.read_csv(cache_file, low_memory=False)
         except Exception:
-            pass
+            log.warning("scrip master today-cache unreadable: %s", cache_file, exc_info=True)
 
-    try:
-        r = requests.get(_SCRIP_MASTER, timeout=90)
-        if r.status_code == 200 and len(r.content) > 1_000_000:
-            cache_file.write_bytes(r.content)
-            return pd.read_csv(io.BytesIO(r.content), low_memory=False)
-    except Exception:
-        pass
-    return None
+    if df is None:
+        try:
+            r = requests.get(_SCRIP_MASTER, timeout=90)
+            if r.status_code == 200 and len(r.content) > 1_000_000:
+                cache_file.write_bytes(r.content)
+                df = pd.read_csv(io.BytesIO(r.content), low_memory=False)
+            else:
+                log.warning(
+                    "scrip master download rejected status=%s bytes=%s",
+                    getattr(r, "status_code", None),
+                    len(getattr(r, "content", b"") or b""),
+                )
+        except Exception as exc:
+            # CDN 403 / TLS on LibreSSL is common — fall through to stale cache.
+            log.warning("scrip master download failed: %s", exc)
+
+    if df is None:
+        stale = _newest_scrip_master_cache(cache_dir)
+        if stale is not None and stale.resolve() != cache_file.resolve():
+            try:
+                log.warning(
+                    "scrip master falling back to stale cache %s (wanted %s)",
+                    stale.name,
+                    today,
+                )
+                df = pd.read_csv(stale, low_memory=False)
+                # Materialize as today's cache so later callers skip the CDN miss.
+                try:
+                    shutil.copy2(stale, cache_file)
+                except Exception:
+                    log.debug("scrip master could not materialize today cache", exc_info=True)
+            except Exception:
+                log.warning("scrip master stale cache unreadable: %s", stale, exc_info=True)
+
+    if df is not None:
+        _SCRIP_MASTER_DF = df
+        _SCRIP_MASTER_DAY = today
+    return df
 
 
 

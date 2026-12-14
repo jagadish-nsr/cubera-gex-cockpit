@@ -25,6 +25,8 @@
     wallChaseNotifyBellAt: {},
     wallChaseNotifyOffSince: {},
     lastCockpitDash: null,
+    strikeLeadersMetric: "gamma",
+    lastStrikeLeaders: null,
     goMode: localStorage.getItem("cubera_go_mode") || "directional",
     goDelta: parseFloat(localStorage.getItem("cubera_go_delta") || "0.50"),
     lastGoDecision: null,
@@ -7201,6 +7203,105 @@
 
   });
 
+  function formatLeadersValue(metric, value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return "—";
+    if (metric === "gamma") {
+      const a = Math.abs(n);
+      const sign = n < 0 ? "-" : "";
+      if (a >= 1e12) return `${sign}${(a / 1e12).toFixed(2)}T`;
+      if (a >= 1e9) return `${sign}${(a / 1e9).toFixed(2)}B`;
+      if (a >= 1e6) return `${sign}${(a / 1e6).toFixed(2)}M`;
+      return n.toLocaleString("en-IN", { maximumFractionDigits: 0 });
+    }
+    if (metric === "dltp") {
+      const sign = n > 0 ? "+" : "";
+      return `${sign}${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+    }
+    if (metric === "doi" || metric === "dvol") {
+      const sign = n > 0 ? "+" : "";
+      return `${sign}${n.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+    }
+    return n.toLocaleString("en-IN", { maximumFractionDigits: 0 });
+  }
+
+  function leadersMetricNote(pack, metric) {
+    if (metric === "gamma") {
+      return "Gamma = short_call_short_put magnitude · walls are concentration.";
+    }
+    if (metric === "dvol") {
+      const base = "ΔVol = session Δ vs first journal stamp — not vs prev close.";
+      return pack && pack.dvol_partial
+        ? `${base} No session baseline yet — showing day volume so far.`
+        : base;
+    }
+    if (metric === "dltp") return "ΔLTP = last − previous close (nearest expiry).";
+    if (metric === "doi") return "ΔOI = change in open interest (window expiries).";
+    if (metric === "oi") return "OI in lots (summed across window expiries).";
+    if (metric === "volume") return "Day cumulative traded volume.";
+    return "";
+  }
+
+  function paintStrikeLeaders(pack) {
+    if (pack) state.lastStrikeLeaders = pack;
+    const data = pack || state.lastStrikeLeaders;
+    const metric = state.strikeLeadersMetric || "gamma";
+    const asofEl = document.getElementById("strike-leaders-asof");
+    const noteEl = document.getElementById("strike-leaders-note");
+    const ceBody = document.getElementById("strike-leaders-ce-body");
+    const peBody = document.getElementById("strike-leaders-pe-body");
+    if (!ceBody || !peBody) return;
+
+    const tabs = document.querySelectorAll("#strike-leaders-tabs [data-leaders-metric]");
+    tabs.forEach((btn) => {
+      const on = btn.getAttribute("data-leaders-metric") === metric;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+
+    if (asofEl) {
+      asofEl.textContent = data && data.oi_asof ? `OI ${data.oi_asof}` : "OI —";
+    }
+    if (noteEl) noteEl.textContent = leadersMetricNote(data, metric);
+
+    const side = (data && data.metrics && data.metrics[metric]) || { ce: [], pe: [] };
+    const fill = (tbody, rows, wingColor) => {
+      tbody.innerHTML = "";
+      if (!rows || !rows.length) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = '<td colspan="4" style="text-align:left;color:var(--ink-mute)">No strikes</td>';
+        tbody.appendChild(tr);
+        return;
+      }
+      rows.forEach((row, i) => {
+        const tr = document.createElement("tr");
+        const strike = Number(row.strike);
+        const ltp = row.ltp == null || row.ltp === "" ? null : Number(row.ltp);
+        tr.innerHTML = `
+          <td>${i + 1}</td>
+          <td>₹${Number.isFinite(strike) ? strike.toLocaleString("en-IN") : "—"}</td>
+          <td style="color:${wingColor}">${formatLeadersValue(metric, row.value)}</td>
+          <td>${ltp == null || !Number.isFinite(ltp) ? "—" : ltp.toLocaleString("en-IN", { maximumFractionDigits: 2 })}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+    };
+    fill(ceBody, side.ce || [], "var(--stop)");
+    fill(peBody, side.pe || [], "var(--go)");
+  }
+
+  function bindStrikeLeadersTabs() {
+    const root = document.getElementById("strike-leaders-tabs");
+    if (!root || root.dataset.bound === "1") return;
+    root.dataset.bound = "1";
+    root.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-leaders-metric]");
+      if (!btn) return;
+      state.strikeLeadersMetric = btn.getAttribute("data-leaders-metric") || "gamma";
+      paintStrikeLeaders(state.lastStrikeLeaders);
+    });
+  }
+
   async function loadCockpit() {
     if (_inflightPolls.cockpit) {
       markStaleReload("cockpit");
@@ -7660,6 +7761,9 @@
       if (typeof updateCockpitChart === "function") {
         updateCockpitChart(data);
       }
+
+      // Strike Leaders (top-3 CE|PE by metric)
+      paintStrikeLeaders(data.strike_leaders);
 
       // Gamma Price Ladder
       const ladderFlipVal = document.getElementById("ladder-flip-val");
@@ -14919,6 +15023,7 @@
 
     // Mount Cockpit TradingView chart immediately
     renderCockpitChart(state.symbol, cockpitChartState.timeframe, cockpitChartState.engine);
+    bindStrikeLeadersTabs();
     refreshAll();
     setInterval(() => {
       if (!shouldSkipStatusPoll()) loadStatus();
