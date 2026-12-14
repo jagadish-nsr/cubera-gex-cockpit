@@ -870,7 +870,9 @@ def fetch_chain(symbol: str = "NIFTY", expiries: list[str] | None = None,
     import config
     import json
     from pathlib import Path
-    cache_file = Path(f"data/.cache/last_chain_{symbol.upper()}.json")
+    # Isolate 1-expiry (current_week/0dte) off-market cache from multi-expiry (2..4) caches.
+    suffix = f"_{int(max_expiries)}" if (max_expiries is not None and int(max_expiries) == 1) else ""
+    cache_file = Path(f"data/.cache/last_chain_{symbol.upper()}{suffix}.json")
     if not force_live and not config.is_market_open() and cache_file.exists():
         try:
             with open(cache_file, "r") as f:

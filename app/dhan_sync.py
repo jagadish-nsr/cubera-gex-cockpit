@@ -328,6 +328,8 @@ def _sync_open(symbols, window, started, poll_s) -> tuple[dict, datetime | None]
     for sym in symbols:
         ensure(sym, False, "dhan", 60, window=window)
         force(sym, window=window)
+        if window in ("0dte", "current_week"):
+            force(sym, window="0dte_to_next_monthly")
     pending = set(symbols)
     results: dict[str, dict] = {}
     newest: datetime | None = None
@@ -388,6 +390,17 @@ def _sync_closed(symbols, window, loader, publisher, quote_fn) -> tuple[dict, da
                 "error": None,
                 "fetched_at": moment.isoformat() if isinstance(moment, datetime) else None,
             }
+            if window in ("0dte", "current_week"):
+                try:
+                    from app.live_fetcher import publish_term_snapshot
+                    term_data = loader(
+                        window="0dte_to_next_monthly", symbol=sym, use_demo=False,
+                        live_source="dhan", force_live=True,
+                    )
+                    if term_data is not None and not getattr(term_data, "is_degraded", False):
+                        publish_term_snapshot(sym, term_data)
+                except Exception as term_exc:
+                    log.debug("dhan sync term snapshot %s skipped: %s", sym, term_exc)
             log.info("dhan sync %s published", sym)
         except Exception as exc:
             log.warning("dhan sync %s failed: %s", sym, exc)

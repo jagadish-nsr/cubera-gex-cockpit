@@ -1301,14 +1301,16 @@ def _ensure_chain_ingest(symbol: str, window: Optional[str] = None) -> None:
     """
     if os.environ.get("COCKPIT_INGEST_EXTERNAL", "").strip() == "1":
         return
-    from app.live_fetcher import ensure
+    from app.live_fetcher import ensure, ensure_term
     ensure(symbol, False, None, _CHAIN_INTERVAL_S, _CHAIN_LEAD_S, window=window)
+    if (window or "current_week") in ("0dte", "current_week"):
+        # Staggered at 300s (100s apart per index via chain_fetch_phase_offset_s) with hi=False
+        # so term pulls yield to the 8s blast lane and 60s primary chain on the shared rate gate.
+        ensure_term(symbol, False, None, 300, _CHAIN_LEAD_S, window="0dte_to_next_monthly")
 
 
-def _unpickle_latest_snap(sym: str, journal: Path | None = None):
+def _unpickle_snap_file(snap_path: Path):
     import pickle
-    base = journal if journal is not None else JOURNAL_DIR
-    snap_path = base / f"latest_snap_{sym}.pkl"
     if not snap_path.exists():
         return None
     try:
@@ -1321,6 +1323,36 @@ def _unpickle_latest_snap(sym: str, journal: Path | None = None):
     except Exception as e:
         log.warning("Could not load %s: %s", snap_path, e)
     return None
+
+
+def _unpickle_latest_snap(sym: str, journal: Path | None = None):
+    base = journal if journal is not None else JOURNAL_DIR
+    return _unpickle_snap_file(base / f"latest_snap_{sym}.pkl")
+
+
+def _load_term_dashboard(sym: str, fallback_dash: Optional[DashboardData] = None) -> Optional[DashboardData]:
+    """Return a multi-expiry DashboardData for Strike × Expiry when available."""
+    if fallback_dash is not None and len(getattr(fallback_dash, "expiries", None) or []) > 1:
+        return fallback_dash
+    if config.is_market_open():
+        from app import live_fetcher
+        pub = live_fetcher.latest(sym, "0dte_to_next_monthly")
+        if pub and pub.get("data") is not None and len(getattr(pub["data"], "expiries", None) or []) > 1:
+            term_dash = _clone_dash_for_read(pub["data"])
+            return _overlay_live_spot(_refresh_book_view(term_dash), sym)
+    from data.market_snapshot import resolve_offmarket_snapshot
+    off_snap = resolve_offmarket_snapshot(sym)
+    candidates = [JOURNAL_DIR / f"latest_term_snap_{sym}.pkl"]
+    if off_snap and off_snap.get("adopted_from") == "sibling" and off_snap.get("journal"):
+        candidates.append(Path(off_snap["journal"]) / f"latest_term_snap_{sym}.pkl")
+    for p in candidates:
+        term_dash = _unpickle_snap_file(p)
+        if term_dash is not None and len(getattr(term_dash, "expiries", None) or []) > 1:
+            term_dash = _refresh_book_view(_clone_dash_for_read(term_dash))
+            if config.is_spot_ingest_open():
+                term_dash = _overlay_live_spot(term_dash, sym)
+            return term_dash
+    return fallback_dash
 
 
 def _from_lkgs(sym: str, reason: str):
@@ -3149,6 +3181,106 @@ async def get_orderbook_heatmap(
             "instrument": str(instrument or "FUT").upper(),
             "slices": [],
             "dom": None,
+            "error": str(exc),
+        })
+
+
+@app.get("/api/strike-heatmap")
+async def get_strike_heatmap(
+    symbol: Optional[str] = None,
+    mode: str = "expiry",
+    metric: str = "net_gex",
+    band_steps: int = 8,
+    limit: int = 48,
+    window: Optional[str] = None,
+):
+    """2D Strike Heatmap payload: Strike × Expiry or Strike × Time."""
+    sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    win = window or _ACTIVE_STATE["window"]
+    from analytics.strike_heatmap import (
+        build_strike_heatmap_expiry,
+        build_strike_heatmap_time,
+        extract_strike_snapshot_cells,
+        ist_from_dt,
+        normalize_metric,
+        normalize_mode,
+        walls_from_dash,
+    )
+    m_mode = normalize_mode(mode)
+    m_metric = normalize_metric(metric)
+    steps_n = max(3, min(20, int(band_steps)))
+    lim = max(1, min(180, int(limit)))
+
+    dash = await _aload_active_dashboard(sym, win)
+    if dash is None:
+        if m_mode == "expiry":
+            return JSONResponse(status_code=503, content={
+                "symbol": sym,
+                "mode": m_mode,
+                "metric": m_metric,
+                "empty": True,
+                "strikes": [],
+                "x_labels": [],
+                "cells": [],
+                "note": f"Dashboard snapshot unavailable for {sym}.",
+            })
+
+    try:
+        if m_mode == "expiry":
+            term_dash = await asyncio.to_thread(_load_term_dashboard, sym, dash)
+            payload = await asyncio.to_thread(
+                build_strike_heatmap_expiry,
+                term_dash,
+                symbol=sym,
+                metric=m_metric,
+                band_steps=steps_n,
+            )
+            return _attach_spot_sot(payload, term_dash, sym)
+
+        from app.strike_heatmap_store import load_time_slices
+        slices = await asyncio.to_thread(load_time_slices, sym, None, lim)
+        sot = _spot_sot_pack(dash, sym) if dash is not None else {"spot": 0.0}
+        # Center Strike × Time on book/chain spot (never quote LTP) so rows align with stored greeks.
+        slice_spot = float(slices[-1].get("spot") or 0.0) if slices else 0.0
+        book_spot = float(sot.get("chain_spot") or slice_spot or sot.get("spot") or 0.0)
+        levels = getattr(dash, "levels", None) if dash is not None else None
+        walls = walls_from_dash(dash) if dash is not None else None
+
+        # If no persisted slices exist yet on disk, show the current live slice (1 column) rather than inventing history.
+        if not slices and dash is not None and not bool(getattr(dash, "is_degraded", False)):
+            src_lower = str(getattr(dash, "source", "") or "").lower()
+            if not any(k in src_lower for k in ("demo", "synthetic", "mock", "test")):
+                cur_rows = extract_strike_snapshot_cells(dash, band_steps=steps_n + 4)
+                if cur_rows:
+                    fa = getattr(dash, "fetched_at", None)
+                    ist_hm = ist_from_dt(fa if isinstance(fa, datetime) else None).strftime("%H:%M")
+                    slices = [{"time_ist": ist_hm, "spot": book_spot, "rows": cur_rows}]
+
+        payload = await asyncio.to_thread(
+            build_strike_heatmap_time,
+            slices,
+            symbol=sym,
+            spot=book_spot,
+            metric=m_metric,
+            band_steps=steps_n,
+            walls=walls,
+            oi_stale=bool(getattr(levels, "oi_stale", False)) if levels is not None else False,
+            is_degraded=bool(getattr(dash, "is_degraded", False)) if dash is not None else False,
+            source=str(getattr(dash, "source", "") or "") if dash is not None else "",
+            oi_timestamp=getattr(levels, "oi_timestamp", None) if levels is not None else None,
+            fetched_at=getattr(dash, "fetched_at", None) if dash is not None else None,
+        )
+        return _attach_spot_sot(payload, dash, sym) if dash is not None else payload
+    except Exception as exc:
+        log.warning("strike heatmap (%s/%s): %s", sym, m_mode, exc)
+        return JSONResponse(status_code=500, content={
+            "symbol": sym,
+            "mode": m_mode,
+            "metric": m_metric,
+            "empty": True,
+            "strikes": [],
+            "x_labels": [],
+            "cells": [],
             "error": str(exc),
         })
 
