@@ -671,6 +671,84 @@ def seal_summary_payload(
     }
 
 
+# Synthetic demo spots (data/demo.DEFAULT_DEMO_SPOTS). A ledger row at these
+# prints is not a live chain and must never count as a wall migration.
+_DEMO_SPOTS = {
+    "NIFTY": 24500.0,
+    "BANKNIFTY": 51400.0,
+    "SENSEX": 72382.0,
+}
+_DEMO_SPOT_TOL = 0.51
+_FAKE_SOURCE_BITS = ("demo", "synthetic", "mock", "test")
+
+
+def is_demo_spot(symbol: str | None, spot: float | None) -> bool:
+    """True when ``spot`` matches the canned demo print for the index."""
+    try:
+        px = float(spot or 0)
+    except (TypeError, ValueError):
+        return False
+    if px <= 0:
+        return False
+    key = (symbol or "").upper()
+    demo = _DEMO_SPOTS.get(key)
+    if demo is None:
+        return False
+    return abs(px - demo) <= _DEMO_SPOT_TOL
+
+
+def is_fake_book_source(source: str | None) -> bool:
+    src = str(source or "").lower()
+    return any(bit in src for bit in _FAKE_SOURCE_BITS)
+
+
+def should_persist_wall_ledger(
+    *,
+    symbol: str | None,
+    spot: float | None,
+    source: str | None = None,
+    market_open: bool = False,
+    is_degraded: bool = False,
+) -> bool:
+    """Gate ledger writes: real chain, market session only.
+
+    Off-session cockpit polls can flip between the last-good book and the
+    synthetic demo (Nifty 24,500). Those flips are not wall migrations.
+    """
+    if not market_open:
+        return False
+    if is_degraded:
+        return False
+    if is_fake_book_source(source):
+        return False
+    if is_demo_spot(symbol, spot):
+        return False
+    try:
+        if float(spot or 0) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def filter_trusted_history(
+    history: Sequence[dict[str, Any]],
+    *,
+    symbol: str | None,
+) -> list[dict[str, Any]]:
+    """Drop demo-spot rows so spark/dwell never treat a synthetic book as a migrate."""
+    out: list[dict[str, Any]] = []
+    for row in history:
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        src = payload.get("source") if payload else None
+        if is_fake_book_source(src):
+            continue
+        if is_demo_spot(symbol, row.get("spot")):
+            continue
+        out.append(row)
+    return out
+
+
 def wall_migration_clause(call: SideMigration | None, put: SideMigration | None) -> str | None:
     """Gated book-line clause — only contested/weakening, map language only."""
     parts: list[str] = []
@@ -702,6 +780,9 @@ def compute_wall_expiry_pack(
     persist: bool = True,
     now: datetime | None = None,
     in_blast_window: bool = False,
+    source: str | None = None,
+    market_open: bool | None = None,
+    is_degraded: bool = False,
 ) -> dict[str, Any]:
     """Full cockpit pack: per-side migration, spark, prior carry, optional persist/seal."""
     from data.journal import wall_expiry_store as store
@@ -710,6 +791,21 @@ def compute_wall_expiry_pack(
     ts_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     expiry = (active_expiry or "").strip() or "unknown"
     expired = bool(near_book_expired)
+
+    if market_open is None:
+        try:
+            import config as _cfg
+            market_open = bool(_cfg.is_market_open())
+        except Exception:
+            market_open = False
+
+    allow_persist = bool(persist) and should_persist_wall_ledger(
+        symbol=symbol,
+        spot=spot,
+        source=source,
+        market_open=bool(market_open),
+        is_degraded=bool(is_degraded),
+    )
 
     cw_snap = wall_side_snapshot(
         per_strike if per_strike is not None else pd.DataFrame(),
@@ -724,7 +820,15 @@ def compute_wall_expiry_pack(
         near_book_expired=expired,
     )
 
-    history = store.load_expiry_history(symbol, expiry) if expiry != "unknown" else []
+    if expiry != "unknown":
+        try:
+            # One-shot hygiene: drop canned-demo prints already written overnight.
+            store.delete_demo_spot_rows(symbol, expiry)
+        except Exception:
+            pass
+
+    raw_history = store.load_expiry_history(symbol, expiry) if expiry != "unknown" else []
+    history = filter_trusted_history(raw_history, symbol=symbol)
     prev_cw_dom = None
     prev_pw_dom = None
     prev_cw = None
@@ -774,32 +878,49 @@ def compute_wall_expiry_pack(
         in_blast_window=in_blast_window,
     ) if pw_changed else None
 
-    # History for dwell includes the in-memory trailing path; append a synthetic
-    # current point so dwell grows even before persist.
-    hist_for_dwell = list(history) + [{
-        "timestamp_utc": ts_utc,
-        "call_wall": cw_snap.wall_strike,
-        "put_wall": pw_snap.wall_strike,
-        "cw_mag": cw_snap.wall_mag,
-        "pw_mag": pw_snap.wall_mag,
-        "cw_dom": cw_snap.dominance,
-        "pw_dom": pw_snap.dominance,
-    }]
+    # Tip may refresh the UI off-session from the last-good chain, but never from
+    # a synthetic demo print (that invented the overnight 24600↔26000 flap).
+    tip_trusted = (
+        not is_fake_book_source(source)
+        and not is_demo_spot(symbol, spot)
+        and not bool(is_degraded)
+        and float(spot or 0) > 0
+    )
+    if not tip_trusted:
+        cw_changed = False
+        pw_changed = False
+        cw_char = None
+        pw_char = None
+
+    hist_for_dwell = list(history)
+    if tip_trusted:
+        hist_for_dwell = list(history) + [{
+            "timestamp_utc": ts_utc,
+            "call_wall": cw_snap.wall_strike,
+            "put_wall": pw_snap.wall_strike,
+            "cw_mag": cw_snap.wall_mag,
+            "pw_mag": pw_snap.wall_mag,
+            "cw_dom": cw_snap.dominance,
+            "pw_dom": pw_snap.dominance,
+            "spot": spot,
+        }]
 
     call_mig = build_side_migration(
         side="CALL", snap=cw_snap, expiry=expiry, history=hist_for_dwell,
         wall_key="call_wall", mag_key="cw_mag", prev_dominance=prev_cw_dom,
         challenger_strike=cw_chal, challenger_doi_confirm=cw_doi,
-        title_just_changed=cw_changed, character=cw_char, oi_asof=oi_asof, now=now,
+        title_just_changed=cw_changed and tip_trusted, character=cw_char if tip_trusted else None,
+        oi_asof=oi_asof, now=now,
     )
     put_mig = build_side_migration(
         side="PUT", snap=pw_snap, expiry=expiry, history=hist_for_dwell,
         wall_key="put_wall", mag_key="pw_mag", prev_dominance=prev_pw_dom,
         challenger_strike=pw_chal, challenger_doi_confirm=pw_doi,
-        title_just_changed=pw_changed, character=pw_char, oi_asof=oi_asof, now=now,
+        title_just_changed=pw_changed and tip_trusted, character=pw_char if tip_trusted else None,
+        oi_asof=oi_asof, now=now,
     )
 
-    if persist and expiry != "unknown":
+    if allow_persist and expiry != "unknown":
         try:
             store.append_snapshot(
                 symbol, expiry,
@@ -822,9 +943,13 @@ def compute_wall_expiry_pack(
                     "cw_character": cw_char,
                     "pw_character": pw_char,
                     "oi_asof": oi_asof,
+                    "source": source,
+                    "market_open": bool(market_open),
                 },
             )
-            history = store.load_expiry_history(symbol, expiry)
+            history = filter_trusted_history(
+                store.load_expiry_history(symbol, expiry), symbol=symbol,
+            )
             # Seal any older open expiry when the active book has rolled.
             _maybe_seal_prior_expiries(symbol, expiry, now=now)
         except Exception:
@@ -867,6 +992,13 @@ def compute_wall_expiry_pack(
         "prior_carry": prior,
         "oi_asof": oi_asof,
         "dealer_sign_model": SIGN_MODEL,
+        "ledger_persisted": bool(allow_persist),
+        "ledger_trust": {
+            "market_open": bool(market_open),
+            "demo_spot": is_demo_spot(symbol, spot),
+            "fake_source": is_fake_book_source(source),
+            "tip_trusted": bool(tip_trusted),
+        },
     }
 
 

@@ -255,6 +255,31 @@ def latest_prior_seal(symbol: str, active_expiry: str) -> dict[str, Any] | None:
         return None
 
 
+def delete_demo_spot_rows(symbol: str, expiry: str) -> int:
+    """Remove canned-demo spot rows for ``symbol``/``expiry``. Returns rows deleted.
+
+    Nifty demo prints at 24500, Bank Nifty 51400, Sensex 72382
+    (``data.demo.DEFAULT_DEMO_SPOTS``). Those overnight flaps are not migrations.
+    """
+    from data.demo import DEFAULT_DEMO_SPOTS
+
+    demo = DEFAULT_DEMO_SPOTS.get((symbol or "").upper())
+    if demo is None:
+        return 0
+    ensure_schema()
+    with _conn() as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM wall_expiry_snapshots
+            WHERE symbol=? AND expiry=? AND spot IS NOT NULL
+              AND ABS(spot - ?) <= 0.51
+            """,
+            (symbol.upper(), str(expiry), float(demo)),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
 def list_seals(symbol: str, *, limit: int = 12) -> list[dict[str, Any]]:
     ensure_schema()
     with _conn() as conn:

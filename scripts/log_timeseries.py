@@ -258,8 +258,11 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
             near_book_expired=bool(getattr(_lv, "near_book_expired", False)),
             active_expiry=_exp,
             strike_frames=_frames,
-            persist=True,
+            persist=True,  # gated inside pack: NSE session + non-demo only
             in_blast_window=_in_blast_window(ist),
+            source=getattr(data, "source", None),
+            market_open=_in_session(ist),
+            is_degraded=bool(getattr(data, "is_degraded", False)),
         )
         data.active_expiry = _pack.get("active_expiry")
         _cm, _pm = _pack.get("call") or {}, _pack.get("put") or {}
