@@ -49,6 +49,34 @@ def test_load_rec_sentinel_context_empty_when_no_bars(monkeypatch):
     assert sigs == []
 
 
+def test_load_rec_sentinel_context_falls_back_to_cash_1m(monkeypatch):
+    """14 Dec: FUT dark / late map — cash IDX_I 1m VWAP is an honest envelope."""
+    cash_bar = SimpleNamespace(
+        vwap=25405.0,
+        vwap_sigma_1=25450.0,
+        vwap_lower_1=25360.0,
+        close=25412.0,
+    )
+    seen: list[str] = []
+
+    def _bars(inst_id, **kw):
+        seen.append(inst_id)
+        if inst_id == "NIFTY-FUT":
+            return []
+        if inst_id == "NIFTY":
+            return [cash_bar]
+        return []
+
+    monkeypatch.setattr(web_server, "list_recent_bars", _bars)
+    monkeypatch.setattr(web_server, "list_recent_signals", lambda *a, **k: [])
+    latest, bars, sigs = web_server._load_rec_sentinel_context("NIFTY")
+    assert "NIFTY-FUT" in seen and "NIFTY" in seen
+    assert latest is cash_bar
+    assert bars == [cash_bar]
+    assert float(latest.vwap) > 0
+    assert sigs == []
+
+
 def test_generate_without_latest_bar_refuses_vwap_not_invented():
     """Contract: chain dash without Sentinel bar → VWAP refuse (12-Nov publisher bug)."""
     from analytics.trade_ideas import generate_trade_recommendations

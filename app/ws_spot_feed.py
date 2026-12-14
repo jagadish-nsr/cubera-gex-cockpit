@@ -447,6 +447,15 @@ def _resolve_futures_map(symbols=("NIFTY", "BANKNIFTY", "SENSEX")) -> dict[int, 
             return {}
 
 
+def warm_futures_map(symbols=("NIFTY", "BANKNIFTY", "SENSEX")) -> dict[int, dict]:
+    """Pre-open / checklist warm: pull scrip master and resolve the futures map now.
+
+    14 Dec: first resolve waited until ~09:53 tip re-arm → orderbook/footprint dark.
+    Idempotent per IST day via ``_resolve_futures_map`` cache.
+    """
+    return _resolve_futures_map(symbols)
+
+
 def _build_instrument_list(spot_ids: dict[str, int], fut_map: dict[int, dict]) -> list[dict]:
     """One flat subscription list: IDX_I spots (+ VIX) + FNO futures + active FNO options."""
     instr = [{"ExchangeSegment": _IDX_SEG, "SecurityId": str(sid)}
@@ -995,6 +1004,12 @@ def ensure_running(symbols: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX")) 
     global _THREAD
     if not _this_process_owns_feed():
         return
+    # Warm scrip master + futures map before the first reconnect so Full FUT
+    # subscribe is not blocked on a cold CDN/TLS hit at 09:15.
+    try:
+        warm_futures_map(symbols)
+    except Exception:  # noqa: BLE001
+        log.exception("pre-start futures map warm failed")
     with _THREAD_LOCK:
         if _THREAD is not None and _THREAD.is_alive():
             return

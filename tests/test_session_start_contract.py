@@ -455,6 +455,64 @@ def test_readiness_is_not_ready_while_any_chain_is_degraded(monkeypatch):
     assert payload["degrade_mode"] == "CHAIN_DEGRADED"
 
 
+def test_readiness_nse_scrape_burns_ready_strict_honesty(monkeypatch):
+    """14 Dec / 8 Dec: BOOK_NSE_SCRAPE must never paint ready=true."""
+    from app import readiness as rd
+    monkeypatch.setattr(rd, "_chain_probe", lambda s: _ok(symbol=s, degraded=False,
+                                                          has_snapshot=True, age_s=5.0))
+    monkeypatch.setattr(rd, "_spot_probe", lambda s: _ok(symbol=s, age_s=1.0, spot=1.0))
+    monkeypatch.setattr(rd, "_feed_probe", lambda: _ok())
+    monkeypatch.setattr(rd, "_circuit_probe", lambda s: _ok(state="CLOSED"))
+    monkeypatch.setattr(rd, "_ingest_probe", lambda: _ok(required=True))
+    monkeypatch.setattr(rd, "_token_probe", lambda: _ok())
+    monkeypatch.setattr(rd, "_nse_fallback_probe", lambda syms: {
+        "active": True, "ok": False, "reason": "book_from_nse_scrape:NIFTY,BANKNIFTY",
+        "symbols": ["NIFTY", "BANKNIFTY"],
+    })
+    monkeypatch.setattr(config, "is_spot_ingest_open", lambda *a, **k: True)
+    payload = rd.build_readiness(market_open=True)
+    assert payload["ready"] is False
+    assert any(str(r).startswith("book_from_nse_scrape") for r in payload["reasons"])
+    assert payload["degrade_mode"] == "BOOK_NSE_SCRAPE"
+
+
+def test_pre_open_checklist_fails_loud_on_no_expiries(monkeypatch):
+    """14 Dec: pre-open must fail when Dhan returns no expiries (entitlement)."""
+    from datetime import datetime
+    from app.admin.clock import IST
+    from app import session_checklist as sc
+
+    monkeypatch.setattr(
+        "app.readiness.build_readiness",
+        lambda **kw: {
+            "ready": True, "market_open": False, "reasons": [],
+            "degrade_mode": "OFF_SESSION",
+            "probes": {
+                "token": {"ok": True, "hours_left": 8.0, "reason": ""},
+                "chains": {}, "spots": {}, "feed": {"ok": False},
+                "circuits": {}, "ingest": {"ok": True, "required": False},
+                "nse_fallback": {"active": False, "ok": True, "reason": ""},
+            },
+        },
+    )
+    monkeypatch.setattr(sc, "_ideas_probe", lambda *a, **k: {
+        "ok": True, "count": 0, "summary": "", "reason": "no_batch_yet",
+    })
+    monkeypatch.setattr(sc, "_expiry_entitlement_probe", lambda *a, **k: {
+        "ok": False, "missing": ["NIFTY", "BANKNIFTY", "SENSEX"],
+        "per_symbol": {}, "reason": "no_expiries:NIFTY,BANKNIFTY,SENSEX (token/entitlement?)",
+    })
+    monkeypatch.setattr(sc, "_futures_map_probe", lambda **kw: {
+        "ok": True, "n": 3, "reason": "",
+    })
+    payload = sc.build_session_checklist(
+        now=datetime(2026, 12, 14, 8, 50, tzinfo=IST), version="test",
+    )
+    assert payload["pre_open"] is True
+    assert payload["pass"] is False
+    assert "dhan_expiries" in payload["failed"]
+
+
 def test_degraded_chain_off_session_does_not_fail_readiness(monkeypatch):
     rd = _stub_probes(monkeypatch, degraded={"NIFTY", "BANKNIFTY", "SENSEX"})
     assert rd.build_readiness(market_open=False)["ready"] is True

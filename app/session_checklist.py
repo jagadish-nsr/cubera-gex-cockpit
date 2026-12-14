@@ -41,6 +41,69 @@ def _ideas_probe(symbol: str = "NIFTY") -> dict[str, Any]:
         return {"ok": False, "count": 0, "summary": "", "reason": f"ideas_probe_error:{exc}"}
 
 
+_ENTITLEMENT_SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX")
+
+
+def _expiry_entitlement_probe(
+    symbols: tuple[str, ...] = _ENTITLEMENT_SYMBOLS,
+) -> dict[str, Any]:
+    """Live Dhan expiry-list probe — token hours ≠ Data API entitlement.
+
+    14 Dec: JWT looked fine while every index returned no expiries all day.
+    Uses ``force_live=True`` so a stale disk cache cannot greenwash entitlement.
+    Never invents expiries; NSE scrape is not a pass.
+    """
+    from data.dhan_live import fetch_expiry_list
+
+    per: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for sym in symbols:
+        try:
+            exps = fetch_expiry_list(sym, force_live=True) or []
+        except Exception as exc:  # noqa: BLE001 — checklist must not raise
+            per[sym] = {"ok": False, "n": 0, "error": f"{type(exc).__name__}: {exc}"}
+            missing.append(sym)
+            continue
+        n = len(exps)
+        ok = n > 0
+        per[sym] = {"ok": ok, "n": n, "error": "" if ok else "no expiries (token/entitlement?)"}
+        if not ok:
+            missing.append(sym)
+    return {
+        "ok": len(missing) == 0,
+        "missing": missing,
+        "per_symbol": per,
+        "reason": (
+            ""
+            if not missing
+            else "no_expiries:" + ",".join(missing) + " (token/entitlement?)"
+        ),
+    }
+
+
+def _futures_map_probe(*, warm: bool = True) -> dict[str, Any]:
+    """Scrip-master futures map — empty map means Full FUT / orderbook / footprint dark."""
+    try:
+        from app.ws_spot_feed import get_status, warm_futures_map
+
+        n = 0
+        if warm:
+            fmap = warm_futures_map()
+            n = len(fmap or {})
+        else:
+            n = int((get_status() or {}).get("fut_map_n") or 0)
+        st = get_status() or {}
+        ok = n > 0
+        return {
+            "ok": ok,
+            "n": n,
+            "ws_error": st.get("ws_error"),
+            "reason": "" if ok else "futures_map_empty",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "n": 0, "ws_error": str(exc), "reason": f"futures_map_probe_error:{exc}"}
+
+
 def build_session_checklist(
     *,
     now: datetime | None = None,
@@ -87,6 +150,48 @@ def build_session_checklist(
             else (token.get("reason") or (f"hours_left={hours}" if hours is not None else "token_unknown"))
         ),
         "skipped": not token_gate_active,
+    })
+
+    # Token hours ≠ Data API entitlement. Probe live expiry lists pre-open / session.
+    entitlement = (
+        _expiry_entitlement_probe()
+        if token_gate_active
+        else {"ok": True, "missing": [], "per_symbol": {}, "reason": "off_gate"}
+    )
+    checks.append({
+        "id": "dhan_expiries",
+        "label": "Dhan expiry entitlement (NIFTY/BN/SX)",
+        "ok": (not token_gate_active) or bool(entitlement.get("ok")),
+        "detail": (
+            "off_gate"
+            if not token_gate_active
+            else (entitlement.get("reason") or "expiries_ok")
+        ),
+        "skipped": not token_gate_active,
+    })
+
+    # Warm scrip/futures map on every gated checklist hit; fail loud after 09:16.
+    after_futmap_deadline = now.time().replace(tzinfo=None) >= time(9, 16)
+    futmap_gate = bool(token_gate_active)
+    futmap = _futures_map_probe(warm=futmap_gate) if futmap_gate else {
+        "ok": True, "n": 0, "reason": "off_gate",
+    }
+    # After 09:16 in session, empty map is a hard fail. Pre-open still warms.
+    futmap_must_pass = bool(market_open and after_futmap_deadline)
+    checks.append({
+        "id": "futures_map",
+        "label": "Futures map resolved (scrip master)",
+        "ok": (not futmap_must_pass) or bool(futmap.get("ok")),
+        "detail": (
+            "before_09:16"
+            if token_gate_active and not after_futmap_deadline
+            else (
+                "off_gate"
+                if not token_gate_active
+                else (futmap.get("reason") or f"n={futmap.get('n')}")
+            )
+        ),
+        "skipped": not futmap_must_pass,
     })
 
     checks.append({
