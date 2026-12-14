@@ -2934,6 +2934,25 @@ body {
   border: 1px solid var(--line);
   background: var(--surface-2);
 }
+#orderbook-heatmap-card:fullscreen {
+  background: var(--surface);
+  padding: 16px 18px;
+  overflow: auto;
+  border-radius: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+#orderbook-heatmap-card:fullscreen .ob-grid {
+  min-height: calc(100vh - 160px);
+  align-items: stretch;
+}
+#orderbook-heatmap-card:fullscreen .ob-canvas-wrap {
+  min-height: calc(100vh - 180px);
+}
+#orderbook-heatmap-card:fullscreen .ob-dom-rows {
+  max-height: calc(100vh - 260px);
+}
 .ob-dom-panel {
   display: flex;
   flex-direction: column;
@@ -3053,18 +3072,111 @@ body {
   margin-bottom: 12px;
   padding: 12px 14px;
 }
+
+/* OrderFlow heatmap + footprint insights (persisted levels) */
+.orderflow-insights-card {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+}
+.ofi-levels-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  min-height: 22px;
+}
+.ofi-level-chip {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.ofi-level-chip.is-buy {
+  border-color: color-mix(in srgb, var(--go) 45%, var(--line));
+  color: var(--go);
+}
+.ofi-level-chip.is-sell {
+  border-color: color-mix(in srgb, var(--stop) 45%, var(--line));
+  color: var(--stop);
+}
+.ofi-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 8px 0;
+}
+.ofi-row {
+  display: grid;
+  grid-template-columns: 72px 78px 88px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  font-size: 0.72rem;
+  padding: 4px 2px;
+}
+.ofi-row .ofi-lvl {
+  font-family: var(--mono);
+  font-weight: 750;
+  color: var(--ink);
+}
+.ofi-row .ofi-time {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  font-weight: 650;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.ofi-row .ofi-type {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  color: var(--ink-mute);
+  word-break: break-word;
+}
+.ofi-row .ofi-sum {
+  color: var(--ink-mute);
+  line-height: 1.35;
+}
+.ofi-row.is-buy .ofi-lvl { color: var(--go); }
+.ofi-row.is-sell .ofi-lvl { color: var(--stop); }
+.ofi-row.is-thin-note {
+  grid-template-columns: 1fr;
+  color: var(--warn);
+  font-weight: 650;
+}
 .fp-canvas-wrap {
   width: 100%;
-  overflow-x: auto;
+  max-height: min(420px, 55vh);
+  overflow: auto;
+  overscroll-behavior: contain;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   padding: 6px 0;
+  -webkit-overflow-scrolling: touch;
 }
 .fp-canvas-wrap canvas {
   display: block;
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--surface-2);
+}
+#footprint-5m-card:fullscreen {
+  background: var(--surface);
+  padding: 16px 18px;
+  overflow: auto;
+  border-radius: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+#footprint-5m-card:fullscreen .fp-canvas-wrap {
+  max-height: calc(100vh - 180px);
 }
 .fp-footer {
   display: flex;

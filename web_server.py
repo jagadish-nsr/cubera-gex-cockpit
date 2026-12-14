@@ -3285,6 +3285,34 @@ async def get_strike_heatmap(
         })
 
 
+@app.get("/api/orderflow-insights")
+async def get_orderflow_insights(
+    symbol: Optional[str] = None,
+    day: Optional[str] = None,
+    refresh: bool = True,
+    all_symbols: bool = False,
+):
+    """Heatmap + footprint insights with persisted price levels (FUT).
+
+    Default: active symbol. Pass ``all_symbols=1`` for Nifty + Bank Nifty + Sensex.
+    Insights upsert into ``orderflow_tape.db`` with level / level_lo / level_hi.
+    """
+    try:
+        from app.orderflow_insights import get_insights_payload
+        if all_symbols or (symbol or "").strip().upper() in ("ALL", "*"):
+            return await asyncio.to_thread(get_insights_payload, None, day=day, refresh=refresh)
+        sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+        return await asyncio.to_thread(get_insights_payload, sym, day=day, refresh=refresh)
+    except Exception as exc:
+        log.warning("orderflow insights: %s", exc)
+        return JSONResponse(status_code=500, content={
+            "session_date": day,
+            "insights": [],
+            "levels": [],
+            "error": str(exc),
+        })
+
+
 @app.get("/api/liquidation")
 async def get_liquidation_map(symbol: Optional[str] = None):
     """Margin-stress bins for the latest local futures session. No network."""

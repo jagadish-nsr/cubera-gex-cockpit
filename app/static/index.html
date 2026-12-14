@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.73">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.74">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -793,6 +793,7 @@
                   <span id="ob-hover-readout" class="ob-hover-readout">Hover chart to inspect</span>
                   <button type="button" id="ob-expand-dom" class="sm-filter-btn" hidden>Expand 20L</button>
                   <button type="button" id="ob-pause-btn" class="sm-filter-btn">Pause feed</button>
+                  <button type="button" id="ob-maximize-btn" class="sm-filter-btn" title="Maximize orderbook heatmap">⛶ Maximize</button>
                 </div>
               </div>
               <div class="ob-grid">
@@ -846,8 +847,9 @@
                     <button type="button" class="sm-filter-btn" data-fp-inst="ATM_PE" aria-selected="false">ATM PE</button>
                   </div>
                   <button type="button" id="fp-bin-toggle" class="sm-filter-btn" title="Toggle bin step (1x / 2x)">Bin 1×</button>
+                  <button type="button" id="fp-maximize-btn" class="sm-filter-btn" title="Maximize footprint card">⛶ Maximize</button>
                 </div>
-                <span id="fp-cell-readout" class="ob-hover-readout">Hover any cell to inspect Bid × Ask</span>
+                <span id="fp-cell-readout" class="ob-hover-readout">Hover any cell to inspect Bid × Ask · scroll for more</span>
               </div>
               <div class="fp-canvas-wrap">
                 <canvas id="footprint-5m-canvas" role="img" aria-label="5-minute footprint candlestick chart"></canvas>
@@ -901,6 +903,24 @@
                   <span id="shm-leg-hi">Call-heavy (+)</span>
                 </span>
               </div>
+            </section>
+
+            <section class="ladder-card orderflow-insights-card" id="orderflow-insights-card" aria-label="Orderflow heatmap and footprint insights">
+              <div class="structural-map-head">
+                <div class="structural-map-title-group">
+                  <h3>OrderFlow levels</h3>
+                  <span id="ofi-meta-pill" class="structural-map-mode-pill">Heatmap · Footprint</span>
+                </div>
+                <div class="structural-map-pills">
+                  <span id="ofi-cov-pill" class="structural-map-meta-pill">Coverage —</span>
+                  <span id="ofi-n-pill" class="structural-map-spot-pill">0 levels</span>
+                </div>
+              </div>
+              <div id="ofi-levels-row" class="ofi-levels-row" aria-label="Persisted insight price levels"></div>
+              <div id="ofi-list" class="ofi-list">
+                <div class="structural-map-empty">Waiting for heatmap / footprint tape…</div>
+              </div>
+              <p id="ofi-note" class="structural-map-summary" style="margin-top:6px">Persisted location map from depth stacks + 5m footprint. Not a direction call.</p>
             </section>
           </div>
 
@@ -3683,7 +3703,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=7.08"></script>
+  <script src="/static/js/cockpit.js?v=7.09"></script>
 </body>
 
 </html>

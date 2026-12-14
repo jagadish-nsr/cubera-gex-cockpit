@@ -4824,6 +4824,34 @@
         if (state.obPayload) renderOrderbookDom(state.obPayload);
       });
     }
+    const maxBtn = document.getElementById("ob-maximize-btn");
+    if (maxBtn && !maxBtn.dataset.bound) {
+      maxBtn.dataset.bound = "1";
+      maxBtn.addEventListener("click", () => {
+        window.toggleOrderbookHeatmapFullscreen();
+      });
+    }
+    if (!window._obFsBound) {
+      window._obFsBound = true;
+      document.addEventListener("fullscreenchange", () => {
+        const obCard = document.getElementById("orderbook-heatmap-card");
+        const fpCard = document.getElementById("footprint-5m-card");
+        const obBtn = document.getElementById("ob-maximize-btn");
+        const fpBtn = document.getElementById("fp-maximize-btn");
+        const fs = document.fullscreenElement;
+        if (obBtn) obBtn.textContent = fs === obCard ? "⛶ Exit" : "⛶ Maximize";
+        if (fpBtn) fpBtn.textContent = fs === fpCard ? "⛶ Exit" : "⛶ Maximize";
+        if (fs === obCard || (obCard && !fs)) {
+          requestAnimationFrame(() => {
+            drawOrderbookHeatmap();
+            if (state.obPayload) renderOrderbookDom(state.obPayload);
+          });
+        }
+        if (fs === fpCard || (fpCard && !fs)) {
+          requestAnimationFrame(() => drawFootprint5m());
+        }
+      });
+    }
     const canvas = document.getElementById("orderbook-hm-canvas");
     if (canvas && !canvas.dataset.bound) {
       canvas.dataset.bound = "1";
@@ -4961,6 +4989,34 @@
     if (rowsEl) rowsEl.innerHTML = bboHtml + rowHtml.join("");
   }
 
+  window.toggleOrderbookHeatmapFullscreen = function () {
+    const card = document.getElementById("orderbook-heatmap-card");
+    if (!card) return;
+    if (document.fullscreenElement === card) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().then(() => card.requestFullscreen().catch(() => { })).catch(() => { });
+      return;
+    }
+    card.requestFullscreen().catch(() => { });
+  };
+
+  window.toggleFootprintFullscreen = function () {
+    const card = document.getElementById("footprint-5m-card");
+    if (!card) return;
+    if (document.fullscreenElement === card) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().then(() => card.requestFullscreen().catch(() => { })).catch(() => { });
+      return;
+    }
+    card.requestFullscreen().catch(() => { });
+  };
+
   function drawOrderbookHeatmap() {
     const canvas = document.getElementById("orderbook-hm-canvas");
     if (!canvas) return;
@@ -4968,8 +5024,15 @@
     const slices = Array.isArray(p.slices) ? p.slices : [];
     const pal = _obTheme();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const card = document.getElementById("orderbook-heatmap-card");
+    const maximized = document.fullscreenElement === card;
     const cssW = canvas.parentElement ? (canvas.parentElement.clientWidth || 560) : 560;
-    const cssH = window.innerWidth < 640 ? 170 : 228;
+    let cssH = window.innerWidth < 640 ? 170 : 228;
+    if (maximized) {
+      const wrap = canvas.parentElement;
+      const wrapH = wrap ? wrap.clientHeight : 0;
+      cssH = Math.max(360, wrapH > 40 ? wrapH - 8 : Math.floor(window.innerHeight * 0.72));
+    }
     canvas.width = Math.floor(cssW * dpr);
     canvas.height = Math.floor(cssH * dpr);
     canvas.style.height = `${cssH}px`;
@@ -5237,8 +5300,8 @@
     });
     if (!Number.isFinite(minP) || !Number.isFinite(maxP)) return [];
     const prices = [];
-    // Cap visible vertical grid rows around the active bar range so canvas stays readable
-    const maxRows = 14;
+    // Prefer full session range; wrap scrolls when tall. Soft cap keeps pathological bins sane.
+    const maxRows = 48;
     const step = binPts;
     let lo = Math.floor(minP / step) * step;
     let hi = Math.ceil(maxP / step) * step;
@@ -5305,6 +5368,13 @@
           } catch (e) { }
         }
         refreshFootprint5m(state.symbol);
+      });
+    }
+    const fpMaxBtn = document.getElementById("fp-maximize-btn");
+    if (fpMaxBtn && !fpMaxBtn.dataset.bound) {
+      fpMaxBtn.dataset.bound = "1";
+      fpMaxBtn.addEventListener("click", () => {
+        window.toggleFootprintFullscreen();
       });
     }
     const canvas = document.getElementById("footprint-5m-canvas");
@@ -5626,7 +5696,7 @@
       if (ix >= 0) bars[ix] = incoming;
       else {
         bars.push(incoming);
-        if (bars.length > 10) bars.shift();
+        if (bars.length > 18) bars.shift();
       }
     }
     drawFootprint5m();
@@ -5639,7 +5709,7 @@
     const bp = _fpActiveBinPts();
     const win = state.window || "current_week";
     try {
-      const res = await fetch(`/api/footprint-5m?symbol=${encodeURIComponent(sym)}&instrument=${encodeURIComponent(inst)}&bin_pts=${encodeURIComponent(bp)}&bars=10&window=${encodeURIComponent(win)}`);
+      const res = await fetch(`/api/footprint-5m?symbol=${encodeURIComponent(sym)}&instrument=${encodeURIComponent(inst)}&bin_pts=${encodeURIComponent(bp)}&bars=18&window=${encodeURIComponent(win)}`);
       const data = await res.json().catch(() => ({}));
       if ((state.symbol || "").toUpperCase() !== sym || (state.fpInstrument || "FUT") !== inst) return;
       state.fpPayload = data;
@@ -5647,6 +5717,138 @@
     } catch (err) {
       state.fpPayload = { symbol: sym, instrument: inst, bin_pts: bp, bars: [] };
       drawFootprint5m();
+    }
+  }
+
+  function _ofiTypeShort(t) {
+    const s = String(t || "");
+    if (s.startsWith("FP_")) return s.replace(/^FP_/, "FP·");
+    if (s.startsWith("HM_")) return s.replace(/^HM_/, "HM·");
+    if (s.startsWith("CROSS_")) return s.replace(/^CROSS_/, "X·");
+    return s || "—";
+  }
+
+  function _ofiTimeRange(ins) {
+    const a = String(ins.time_first || "").trim();
+    const b = String(ins.time_last || ins.time_ist || "").trim();
+    if (a && b && a !== b) return `${a}–${b}`;
+    return b || a || "—";
+  }
+
+  function paintOrderflowInsights(payload, symbol) {
+    const list = document.getElementById("ofi-list");
+    const levelsRow = document.getElementById("ofi-levels-row");
+    const covPill = document.getElementById("ofi-cov-pill");
+    const nPill = document.getElementById("ofi-n-pill");
+    const metaPill = document.getElementById("ofi-meta-pill");
+    const noteEl = document.getElementById("ofi-note");
+    if (!list || !levelsRow) return;
+    const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
+    const by = (payload && payload.by_symbol) || {};
+    const pack = by[sym] || payload || {};
+    const insights = Array.isArray(pack.insights)
+      ? pack.insights
+      : (Array.isArray(payload && payload.insights) ? payload.insights.filter((i) => !i.symbol || i.symbol === sym) : []);
+    const cov = pack.coverage || {};
+    const levels = Array.isArray(pack.levels) ? pack.levels : [];
+    if (metaPill) metaPill.textContent = `${sym}-FUT · persisted`;
+    if (covPill) {
+      const thin = Boolean(cov.thin);
+      const nDepth = Number(cov.depth_slices || 0);
+      const nFp = Number(cov.footprint_bars || 0);
+      covPill.textContent = thin
+        ? `Thin · ${nDepth} depth · ${nFp} fp`
+        : `${nDepth} depth · ${nFp} fp`;
+    }
+    if (nPill) nPill.textContent = `${levels.length} level${levels.length === 1 ? "" : "s"}`;
+    if (noteEl) {
+      noteEl.textContent = cov.note
+        || (payload && payload.disclaimer)
+        || "Persisted location map from depth stacks + 5m footprint. Not a direction call.";
+    }
+
+    levelsRow.innerHTML = "";
+    const metaByLevel = {};
+    insights.forEach((ins) => {
+      const lvl = Number(ins.level);
+      if (!Number.isFinite(lvl)) return;
+      const side = String(ins.side || "").toLowerCase();
+      const tr = _ofiTimeRange(ins);
+      const cur = metaByLevel[lvl] || { side: "", times: [] };
+      if (side) cur.side = side;
+      if (tr && tr !== "—") cur.times.push(tr);
+      metaByLevel[lvl] = cur;
+    });
+    levels.slice(0, 16).forEach((lvl) => {
+      const chip = document.createElement("span");
+      const meta = metaByLevel[Number(lvl)] || {};
+      const side = meta.side || "";
+      const tLabel = (meta.times && meta.times[0]) || "";
+      chip.className = `ofi-level-chip${side === "buy" ? " is-buy" : side === "sell" ? " is-sell" : ""}`;
+      chip.textContent = tLabel
+        ? `${Number(lvl).toLocaleString("en-IN")} · ${tLabel}`
+        : Number(lvl).toLocaleString("en-IN");
+      chip.title = `Persisted OrderFlow level ${lvl}${tLabel ? ` @ ${tLabel}` : ""}`;
+      levelsRow.appendChild(chip);
+    });
+
+    list.innerHTML = "";
+    if (cov.thin || cov.open_gap) {
+      const warn = document.createElement("div");
+      warn.className = "ofi-row is-thin-note";
+      warn.textContent = cov.note || "Coverage thin — levels provisional.";
+      list.appendChild(warn);
+    }
+    if (!insights.length) {
+      const empty = document.createElement("div");
+      empty.className = "structural-map-empty";
+      empty.textContent = "No persisted heatmap/footprint levels yet for this session.";
+      list.appendChild(empty);
+      return;
+    }
+    insights.slice(0, 18).forEach((ins) => {
+      const row = document.createElement("div");
+      const side = String(ins.side || "").toLowerCase();
+      row.className = `ofi-row${side === "buy" ? " is-buy" : side === "sell" ? " is-sell" : ""}`;
+      const lvl = Number(ins.level);
+      const lo = ins.level_lo != null ? Number(ins.level_lo) : null;
+      const hi = ins.level_hi != null ? Number(ins.level_hi) : null;
+      let lvlTxt = Number.isFinite(lvl) ? lvl.toLocaleString("en-IN") : "—";
+      if (Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi) {
+        lvlTxt = `${lo.toLocaleString("en-IN")}–${hi.toLocaleString("en-IN")}`;
+      }
+      const lvlEl = document.createElement("div");
+      lvlEl.className = "ofi-lvl";
+      lvlEl.textContent = lvlTxt;
+      const timeEl = document.createElement("div");
+      timeEl.className = "ofi-time";
+      timeEl.textContent = _ofiTimeRange(ins);
+      const typeEl = document.createElement("div");
+      typeEl.className = "ofi-type";
+      typeEl.textContent = _ofiTypeShort(ins.insight_type);
+      const sumEl = document.createElement("div");
+      sumEl.className = "ofi-sum";
+      sumEl.textContent = ins.summary || "";
+      row.appendChild(lvlEl);
+      row.appendChild(timeEl);
+      row.appendChild(typeEl);
+      row.appendChild(sumEl);
+      list.appendChild(row);
+    });
+  }
+
+  async function refreshOrderflowInsights(symbol) {
+    const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
+    try {
+      // Refresh all three FUT books so Sensex thin coverage is visible even when Nifty is selected.
+      const res = await fetch(`/api/orderflow-insights?all_symbols=1&refresh=1`);
+      const data = await res.json().catch(() => ({}));
+      if ((state.symbol || "").toUpperCase() !== sym) return;
+      state.ofiPayload = data;
+      paintOrderflowInsights(data, sym);
+    } catch (err) {
+      state.ofiPayload = { insights: [], levels: [], by_symbol: {} };
+      paintOrderflowInsights(state.ofiPayload, sym);
     }
   }
 
@@ -7750,6 +7952,7 @@
       refreshStrikeHeatmap(requestedSym);
       refreshOrderbookHeatmap(requestedSym);
       refreshFootprint5m(requestedSym);
+      refreshOrderflowInsights(requestedSym);
       const res = await fetch(`/api/cockpit-data?symbol=${encodeURIComponent(ctx.symbol)}&window=${encodeURIComponent(ctx.window)}`);
       const data = await res.json().catch(() => ({}));
       if (!(await noteFetchResult("Cockpit", res, data))) {
