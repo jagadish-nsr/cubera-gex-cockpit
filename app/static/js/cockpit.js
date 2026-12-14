@@ -4290,7 +4290,16 @@
   /** IST stamp for wall migration edges: DDMMM-HH:MM (e.g. 13Dec-21:30). */
   function _wallSparkWhen(ts) {
     if (!ts) return "";
-    const d = new Date(String(ts).replace(/Z$/, "Z"));
+    let raw = String(ts).trim();
+    // Normalize "2026-12-14 10:10:20.010373+00:00" / missing Z into a parseable UTC instant.
+    if (/^\d{4}-\d{2}-\d{2} /.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+      raw = raw.replace(" ", "T") + "Z";
+    } else if (/^\d{4}-\d{2}-\d{2} /.test(raw)) {
+      raw = raw.replace(" ", "T");
+    } else if (/^\d{4}-\d{2}-\d{2}T/.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+      raw += "Z";
+    }
+    const d = new Date(raw);
     if (!Number.isFinite(d.getTime())) return "";
     const parts = new Intl.DateTimeFormat("en-GB", {
       timeZone: "Asia/Kolkata",
@@ -4305,10 +4314,13 @@
       return p ? p.value : "";
     };
     const day = pick("day");
+    // en-GB short month is "Dec"; strip trailing dot if a locale adds one.
     const month = (pick("month") || "").replace(/\./g, "");
-    const hour = pick("hour");
+    let hour = pick("hour");
     const minute = pick("minute");
     if (!day || !month || !hour || !minute) return "";
+    // Some engines emit "24" for 00:xx under hour12:false — normalize.
+    if (hour === "24") hour = "00";
     return `${day}${month}-${hour}:${minute}`;
   }
 

@@ -257,6 +257,8 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
             magnet=getattr(_lv, "magnet", None),
             near_book_expired=bool(getattr(_lv, "near_book_expired", False)),
             active_expiry=_exp,
+            oi_asof=str(getattr(_lv, "oi_timestamp", None) or "") or None,
+            fetched_at=getattr(data, "fetched_at", None),
             strike_frames=_frames,
             persist=True,  # gated inside pack: NSE session + non-demo only
             in_blast_window=_in_blast_window(ist),

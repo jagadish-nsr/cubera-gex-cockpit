@@ -219,6 +219,61 @@ def test_spark_collapses_repeats_and_marks_migration_time():
     assert events[0]["migrated_at"] == "2026-04-14T04:15:00Z"
 
 
+def test_spark_drops_open_auction_thrash_under_hold():
+    """1-minute put-wall flaps at the open must not appear as migration edges."""
+    base = datetime(2026, 12, 14, 3, 45, tzinfo=timezone.utc)  # 09:15 IST
+    sequence = [
+        (0, 25900),
+        (30, 25900),  # held before open noise
+        (45, 25700),
+        (46, 26000),
+        (47, 25800),
+        (48, 26000),
+        (53, 25900),
+        (80, 25900),  # stable again
+    ]
+    hist = []
+    for mins, pw in sequence:
+        hist.append({
+            "timestamp_utc": (base + timedelta(minutes=mins - 45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if mins >= 45 else (base + timedelta(minutes=mins - 45)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "put_wall": pw,
+            "pw_state": "CONTESTED",
+            "pw_dom": 0.51,
+        })
+    # Rebuild with clear absolute times: 08:45 hold 25900, then 09:15.. thrash, then 09:23+ stable
+    hist = []
+    t0 = datetime(2026, 12, 14, 3, 15, tzinfo=timezone.utc)  # 08:45 IST
+    for i, pw in enumerate([25900, 25900, 25900]):
+        hist.append({
+            "timestamp_utc": (t0 + timedelta(minutes=i * 10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "put_wall": pw, "pw_state": "CONTESTED", "pw_dom": 0.51,
+        })
+    open_t = datetime(2026, 12, 14, 3, 45, tzinfo=timezone.utc)
+    for i, pw in enumerate([25700, 26000, 25800, 26000]):
+        hist.append({
+            "timestamp_utc": (open_t + timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "put_wall": pw, "pw_state": "CONTESTED", "pw_dom": 0.51,
+        })
+    # 26000 then settles to 25900 and holds
+    hist.append({
+        "timestamp_utc": (open_t + timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "put_wall": 25900, "pw_state": "CONTESTED", "pw_dom": 0.55,
+    })
+    hist.append({
+        "timestamp_utc": (open_t + timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "put_wall": 25900, "pw_state": "CONTESTED", "pw_dom": 0.55,
+    })
+    spark = wm.spark_from_history(hist, wall_key="put_wall", state_key="pw_state")
+    strikes = [p["strike"] for p in spark]
+    assert 25700 not in strikes
+    assert 25800 not in strikes
+    assert strikes[0] == 25900
+    assert strikes[-1] == 25900
+    # At most one intermediate confirmed title if any 26000 held long enough — here none did.
+    assert strikes == [25900, 25900] or strikes == [25900]
+
+
 def test_append_and_load_ledger(tmp_path, monkeypatch):
     import data.journal.wall_expiry_store as store
 

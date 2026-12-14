@@ -483,24 +483,51 @@ def build_side_migration(
     )
 
 
+# Open/near-balance put|call peaks can flip every poll. A title must hold at
+# least this long before the spark treats it as a real migration edge.
+MIN_MIGRATE_HOLD_MIN = 5.0
+
+
+def _row_book_ts(row: dict[str, Any]) -> str:
+    """Timestamp for spark edges.
+
+    Prefer explicit ``book_ts`` (chain/OI clock written at persist). Do **not**
+    fall back to raw ``oi_asof`` / ``fetched_at`` on older rows — a stale Dec-11
+    OI stamp on a Dec-14 poll made the path show the wrong day. Ledger
+    ``timestamp_utc`` is the honest fallback for those rows.
+    """
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    for raw in (
+        row.get("book_ts"),
+        (payload or {}).get("book_ts"),
+        row.get("timestamp_utc"),
+        row.get("ts"),
+    ):
+        if raw in (None, ""):
+            continue
+        parsed = _parse_ts(raw)
+        if parsed is not None:
+            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return str(raw)
+    return ""
+
+
 def spark_from_history(
     history: Sequence[dict[str, Any]],
     *,
     wall_key: str,
     state_key: str | None = None,
     limit: int = 48,
+    min_hold_min: float = MIN_MIGRATE_HOLD_MIN,
 ) -> list[dict[str, Any]]:
     """Migration-edge path for the expiry spark (oldest → newest).
 
-    The ledger stores one row per poll, so the same wall repeats. The spark
-    collapses consecutive identical strikes: one point when a title is first
-    seen (``since``), and a new point only when the named wall changes
-    (``migrated_at`` + ``from_strike``). Poll timestamps stay on every ledger
-    row for dwell; they are not repeated in the path.
+    Collapses consecutive identical strikes, then drops title flips that did
+    not hold for ``min_hold_min`` (open-auction thrash). Timestamps prefer the
+    chain/OI book time when the ledger row carried one.
     """
     rows = list(history)
-    out: list[dict[str, Any]] = []
-    prev_strike: float | None = None
+    runs: list[dict[str, Any]] = []
     for row in rows:
         try:
             strike = float(row.get(wall_key) or 0)
@@ -508,7 +535,7 @@ def spark_from_history(
             continue
         if strike <= 0:
             continue
-        ts = str(row.get("timestamp_utc") or row.get("ts") or "")
+        ts = _row_book_ts(row) or str(row.get("timestamp_utc") or row.get("ts") or "")
         dom_key = "cw_dom" if "call" in wall_key else "pw_dom"
         dom = None
         if row.get(dom_key) not in (None, ""):
@@ -518,43 +545,69 @@ def spark_from_history(
                 dom = None
         state = str(row[state_key]) if state_key and row.get(state_key) else None
 
-        if prev_strike is None:
-            pt: dict[str, Any] = {
-                "strike": int(round(strike)),
-                "since": ts,
-                "ts": ts,
-            }
+        if runs and abs(float(runs[-1]["strike"]) - strike) < 1e-6:
+            runs[-1]["last_seen"] = ts
             if state:
-                pt["state"] = state
+                runs[-1]["state"] = state
             if dom is not None:
-                pt["dom"] = dom
-            out.append(pt)
-            prev_strike = strike
+                runs[-1]["dom"] = dom
             continue
 
-        if abs(strike - prev_strike) < 1e-6:
-            # Same title — refresh dwell tip state/dom on the last edge only.
-            if out:
-                if state:
-                    out[-1]["state"] = state
-                if dom is not None:
-                    out[-1]["dom"] = dom
-                out[-1]["last_seen"] = ts
-            continue
-
-        pt = {
+        runs.append({
             "strike": int(round(strike)),
-            "from_strike": int(round(prev_strike)),
-            "migrated_at": ts,
             "since": ts,
+            "last_seen": ts,
             "ts": ts,
+            "state": state,
+            "dom": dom,
+        })
+
+    if not runs:
+        return []
+
+    def _held_min(run: dict[str, Any]) -> float:
+        a = _parse_ts(run.get("since"))
+        b = _parse_ts(run.get("last_seen"))
+        if a is None or b is None:
+            return 0.0
+        return max(0.0, (b - a).total_seconds() / 60.0)
+
+    out: list[dict[str, Any]] = []
+    for i, run in enumerate(runs):
+        is_last = i == len(runs) - 1
+        held = _held_min(run)
+        if i == 0:
+            pt = {
+                "strike": run["strike"],
+                "since": run["since"],
+                "ts": run["since"],
+                "last_seen": run["last_seen"],
+            }
+            if run.get("state"):
+                pt["state"] = run["state"]
+            if run.get("dom") is not None:
+                pt["dom"] = run["dom"]
+            out.append(pt)
+            continue
+        # Keep stable titles and the current tip (even if still young).
+        if held < float(min_hold_min) and not is_last:
+            continue
+        prev = out[-1]["strike"] if out else None
+        pt = {
+            "strike": run["strike"],
+            "from_strike": prev,
+            "migrated_at": run["since"],
+            "since": run["since"],
+            "ts": run["since"],
+            "last_seen": run["last_seen"],
         }
-        if state:
-            pt["state"] = state
-        if dom is not None:
-            pt["dom"] = dom
+        if run.get("state"):
+            pt["state"] = run["state"]
+        if run.get("dom") is not None:
+            pt["dom"] = run["dom"]
+        if held < float(min_hold_min) and is_last:
+            pt["provisional"] = True
         out.append(pt)
-        prev_strike = strike
 
     if limit and len(out) > limit:
         out = out[-limit:]
@@ -776,6 +829,7 @@ def compute_wall_expiry_pack(
     near_book_expired: bool,
     active_expiry: str | None,
     oi_asof: str | None = None,
+    fetched_at: Any = None,
     strike_frames: Sequence[pd.DataFrame] | None = None,
     persist: bool = True,
     now: datetime | None = None,
@@ -788,7 +842,12 @@ def compute_wall_expiry_pack(
     from data.journal import wall_expiry_store as store
 
     now = now or datetime.now(timezone.utc)
-    ts_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Prefer the chain/OI clock for ledger stamps so the spark shows book time,
+    # not the cockpit poll second (which made open-auction flaps look "live").
+    book_dt = _parse_ts(oi_asof) or _parse_ts(fetched_at) or now
+    if book_dt.tzinfo is None:
+        book_dt = book_dt.replace(tzinfo=timezone.utc)
+    ts_utc = book_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     expiry = (active_expiry or "").strip() or "unknown"
     expired = bool(near_book_expired)
 
@@ -943,8 +1002,11 @@ def compute_wall_expiry_pack(
                     "cw_character": cw_char,
                     "pw_character": pw_char,
                     "oi_asof": oi_asof,
+                    "fetched_at": str(fetched_at) if fetched_at is not None else None,
+                    "book_ts": ts_utc,
                     "source": source,
                     "market_open": bool(market_open),
+                    "poll_ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 },
             )
             history = filter_trusted_history(
