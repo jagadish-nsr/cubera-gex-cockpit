@@ -861,6 +861,47 @@
                 </span>
               </div>
             </section>
+
+            <section class="ladder-card strike-heatmap-card" id="strike-heatmap-card" aria-label="Strike heatmap">
+              <div class="structural-map-head">
+                <div class="structural-map-title-group">
+                  <h3>Strike heatmap</h3>
+                  <span id="shm-mode-badge" class="structural-map-mode-pill">Strike × Expiry</span>
+                </div>
+                <div class="structural-map-pills">
+                  <span id="shm-status-pill" class="structural-map-meta-pill" hidden>—</span>
+                  <span id="shm-spot-pill" class="structural-map-spot-pill">Spot —</span>
+                </div>
+              </div>
+              <div class="ob-controls-row">
+                <div class="shm-controls-left">
+                  <div id="shm-mode-tabs" class="structural-map-filters" role="tablist" aria-label="Strike heatmap axis">
+                    <button type="button" role="tab" class="sm-filter-btn active" data-shm-mode="expiry" aria-selected="true">Strike × Expiry</button>
+                    <button type="button" role="tab" class="sm-filter-btn" data-shm-mode="time" aria-selected="false">Strike × Time</button>
+                  </div>
+                  <select id="shm-metric-select" class="shm-select" aria-label="Strike heatmap metric">
+                    <option value="net_gex">Call−Put GEX</option>
+                    <option value="gross_gex">Gross |GEX|</option>
+                    <option value="net_dex">Net DEX (Inventory)</option>
+                    <option value="net_oi">Put−Call OI</option>
+                    <option value="net_doi">Put−Call ΔOI</option>
+                    <option value="iv">Implied Vol (%)</option>
+                  </select>
+                </div>
+                <span id="shm-hover-readout" class="ob-hover-readout">Hover a cell to inspect strike, GEX, OI &amp; IV</span>
+              </div>
+              <div class="shm-canvas-wrap">
+                <canvas id="strike-heatmap-canvas" role="img" aria-label="2D Strike Heatmap"></canvas>
+              </div>
+              <div class="shm-footer">
+                <span id="shm-note">Per-strike exposure under short_call_short_put. Call−put balance: positive = call-heavy, negative = put-heavy.</span>
+                <span class="shm-legend">
+                  <span id="shm-leg-lo">Put-heavy (−)</span>
+                  <span id="shm-leg-grad" class="shm-grad"></span>
+                  <span id="shm-leg-hi">Call-heavy (+)</span>
+                </span>
+              </div>
+            </section>
           </div>
 
           <!-- TradingView Chart Card for Selected Index (1m, 5min, 15m Timeframes) -->

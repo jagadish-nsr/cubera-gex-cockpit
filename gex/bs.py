@@ -146,7 +146,7 @@ def implied_vol_call_vec(price, S, K, T, r=0.0, q=0.0, lo=1e-4, hi=5.0, tol=1e-6
         lo_arr = np.where(mask_upper, mid_arr, lo_arr)
         flo = np.where(mask_upper, fmid, flo)
         
-        mid_arr = np.where(valid, 0.5 * (lo_arr + hi_arr), np.nan)
+        mid_arr = np.where(valid, 0.5 * (lo_arr + hi_arr), mid_arr)
         
         # Check tolerance (early exit not strictly necessary but good if fully converged)
         valid &= (np.abs(fmid) >= tol)

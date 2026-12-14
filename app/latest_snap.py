@@ -23,6 +23,10 @@ def snap_path_for(symbol: str, directory: str | Path = "data/journal") -> Path:
     return Path(directory) / f"latest_snap_{symbol.upper()}.pkl"
 
 
+def term_snap_path_for(symbol: str, directory: str | Path = "data/journal") -> Path:
+    return Path(directory) / f"latest_term_snap_{symbol.upper()}.pkl"
+
+
 def meta_path_for(symbol: str, directory: str | Path = "data/journal") -> Path:
     return Path(directory) / f"latest_snap_{symbol.upper()}.meta.json"
 

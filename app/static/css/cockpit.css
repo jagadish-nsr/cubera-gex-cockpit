@@ -2833,9 +2833,68 @@ body {
 }
 
 /* Orderbook (20L / 5L DOM) Heatmap card */
-.orderbook-heatmap-card {
+.orderbook-heatmap-card,
+.strike-heatmap-card {
   margin-bottom: 12px;
   padding: 12px 14px;
+}
+.shm-controls-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.shm-select {
+  background: var(--surface-2);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.shm-select:focus {
+  outline: none;
+  border-color: var(--line-focus);
+}
+.shm-canvas-wrap {
+  min-width: 0;
+  width: 100%;
+  overflow-x: auto;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 8px 0;
+}
+.shm-canvas-wrap canvas {
+  width: 100%;
+  display: block;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.shm-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 0.72rem;
+  color: var(--ink-mute);
+}
+.shm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.shm-grad {
+  display: inline-block;
+  width: 84px;
+  height: 9px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
 }
 .ob-controls-row {
   display: flex;
