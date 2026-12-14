@@ -19,3 +19,8 @@ fastapi>=0.115
 uvicorn>=0.30
 pyyaml>=6.0
 pydantic>=2.0
+# Live feeds / scrape (required by ws_spot_feed, depth20, NSE HTML)
+websocket-client>=1.8
+beautifulsoup4>=4.12
+watchfiles>=0.24
+websockets>=12
