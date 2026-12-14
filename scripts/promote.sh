@@ -198,10 +198,20 @@ echo "▶ [Stage 4/5] Deploying to Production Worktree..."
 echo "  • Updating production worktree to main (${NEW_TAG})..."
 git -C "${PROD_DIR}" checkout main
 
-# Ensure requirements installed
+# Prefer prod .venv (OpenSSL) over Apple Python LibreSSL — TLS to api.dhan.co.
+if [[ -n "${CUBERA_PYTHON:-}" && -x "${CUBERA_PYTHON}" ]]; then
+    PROD_PYTHON="${CUBERA_PYTHON}"
+elif [[ -x "${PROD_DIR}/.venv/bin/python" ]]; then
+    PROD_PYTHON="${PROD_DIR}/.venv/bin/python"
+else
+    PROD_PYTHON="python3"
+fi
+echo "  • Production Python : ${PROD_PYTHON}"
+
+# Ensure requirements installed into the interpreter we will actually launch
 if [[ -f "${PROD_DIR}/requirements.txt" ]]; then
     echo "  • Verifying production python dependencies..."
-    python3 -m pip install -r "${PROD_DIR}/requirements.txt" --quiet --disable-pip-version-check
+    "${PROD_PYTHON}" -m pip install -r "${PROD_DIR}/requirements.txt" --quiet --disable-pip-version-check
 fi
 
 # Check if database synchronization was explicitly requested
@@ -252,18 +262,19 @@ fi
 sleep 2
 
 echo "    Starting dual production stack ${NEW_TAG} (ingest + EXTERNAL serve)..."
-NEW_PIDS=$(PROD_DIR="${PROD_DIR}" PROD_PORT="${PROD_PORT}" python3 - <<'PY'
+NEW_PIDS=$(PROD_DIR="${PROD_DIR}" PROD_PORT="${PROD_PORT}" PROD_PYTHON="${PROD_PYTHON}" python3 - <<'PY'
 import os
 import subprocess
 from pathlib import Path
 prod = Path(os.environ["PROD_DIR"])
+py = os.environ.get("PROD_PYTHON") or "python3"
 (prod / "logs").mkdir(parents=True, exist_ok=True)
 ingest_log = open(prod / "logs" / "ingest.log", "a")
 serve_log = open(prod / "logs" / "prod.log", "a")
 ingest_env = os.environ.copy()
 ingest_env["CUBERA_DHAN_CHAIN_OWNER"] = "1"
 ingest = subprocess.Popen(
-    ["python3", "scripts/run_ingest.py"],
+    [py, "scripts/run_ingest.py"],
     cwd=prod,
     stdout=ingest_log,
     stderr=subprocess.STDOUT,
@@ -274,7 +285,7 @@ env = os.environ.copy()
 env["COCKPIT_INGEST_EXTERNAL"] = "1"
 env["COCKPIT_ROLE"] = "serve"
 serve = subprocess.Popen(
-    ["python3", "web_server.py", "--port", os.environ["PROD_PORT"]],
+    [py, "web_server.py", "--port", os.environ["PROD_PORT"]],
     cwd=prod,
     stdout=serve_log,
     stderr=subprocess.STDOUT,
