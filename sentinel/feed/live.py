@@ -51,7 +51,9 @@ _GAP_RESYNC_STUCK_MINUTES = 8
 # matter (10 Dec Sensex-FUT: 61 missing bars as 2–5 min skips while tip_owns
 # blocked every internal heal under 8). Keep the 2-minute thrash floor from
 # 7 Dec: only heal tip-owned holes from this size up, on the long cooldown.
-_INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES = 5
+# 15-Dec: afternoon SX-FUT still dropped 3–4 min holes under a 5-min tip-owned
+# threshold (356/376). Heal from 3 minutes; 2-minute holes still ignored.
+_INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES = 3
 # Tick silence: if no futures tick arrives for this long during session, resync
 # even when no bar completed (Sensex 9-Nov dropped 106 minutes while Nifty lived —
 # gap detection only ran on completed bars, so a silent feed never self-healed).
