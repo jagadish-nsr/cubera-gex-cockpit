@@ -36,22 +36,37 @@ _LOCK = threading.RLock()
 
 
 @contextlib.contextmanager
-def _cross_process_lock(lock_path: Path) -> Iterator[None]:
-    """Serialize read-merge-replace across both threads and processes."""
+def _cross_process_lock(lock_path: Path, *, blocking: bool = True) -> Iterator[bool]:
+    """Serialize read-merge-replace across both threads and processes.
+
+    Yields ``True`` when the lock is held. When ``blocking=False`` and another
+    holder already owns the lock, yields ``False`` without waiting.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with _LOCK:
+    got_thread = _LOCK.acquire(blocking=blocking)
+    if not got_thread:
+        yield False
+        return
+    fh = None
+    try:
         if _fcntl is None:
-            yield
+            yield True
             return
         fh = open(lock_path, "a+", encoding="utf-8")
+        flags = _fcntl.LOCK_EX if blocking else (_fcntl.LOCK_EX | _fcntl.LOCK_NB)
         try:
-            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+            _fcntl.flock(fh.fileno(), flags)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
         finally:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+    finally:
+        if fh is not None:
             fh.close()
+        _LOCK.release()
 
 
 def default_archive_root() -> Path:
@@ -59,6 +74,29 @@ def default_archive_root() -> Path:
     if data_dir:
         return Path(data_dir) / "journal" / "archive"
     return ARCHIVE_ROOT
+
+
+def daily_archive_prune_lock_path(archive_root: Path | None = None) -> Path:
+    root = Path(archive_root) if archive_root is not None else default_archive_root()
+    return root / ".daily_archive_prune.lock"
+
+
+@contextlib.contextmanager
+def daily_archive_prune_lock(
+    *,
+    archive_root: Path | None = None,
+    blocking: bool = True,
+) -> Iterator[bool]:
+    """Single-flight lock for retention prune/archive across processes.
+
+    Live call sites should pass ``blocking=False`` and skip when ``False`` is
+    yielded so a post-close daemon run is not contended on a request path.
+    """
+    with _cross_process_lock(
+        daily_archive_prune_lock_path(archive_root),
+        blocking=blocking,
+    ) as acquired:
+        yield acquired
 
 
 def _safe_date_key(session_date: str) -> str:
@@ -275,8 +313,6 @@ def archive_file_before_delete(
 def run_daily_archive_and_prune(*, archive_root: Path | None = None) -> dict[str, Any]:
     """Run all retention pruners (each archives expiring data first). Safe post-close."""
     summary: dict[str, Any] = {}
-    root = Path(archive_root) if archive_root is not None else default_archive_root()
-    lock_path = root / ".daily_archive_prune.lock"
 
     def _tape():
         from app.orderbook_tape import prune_old_tape
@@ -307,7 +343,9 @@ def run_daily_archive_and_prune(*, archive_root: Path | None = None) -> dict[str
         ("sentinel", _sentinel),
         ("journals", _journals),
     ]
-    with _cross_process_lock(lock_path):
+    with daily_archive_prune_lock(archive_root=archive_root, blocking=True) as acquired:
+        if not acquired:
+            return {"skipped": "lock_busy"}
         for name, fn in steps:
             try:
                 summary[name] = fn()

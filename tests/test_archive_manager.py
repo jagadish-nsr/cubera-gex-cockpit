@@ -352,3 +352,19 @@ def test_archive_replaces_updated_pk_and_uses_lock(tmp_path):
         assert [r["close"] for r in rows] == [24525.0]
     finally:
         acon.close()
+
+
+def test_daily_archive_prune_lock_nonblocking_skip(tmp_path):
+    from app import archive_manager as am
+
+    arch_root = tmp_path / "archive"
+    held = []
+
+    with am.daily_archive_prune_lock(archive_root=arch_root, blocking=True) as outer:
+        assert outer is True
+        with am.daily_archive_prune_lock(archive_root=arch_root, blocking=False) as inner:
+            held.append(inner)
+    assert held == [False]
+
+    with am.daily_archive_prune_lock(archive_root=arch_root, blocking=False) as free:
+        assert free is True

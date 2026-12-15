@@ -402,8 +402,19 @@ class LiveSentinelManager:
                 rollover = bool(needs_day_rollover and stored_day and stored_day != target_date_str)
                 kept_by_minute: dict[datetime, Bar] = {}
                 if rollover:
+                    pruned = None
                     try:
-                        pruned = purge_old_sentinel_data()
+                        from app.archive_manager import daily_archive_prune_lock
+
+                        with daily_archive_prune_lock(blocking=False) as acquired:
+                            if not acquired:
+                                log.info(
+                                    "Sentinel day rollover age-purge skipped for %s — "
+                                    "daily archive lock busy",
+                                    instrument_id,
+                                )
+                            else:
+                                pruned = purge_old_sentinel_data()
                     except Exception as purge_exc:
                         log.warning(
                             "Sentinel day rollover age-purge failed for %s: %s",
