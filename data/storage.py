@@ -209,7 +209,7 @@ def purge_old_data(
             try:
                 year = int(p.stem)
                 if year < today.year - 2:
-                    p.unlink()
+                    _remove_file(p)
                     deleted += 1
             except ValueError:
                 pass

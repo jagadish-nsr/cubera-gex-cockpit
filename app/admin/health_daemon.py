@@ -344,10 +344,12 @@ def _archive_and_prune_post_close(root: Path, now: datetime) -> None:
             isinstance(v, dict) and "error" in v
             for v in (summary or {}).values()
         )
-        if not has_error:
+        if has_error:
+            log.warning("post-close archive+prune had step errors (%s); will retry: %s", key, summary)
+        else:
             with _archive_prune_lock:
                 _archive_prune_done.add(key)
-        log.info("post-close archive+prune (%s): %s", key, summary)
+            log.info("post-close archive+prune (%s): %s", key, summary)
     except Exception as exc:
         log.warning("post-close archive+prune failed (%s): %s", key, exc)
 

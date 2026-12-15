@@ -157,3 +157,26 @@ def test_afternoon_ist_stamp_and_weekly_alias(tmp_path):
     loaded = ca.load_archived_slot("2026-12-15", "NIFTY", "13:45", "current_week", directory=tmp_path)
     assert loaded is not None
     assert loaded["slot_hhmm"] == "13:45"
+
+
+def test_naive_datetime_treated_as_ist_and_gate_fails_closed(tmp_path, monkeypatch):
+    ca.reset_cache()
+    naive_ist = datetime(2026, 12, 15, 10, 17, 0)
+    dash = _make_dashboard(24550.0, fetched_at=naive_ist)
+    assert ca.maybe_archive_5m_snapshot("NIFTY", "current_week", dash, slot_dt=naive_ist, directory=tmp_path) is True
+    assert ca.load_archived_slot("2026-12-15", "NIFTY", "10:15", "current_week", directory=tmp_path) is not None
+
+    # Fail-closed gate check: exception in config.is_chain_ingest_open must refuse archive
+    ca.reset_cache()
+    import config
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("calendar broken")
+
+    monkeypatch.setattr(config, "is_chain_ingest_open", _boom)
+    naive_later = datetime(2026, 12, 15, 10, 25, 0)
+    assert ca.maybe_archive_5m_snapshot(
+        "NIFTY", "current_week", _make_dashboard(24560.0, fetched_at=naive_later),
+        slot_dt=naive_later, directory=tmp_path,
+    ) is False
+    assert ca.load_archived_slot("2026-12-15", "NIFTY", "10:25", "current_week", directory=tmp_path) is None

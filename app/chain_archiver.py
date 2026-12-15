@@ -97,7 +97,7 @@ def _to_ist(dt: datetime | None) -> datetime:
     if dt is None:
         return datetime.now(IST)
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc).astimezone(IST)
+        return dt.replace(tzinfo=IST)
     return dt.astimezone(IST)
 
 
@@ -180,8 +180,9 @@ def _is_archivable(data: Any, slot_ist: datetime, *, force: bool) -> bool:
             return False
         if not config.is_chain_ingest_open(slot_ist):
             return False
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("chain_archiver gate check failed — refusing archive: %s", exc, exc_info=True)
+        return False
     return True
 
 

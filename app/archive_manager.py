@@ -9,6 +9,7 @@ If archiving fails for any reason, the purge step must NOT delete source rows/fi
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import logging
 import os
@@ -18,7 +19,12 @@ import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows fallback
+    _fcntl = None
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +33,25 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = ROOT / "data" / "journal" / "archive"
 
 _LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _cross_process_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize read-merge-replace across both threads and processes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK:
+        if _fcntl is None:
+            yield
+            return
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+        finally:
+            fh.close()
 
 
 def default_archive_root() -> Path:
@@ -116,14 +141,14 @@ def archive_table_rows_by_date(
     placeholders = ", ".join("?" for _ in cols)
     written: dict[str, Path] = {}
 
-    with _LOCK:
-        for session_date, rows in rows_by_date.items():
-            if not rows:
-                continue
-            safe_day = _safe_date_key(str(session_date))
-            dest = _archive_db_path(category, safe_day, archive_root)
-            dest.parent.mkdir(parents=True, exist_ok=True)
+    for session_date, rows in rows_by_date.items():
+        if not rows:
+            continue
+        safe_day = _safe_date_key(str(session_date))
+        dest = _archive_db_path(category, safe_day, archive_root)
+        lock_path = dest.with_name(dest.name + ".lock")
 
+        with _cross_process_lock(lock_path):
             with tempfile.TemporaryDirectory(prefix=".arch_db_", dir=str(dest.parent)) as tmp_dir:
                 tmp_db = Path(tmp_dir) / f"{safe_day}.sqlite"
                 if dest.is_file():
@@ -134,11 +159,19 @@ def archive_table_rows_by_date(
                 try:
                     aconn.execute(ddl)
                     _sync_missing_columns(src_conn, aconn, table)
+                    before_changes = aconn.total_changes
                     aconn.executemany(
-                        f'INSERT OR IGNORE INTO "{table}" ({col_list}) VALUES ({placeholders})',
+                        f'INSERT OR REPLACE INTO "{table}" ({col_list}) VALUES ({placeholders})',
                         [tuple(r) for r in rows],
                     )
                     aconn.commit()
+                    applied = aconn.total_changes - before_changes
+                    row_total = aconn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                    if applied < len(rows) or row_total < len(rows):
+                        raise RuntimeError(
+                            f"Archive row verification failed for {table} ({safe_day}): "
+                            f"expected>={len(rows)} applied={applied} total={row_total}"
+                        )
                 finally:
                     aconn.close()
 
@@ -162,6 +195,9 @@ def archive_table_rows_by_date(
 
             if not dest.is_file() or dest.stat().st_size == 0:
                 raise RuntimeError(f"Archive write verification failed for {dest}")
+            with gzip.open(dest, "rb") as verify_gz:
+                if verify_gz.read(16) != b"SQLite format 3\x00":
+                    raise RuntimeError(f"Archive SQLite header verification failed for {dest}")
             written[str(session_date)] = dest
     return written
 
@@ -199,32 +235,6 @@ def archive_query_by_date(
     )
 
 
-def archive_full_table_for_dates(
-    src_conn: sqlite3.Connection,
-    *,
-    category: str,
-    table: str,
-    dates: Sequence[str],
-    archive_root: Path | None = None,
-) -> dict[str, Path]:
-    """Copy a small reference/metadata table into each date's archive DB."""
-    if not dates:
-        return {}
-    cols = _table_columns(src_conn, table)
-    col_list = ", ".join(f'"{c}"' for c in cols)
-    rows = [tuple(r) for r in src_conn.execute(f'SELECT {col_list} FROM "{table}"').fetchall()]
-    if not rows:
-        return {}
-    return archive_table_rows_by_date(
-        src_conn,
-        category=category,
-        table=table,
-        rows_by_date={str(d): rows for d in dates},
-        columns=cols,
-        archive_root=archive_root,
-    )
-
-
 def archive_file_before_delete(
     src_path: Path,
     *,
@@ -238,8 +248,8 @@ def archive_file_before_delete(
     except ValueError:
         rel = Path(src.name)
     dest = _archive_file_path(rel, archive_root)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with _LOCK:
+    lock_path = dest.with_name(dest.name + ".lock")
+    with _cross_process_lock(lock_path):
         fd, tmp_gz = tempfile.mkstemp(
             prefix=f".{dest.name}.",
             suffix=".tmp",
@@ -265,7 +275,8 @@ def archive_file_before_delete(
 def run_daily_archive_and_prune(*, archive_root: Path | None = None) -> dict[str, Any]:
     """Run all retention pruners (each archives expiring data first). Safe post-close."""
     summary: dict[str, Any] = {}
-    steps: list[tuple[str, Any]] = []
+    root = Path(archive_root) if archive_root is not None else default_archive_root()
+    lock_path = root / ".daily_archive_prune.lock"
 
     def _tape():
         from app.orderbook_tape import prune_old_tape
@@ -296,10 +307,11 @@ def run_daily_archive_and_prune(*, archive_root: Path | None = None) -> dict[str
         ("sentinel", _sentinel),
         ("journals", _journals),
     ]
-    for name, fn in steps:
-        try:
-            summary[name] = fn()
-        except Exception as exc:
-            log.warning("archive/prune step %s failed: %s", name, exc, exc_info=True)
-            summary[name] = {"error": str(exc)}
+    with _cross_process_lock(lock_path):
+        for name, fn in steps:
+            try:
+                summary[name] = fn()
+            except Exception as exc:
+                log.warning("archive/prune step %s failed: %s", name, exc, exc_info=True)
+                summary[name] = {"error": str(exc)}
     return summary

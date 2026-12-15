@@ -50,7 +50,15 @@ def test_orderbook_tape_archives_before_prune(tmp_path, monkeypatch):
                 instrument_key, symbol, role, strike, side, expiry, lot_size, tick_size, updated_ts
             ) VALUES (?,?,?,?,?,?,?,?,?)
             """,
-            ("NIFTY-24500-CE-2026-12-17", "NIFTY", "ATM_CE", 24500.0, "CE", "2026-12-17", 65, 0.05, "2026-12-03"),
+            ("NIFTY-24400-CE-2026-12-17", "NIFTY", "ATM_CE", 24400.0, "CE", "2026-12-17", 65, 0.05, "2026-12-01T10:00:00"),
+        )
+        conn.execute(
+            """
+            INSERT INTO orderbook_meta (
+                instrument_key, symbol, role, strike, side, expiry, lot_size, tick_size, updated_ts
+            ) VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            ("NIFTY-24500-CE-2026-12-17", "NIFTY", "ATM_CE", 24500.0, "CE", "2026-12-17", 65, 0.05, "2026-12-03T10:00:00"),
         )
         conn.commit()
 
@@ -70,6 +78,7 @@ def test_orderbook_tape_archives_before_prune(tmp_path, monkeypatch):
         assert rows[0]["session_date"] == "2026-12-01"
         meta = acon.execute("SELECT * FROM orderbook_meta").fetchall()
         assert len(meta) == 1
+        assert meta[0]["strike"] == 24400.0
     finally:
         acon.close()
 
@@ -308,3 +317,38 @@ def test_health_daemon_archive_prune_retries_after_error(monkeypatch):
     assert "2026-12-15" in hd._archive_prune_done
     assert calls["n"] == 2
     hd.reset_gap_cache()
+
+
+def test_archive_replaces_updated_pk_and_uses_lock(tmp_path):
+    from app import archive_manager as am
+
+    src_db = tmp_path / "src_rep.db"
+    arch_root = tmp_path / "archive"
+    conn = sqlite3.connect(str(src_db))
+    try:
+        conn.execute("CREATE TABLE bars (k TEXT PRIMARY KEY, session_date TEXT, close REAL)")
+        conn.execute("INSERT INTO bars VALUES ('b1', '2026-12-01', 24500.0)")
+        conn.commit()
+        am.archive_query_by_date(
+            conn, category="bars_cat", table="bars", date_col="session_date",
+            where_sql="k = 'b1'", archive_root=arch_root,
+        )
+
+        # Updated live row with the same PK must replace the stale archived row.
+        conn.execute("INSERT OR REPLACE INTO bars VALUES ('b1', '2026-12-01', 24525.0)")
+        conn.commit()
+        am.archive_query_by_date(
+            conn, category="bars_cat", table="bars", date_col="session_date",
+            where_sql="k = 'b1'", archive_root=arch_root,
+        )
+    finally:
+        conn.close()
+
+    gz = arch_root / "bars_cat" / "2026-12-01.sqlite.gz"
+    assert gz.with_name(gz.name + ".lock").exists()
+    acon = _read_gz_sqlite(gz, tmp_path / "out_rep")
+    try:
+        rows = acon.execute("SELECT close FROM bars WHERE k = 'b1'").fetchall()
+        assert [r["close"] for r in rows] == [24525.0]
+    finally:
+        acon.close()

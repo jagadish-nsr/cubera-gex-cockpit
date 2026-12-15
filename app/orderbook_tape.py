@@ -663,7 +663,7 @@ def prune_old_tape(
             total_deleted = 0
             for day in drop:
                 if archive:
-                    from app.archive_manager import archive_full_table_for_dates, archive_query_by_date
+                    from app.archive_manager import archive_query_by_date
 
                     archive_query_by_date(
                         conn,
@@ -674,11 +674,14 @@ def prune_old_tape(
                         params=(day,),
                         archive_root=archive_root,
                     )
-                    archive_full_table_for_dates(
+                    # Only archive orderbook_meta rows actually updated on that session_date.
+                    archive_query_by_date(
                         conn,
                         category="orderbook_tape",
                         table="orderbook_meta",
-                        dates=[day],
+                        date_col="updated_ts",
+                        where_sql="substr(updated_ts, 1, 10) = ?",
+                        params=(day,),
                         archive_root=archive_root,
                     )
                 cur = conn.execute(
