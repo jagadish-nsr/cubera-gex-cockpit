@@ -4348,55 +4348,102 @@
     return "";
   }
 
-  function _wallSparkLineHtml(label, points, mig) {
+  /** One node per distinct strike; status/dom refresh in place until the title moves. */
+  function _wallSparkCollapsePoints(points) {
+    const src = Array.isArray(points) ? points : [];
+    const out = [];
+    for (let i = 0; i < src.length; i += 1) {
+      const p = src[i] || {};
+      const strike = Number(p.strike);
+      const tip = out.length ? out[out.length - 1] : null;
+      if (tip && Number.isFinite(strike) && Number(tip.strike) === strike) {
+        if (p.state) tip.state = p.state;
+        if (p.dom != null) tip.dom = p.dom;
+        if (p.last_seen) tip.last_seen = p.last_seen;
+        if (p.provisional) tip.provisional = true;
+        else if (p.provisional === false) delete tip.provisional;
+        continue;
+      }
+      out.push(Object.assign({}, p));
+    }
+    return out;
+  }
+
+  /** Compact one-line path: CW  24,550 → 24,600@13Dec  DOMINANT · next … */
+  function _wallSparkStripHtml(label, points, mig) {
+    const sideKey = String(label || "").toUpperCase() === "PW" ? "pw" : "cw";
     const curState = (mig && mig.state) || "";
     const curKey = _wallSparkStateKey(curState);
-    if (!points || !points.length) {
-      const chal = mig && mig.challenger_strike
-        ? ` · next ${_wallSparkEsc(Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN"))}`
-        : "";
-      const stHtml = curKey
-        ? `<span class="wall-spark-st wall-spark-st-${curKey}">${_wallSparkEsc(curState)}</span>`
-        : _wallSparkEsc(curState || "—");
-      return `<span class="wall-spark-label">${_wallSparkEsc(label)}</span> ${stHtml}${chal}`;
-    }
-    const n = points.length;
-    const edgeHtml = points.map((p, i) => {
-      const k = Math.round(Number(p.strike)).toLocaleString("en-IN");
-      const when = _wallSparkWhen(p.migrated_at || p.since || p.ts);
-      const text = when ? `${k}@${when}` : k;
-      // Last edge uses live state; earlier edges use the state stored at that title.
-      const edgeState = (i === n - 1 && curState) ? curState : (p.state || "");
-      const key = _wallSparkStateKey(edgeState) || curKey;
-      const cls = key ? `wall-spark-edge wall-spark-edge-${key}` : "wall-spark-edge";
-      const tip = edgeState ? ` title="${_wallSparkEsc(edgeState)}"` : "";
-      return `<span class="${cls}"${tip}>${_wallSparkEsc(text)}</span>`;
-    }).join('<span class="wall-spark-arrow">→</span>');
+    points = _wallSparkCollapsePoints(points);
 
-    const last = points[n - 1] || {};
-    const st = curState || last.state || "";
-    const stKey = _wallSparkStateKey(st);
-    const stHtml = stKey
-      ? `<span class="wall-spark-st wall-spark-st-${stKey}">${_wallSparkEsc(st)}</span>`
-      : (st ? _wallSparkEsc(st) : "");
+    const trail = [];
+    if (!points.length) {
+      trail.push(`<span class="wall-strip-empty">—</span>`);
+    } else {
+      // Keep the strip short: oldest elided, last few edges + tip.
+      const maxShow = 4;
+      const shown = points.length > maxShow ? points.slice(-maxShow) : points;
+      if (points.length > maxShow) {
+        trail.push(`<span class="wall-strip-more" title="${points.length - maxShow} earlier">…</span>`);
+        trail.push(`<span class="wall-strip-arrow" aria-hidden="true">→</span>`);
+      }
+      shown.forEach((p, i) => {
+        const absIdx = points.length - shown.length + i;
+        const strike = Math.round(Number(p.strike));
+        const strikeTxt = Number.isFinite(strike) ? strike.toLocaleString("en-IN") : "—";
+        const when = _wallSparkWhen(p.migrated_at || p.since || p.ts);
+        const edgeState = (absIdx === points.length - 1 && curState) ? curState : (p.state || "");
+        const key = _wallSparkStateKey(edgeState) || curKey;
+        const isTip = absIdx === points.length - 1;
+        const tipBits = [
+          edgeState || null,
+          when ? `from ${when}` : null,
+          p.provisional ? "provisional" : null,
+        ].filter(Boolean);
+        const cls = [
+          "wall-strip-edge",
+          key ? `wall-strip-edge-${key}` : "",
+          isTip ? "wall-strip-edge-tip" : "",
+          p.provisional ? "wall-strip-edge-prov" : "",
+        ].filter(Boolean).join(" ");
+        const title = tipBits.length ? ` title="${_wallSparkEsc(tipBits.join(" · "))}"` : "";
+        // Show time only on non-tip migrates to keep the tip readable.
+        const whenBit = (!isTip && when)
+          ? `<span class="wall-strip-when">@${_wallSparkEsc(when)}</span>`
+          : "";
+        trail.push(
+          `<span class="${cls}"${title}>`
+          + `<i class="wall-strip-dot" aria-hidden="true"></i>`
+          + `<span class="wall-strip-k">${_wallSparkEsc(strikeTxt)}</span>`
+          + whenBit
+          + `</span>`,
+        );
+        if (i < shown.length - 1) {
+          trail.push(`<span class="wall-strip-arrow" aria-hidden="true">→</span>`);
+        }
+      });
+    }
+
     const meta = [];
+    if (curKey) {
+      meta.push(`<span class="wall-strip-st wall-strip-st-${curKey}">${_wallSparkEsc(curState)}</span>`);
+    }
     if (mig && mig.dominance != null) {
-      meta.push(`dom ${Math.round(Number(mig.dominance) * 100)}%`);
-    } else if (last.dom != null) {
-      meta.push(`dom ${Math.round(Number(last.dom) * 100)}%`);
+      meta.push(`<span class="wall-strip-meta">dom ${Math.round(Number(mig.dominance) * 100)}%</span>`);
+    } else if (points.length && points[points.length - 1].dom != null) {
+      meta.push(`<span class="wall-strip-meta">dom ${Math.round(Number(points[points.length - 1].dom) * 100)}%</span>`);
     }
     if (mig && mig.challenger_strike) {
-      meta.push(`next ${Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN")}`);
+      meta.push(`<span class="wall-strip-meta">next ${
+        _wallSparkEsc(Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN"))
+      }</span>`);
     }
-    if (mig && mig.migrated_at) {
-      meta.push(`migrated ${_wallSparkWhen(mig.migrated_at)}`);
-    }
-    const metaHtml = meta.length
-      ? ` <span class="wall-spark-meta">· ${_wallSparkEsc(meta.join(" · "))}</span>`
-      : "";
-    return `<span class="wall-spark-label">${_wallSparkEsc(label)}</span> ${edgeHtml}`
-      + (stHtml ? ` · ${stHtml}` : "")
-      + metaHtml;
+
+    return `<div class="wall-strip" aria-label="${_wallSparkEsc(label)} wall path">`
+      + `<span class="wall-strip-side wall-strip-side-${sideKey}">${_wallSparkEsc(label)}</span>`
+      + `<span class="wall-strip-path">${trail.join("")}</span>`
+      + (meta.length ? `<span class="wall-strip-tail">${meta.join("")}</span>` : "")
+      + `</div>`;
   }
 
   function _paintWallKpiStateClass(subId, migration) {
@@ -4436,8 +4483,8 @@
     const cwEl = document.getElementById("wall-expiry-cw-spark");
     const pwEl = document.getElementById("wall-expiry-pw-spark");
     const spark = pack.spark || {};
-    if (cwEl) cwEl.innerHTML = _wallSparkLineHtml("CW", spark.call || [], pack.call);
-    if (pwEl) pwEl.innerHTML = _wallSparkLineHtml("PW", spark.put || [], pack.put);
+    if (cwEl) cwEl.innerHTML = _wallSparkStripHtml("CW", spark.call || [], pack.call);
+    if (pwEl) pwEl.innerHTML = _wallSparkStripHtml("PW", spark.put || [], pack.put);
     _paintWallKpiStateClass("kpi-call-wall-sub", pack.call);
     _paintWallKpiStateClass("kpi-put-wall-sub", pack.put);
   }
@@ -5258,7 +5305,27 @@
   }
 
   // ── 5-Minute Footprint Candles ───────────────────────────────────────────
+  // leftW / rightW are sticky gutters; cells canvas is bars-only.
   const _FP_LAY = { leftW: 42, rightW: 66, topPad: 6, rowH: 25, timeH: 22, footRowH: 19, minColW: 118 };
+
+  function _fpSizeCanvas(canvas, cssW, cssH, dpr) {
+    if (!canvas) return null;
+    const w = Math.max(1, Math.floor(cssW));
+    const h = Math.max(1, Math.floor(cssH));
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
+
+  function _fpClearCanvas(ctx, cssW, cssH, pal) {
+    if (!ctx) return;
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, cssW, cssH);
+  }
 
   function _fpFmtK(v) {
     const n = Number(v || 0);
@@ -5389,7 +5456,7 @@
         const x = ev.clientX - rect.left;
         const y = ev.clientY - rect.top;
         const colW = state._fpColW || _FP_LAY.minColW;
-        const bIdx = Math.floor((x - _FP_LAY.leftW) / colW);
+        const bIdx = Math.floor(x / colW);
         const rIdx = Math.floor((y - _FP_LAY.topPad) / _FP_LAY.rowH);
         const ro = document.getElementById("fp-cell-readout");
         if (bIdx >= 0 && bIdx < bars.length && rIdx >= 0 && rIdx < prices.length) {
@@ -5408,14 +5475,14 @@
           }
         } else {
           state.fpHover = null;
-          if (ro) ro.textContent = "Hover any cell to inspect Bid × Ask";
+          if (ro) ro.textContent = "Hover any cell to inspect Bid × Ask · sticky price / Δ·CVD";
         }
         drawFootprint5m();
       });
       canvas.addEventListener("mouseleave", () => {
         state.fpHover = null;
         const ro = document.getElementById("fp-cell-readout");
-        if (ro) ro.textContent = "Hover any cell to inspect Bid × Ask";
+        if (ro) ro.textContent = "Hover any cell to inspect Bid × Ask · sticky price / Δ·CVD";
         drawFootprint5m();
       });
     }
@@ -5423,6 +5490,13 @@
 
   function drawFootprint5m() {
     const canvas = document.getElementById("footprint-5m-canvas");
+    const priceCanvas = document.getElementById("fp-price-axis");
+    const metricsCanvas = document.getElementById("fp-metrics-row");
+    const cornerCanvas = document.getElementById("fp-metrics-corner");
+    const gutterCanvas = document.getElementById("fp-left-gutter");
+    const footRightCanvas = document.getElementById("fp-foot-right");
+    const sheet = document.getElementById("fp-sheet");
+    const wrap = document.getElementById("fp-canvas-wrap");
     if (!canvas) return;
     const p = state.fpPayload || {};
     const bars = Array.isArray(p.bars) ? p.bars : [];
@@ -5474,24 +5548,31 @@
       metaEl.className = `structural-map-meta-pill${stateCls}`;
     }
 
+    if (sheet) {
+      sheet.style.setProperty("--fp-left-w", `${_FP_LAY.leftW}px`);
+      sheet.style.setProperty("--fp-right-w", `${_FP_LAY.rightW}px`);
+    }
+
     if (!bars.length) {
       if (dPill) { dPill.textContent = "Bar Δ —"; dPill.className = "structural-map-meta-pill"; }
       if (cPill) cPill.textContent = "CVD —";
-      const cssW = canvas.parentElement ? (canvas.parentElement.clientWidth || 640) : 640;
+      const cssW = wrap ? Math.max(280, wrap.clientWidth - _FP_LAY.leftW - _FP_LAY.rightW) : 520;
       const cssH = 180;
-      canvas.width = Math.floor(cssW * dpr);
-      canvas.height = Math.floor(cssH * dpr);
-      canvas.style.width = `${cssW}px`;
-      canvas.style.height = `${cssH}px`;
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = pal.bg;
-      ctx.fillRect(0, 0, cssW, cssH);
-      ctx.fillStyle = pal.mute;
-      ctx.font = "600 12px sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("No 5m footprint bars in memory or DB yet…", cssW / 2, cssH / 2);
+      const footH = _FP_LAY.timeH + 3 * _FP_LAY.footRowH + 4;
+      const ctx = _fpSizeCanvas(canvas, cssW, cssH, dpr);
+      _fpClearCanvas(ctx, cssW, cssH, pal);
+      if (ctx) {
+        ctx.fillStyle = pal.mute;
+        ctx.font = "600 12px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("No 5m footprint bars in memory or DB yet…", cssW / 2, cssH / 2);
+      }
+      _fpClearCanvas(_fpSizeCanvas(priceCanvas, _FP_LAY.rightW, cssH, dpr), _FP_LAY.rightW, cssH, pal);
+      _fpClearCanvas(_fpSizeCanvas(gutterCanvas, _FP_LAY.leftW, cssH, dpr), _FP_LAY.leftW, cssH, pal);
+      _fpClearCanvas(_fpSizeCanvas(metricsCanvas, cssW, footH, dpr), cssW, footH, pal);
+      _fpClearCanvas(_fpSizeCanvas(cornerCanvas, _FP_LAY.leftW, footH, dpr), _FP_LAY.leftW, footH, pal);
+      _fpClearCanvas(_fpSizeCanvas(footRightCanvas, _FP_LAY.rightW, footH, dpr), _FP_LAY.rightW, footH, pal);
       return;
     }
 
@@ -5504,55 +5585,73 @@
 
     const prices = _fpBuildPriceGrid(bars, bp);
     state._fpPrices = prices;
-    const wrapW = canvas.parentElement ? (canvas.parentElement.clientWidth || 680) : 680;
-    const minW = _FP_LAY.leftW + bars.length * _FP_LAY.minColW + _FP_LAY.rightW;
-    const cssW = Math.max(wrapW, minW);
-    const colW = (cssW - _FP_LAY.leftW - _FP_LAY.rightW) / bars.length;
+    const wrapInner = wrap ? Math.max(0, wrap.clientWidth - _FP_LAY.leftW - _FP_LAY.rightW) : 0;
+    const minCellsW = bars.length * _FP_LAY.minColW;
+    const cellsW = Math.max(wrapInner || 0, minCellsW);
+    const colW = cellsW / bars.length;
     state._fpColW = colW;
     const gridH = prices.length * _FP_LAY.rowH;
-    const cssH = _FP_LAY.topPad + gridH + _FP_LAY.timeH + 3 * _FP_LAY.footRowH + 4;
-
-    canvas.width = Math.floor(cssW * dpr);
-    canvas.height = Math.floor(cssH * dpr);
-    canvas.style.width = `${cssW}px`;
-    canvas.style.height = `${cssH}px`;
-
-    const ctx = canvas.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = pal.bg;
-    ctx.fillRect(0, 0, cssW, cssH);
-    ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-
+    const cellsH = _FP_LAY.topPad + gridH;
+    const footH = _FP_LAY.timeH + 3 * _FP_LAY.footRowH + 4;
     const yTop = _FP_LAY.topPad;
     const maxP = prices[0] + bp * 0.5;
     const minP = prices[prices.length - 1] - bp * 0.5;
     const yOf = (px) => yTop + ((maxP - px) / Math.max(0.01, maxP - minP)) * gridH;
+
+    const ctx = _fpSizeCanvas(canvas, cellsW, cellsH, dpr);
+    const pctx = _fpSizeCanvas(priceCanvas, _FP_LAY.rightW, cellsH, dpr);
+    const gctx = _fpSizeCanvas(gutterCanvas, _FP_LAY.leftW, cellsH, dpr);
+    const mctx = _fpSizeCanvas(metricsCanvas, cellsW, footH, dpr);
+    const cctx = _fpSizeCanvas(cornerCanvas, _FP_LAY.leftW, footH, dpr);
+    const rctx = _fpSizeCanvas(footRightCanvas, _FP_LAY.rightW, footH, dpr);
+    _fpClearCanvas(ctx, cellsW, cellsH, pal);
+    _fpClearCanvas(pctx, _FP_LAY.rightW, cellsH, pal);
+    _fpClearCanvas(gctx, _FP_LAY.leftW, cellsH, pal);
+    _fpClearCanvas(mctx, cellsW, footH, pal);
+    _fpClearCanvas(cctx, _FP_LAY.leftW, footH, pal);
+    _fpClearCanvas(rctx, _FP_LAY.rightW, footH, pal);
+    if (!ctx || !pctx || !mctx || !cctx) return;
+
+    ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    pctx.font = ctx.font;
+    mctx.font = ctx.font;
+    cctx.font = ctx.font;
+    if (gctx) gctx.font = ctx.font;
+    if (rctx) rctx.font = ctx.font;
 
     for (let r = 0; r <= prices.length; r++) {
       const y = yTop + r * _FP_LAY.rowH + 0.5;
       ctx.strokeStyle = pal.border;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(_FP_LAY.leftW, y);
-      ctx.lineTo(cssW - _FP_LAY.rightW, y);
+      ctx.moveTo(0, y);
+      ctx.lineTo(cellsW, y);
       ctx.stroke();
+      pctx.strokeStyle = pal.border;
+      pctx.beginPath();
+      pctx.moveTo(0, y);
+      pctx.lineTo(_FP_LAY.rightW, y);
+      pctx.stroke();
     }
 
-    ctx.fillStyle = pal.mute;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
+    pctx.fillStyle = pal.mute;
+    pctx.textAlign = "left";
+    pctx.textBaseline = "middle";
     prices.forEach((px, r) => {
-      ctx.fillText(px.toLocaleString("en-IN"), cssW - _FP_LAY.rightW + 7, yTop + (r + 0.5) * _FP_LAY.rowH);
+      pctx.fillText(px.toLocaleString("en-IN"), 7, yTop + (r + 0.5) * _FP_LAY.rowH);
     });
 
-    const timeY = yTop + gridH;
-    const footY = timeY + _FP_LAY.timeH;
+    const timeY = 0;
+    const footY = _FP_LAY.timeH;
     ["Δ", "Vol", "CVD"].forEach((lbl, idx) => {
-      ctx.fillStyle = pal.mute;
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(lbl, _FP_LAY.leftW - 8, footY + (idx + 0.5) * _FP_LAY.footRowH);
+      cctx.fillStyle = pal.mute;
+      cctx.textAlign = "right";
+      cctx.textBaseline = "middle";
+      cctx.fillText(lbl, _FP_LAY.leftW - 8, footY + (idx + 0.5) * _FP_LAY.footRowH);
     });
+    cctx.fillStyle = pal.mute;
+    cctx.textAlign = "center";
+    cctx.fillText("t", _FP_LAY.leftW / 2, timeY + _FP_LAY.timeH / 2);
 
     let maxCellDelta = 1;
     bars.forEach((b) => {
@@ -5563,7 +5662,7 @@
     });
 
     bars.forEach((bar, bIdx) => {
-      const x0 = _FP_LAY.leftW + bIdx * colW;
+      const x0 = bIdx * colW;
       const cellX = x0 + 16;
       const cellW = colW - 20;
       const wickX = x0 + 7;
@@ -5572,7 +5671,7 @@
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(x0 + 0.5, yTop);
-      ctx.lineTo(x0 + 0.5, cssH - 2);
+      ctx.lineTo(x0 + 0.5, cellsH);
       ctx.stroke();
 
       const isBull = Number(bar.close) >= Number(bar.open);
@@ -5645,28 +5744,28 @@
         }
       });
 
-      ctx.fillStyle = pal.mute;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(String(bar.time || "--"), x0 + colW / 2, timeY + _FP_LAY.timeH / 2);
+      mctx.fillStyle = pal.mute;
+      mctx.textAlign = "center";
+      mctx.textBaseline = "middle";
+      mctx.fillText(String(bar.time || "--"), x0 + colW / 2, timeY + _FP_LAY.timeH / 2);
 
-      ctx.fillStyle = Number(bar.delta) >= 0 ? pal.go : pal.stop;
-      ctx.fillText(_fpFmtSignedK(bar.delta), x0 + colW / 2, footY + 0.5 * _FP_LAY.footRowH);
+      mctx.fillStyle = Number(bar.delta) >= 0 ? pal.go : pal.stop;
+      mctx.fillText(_fpFmtSignedK(bar.delta), x0 + colW / 2, footY + 0.5 * _FP_LAY.footRowH);
 
-      ctx.fillStyle = pal.fg;
-      ctx.fillText(_fpFmtK(bar.tot_vol), x0 + colW / 2, footY + 1.5 * _FP_LAY.footRowH);
+      mctx.fillStyle = pal.fg;
+      mctx.fillText(_fpFmtK(bar.tot_vol), x0 + colW / 2, footY + 1.5 * _FP_LAY.footRowH);
 
-      ctx.fillStyle = Number(bar.cvd) >= 0 ? pal.primary : pal.stop;
-      ctx.fillText(_fpFmtSignedK(bar.cvd), x0 + colW / 2, footY + 2.5 * _FP_LAY.footRowH);
+      mctx.fillStyle = Number(bar.cvd) >= 0 ? pal.primary : pal.stop;
+      mctx.fillText(_fpFmtSignedK(bar.cvd), x0 + colW / 2, footY + 2.5 * _FP_LAY.footRowH);
     });
 
     const ly = Math.max(yTop + 10, Math.min(yTop + gridH - 10, yOf(Number(lastBar.close))));
-    ctx.fillStyle = pal.primary;
-    ctx.fillRect(cssW - _FP_LAY.rightW + 3, ly - 10, _FP_LAY.rightW - 6, 20);
-    ctx.fillStyle = "#0b1120";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(Number(lastBar.close).toLocaleString("en-IN"), cssW - _FP_LAY.rightW + 7, ly);
+    pctx.fillStyle = pal.primary;
+    pctx.fillRect(3, ly - 10, _FP_LAY.rightW - 6, 20);
+    pctx.fillStyle = "#0b1120";
+    pctx.textAlign = "left";
+    pctx.textBaseline = "middle";
+    pctx.fillText(Number(lastBar.close).toLocaleString("en-IN"), 7, ly);
   }
 
   function applyFootprintTip(tip) {
@@ -5746,11 +5845,33 @@
     const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
     const by = (payload && payload.by_symbol) || {};
     const pack = by[sym] || payload || {};
-    const insights = Array.isArray(pack.insights)
+    const rawInsights = Array.isArray(pack.insights)
       ? pack.insights
       : (Array.isArray(payload && payload.insights) ? payload.insights.filter((i) => !i.symbol || i.symbol === sym) : []);
+    // Recent-first: time_last, then time_first (server already sorts; keep client deterministic).
+    const insights = rawInsights.slice().sort((a, b) => {
+      const al = String(a.time_last || a.time_ist || "");
+      const bl = String(b.time_last || b.time_ist || "");
+      if (al !== bl) return bl.localeCompare(al);
+      const af = String(a.time_first || "");
+      const bf = String(b.time_first || "");
+      if (af !== bf) return bf.localeCompare(af);
+      return Number(b.strength || 0) - Number(a.strength || 0);
+    });
     const cov = pack.coverage || {};
-    const levels = Array.isArray(pack.levels) ? pack.levels : [];
+    const levels = Array.isArray(pack.levels) && pack.levels.length
+      ? pack.levels
+      : (() => {
+        const out = [];
+        const seen = new Set();
+        insights.forEach((ins) => {
+          const lvl = Number(ins.level);
+          if (!Number.isFinite(lvl) || seen.has(lvl)) return;
+          seen.add(lvl);
+          out.push(lvl);
+        });
+        return out;
+      })();
     if (metaPill) metaPill.textContent = `${sym}-FUT · persisted`;
     if (covPill) {
       const thin = Boolean(cov.thin);

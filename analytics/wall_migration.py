@@ -593,6 +593,20 @@ def spark_from_history(
         if held < float(min_hold_min) and not is_last:
             continue
         prev = out[-1]["strike"] if out else None
+        # Thrash drops can leave A → (noise) → A. Same strike is not a migrate —
+        # refresh status/dom on the existing node and keep its original since.
+        if prev is not None and abs(float(prev) - float(run["strike"])) < 1e-6:
+            tip = out[-1]
+            tip["last_seen"] = run["last_seen"]
+            if run.get("state"):
+                tip["state"] = run["state"]
+            if run.get("dom") is not None:
+                tip["dom"] = run["dom"]
+            if held < float(min_hold_min) and is_last:
+                tip["provisional"] = True
+            else:
+                tip.pop("provisional", None)
+            continue
         pt = {
             "strike": run["strike"],
             "from_strike": prev,

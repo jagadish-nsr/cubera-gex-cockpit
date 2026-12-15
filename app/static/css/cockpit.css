@@ -3157,14 +3157,65 @@ body {
   overscroll-behavior: contain;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
-  padding: 6px 0;
+  padding: 0;
   -webkit-overflow-scrolling: touch;
-}
-.fp-canvas-wrap canvas {
-  display: block;
-  border-radius: 6px;
-  border: 1px solid var(--line);
   background: var(--surface-2);
+}
+.fp-sheet {
+  display: grid;
+  grid-template-columns: var(--fp-left-w, 42px) max-content var(--fp-right-w, 66px);
+  grid-template-rows: max-content max-content;
+  width: max-content;
+  min-width: 100%;
+  background: var(--surface-2);
+}
+.fp-pane {
+  margin: 0;
+  padding: 0;
+  background: var(--surface-2);
+}
+.fp-pane canvas {
+  display: block;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface-2);
+}
+.fp-pane-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  border-right: 1px solid var(--line);
+}
+.fp-pane-cells {
+  z-index: 1;
+}
+.fp-pane-prices {
+  position: sticky;
+  right: 0;
+  z-index: 3;
+  border-left: 1px solid var(--line);
+}
+.fp-pane-corner {
+  position: sticky;
+  left: 0;
+  bottom: 0;
+  z-index: 5;
+  border-top: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+.fp-pane-metrics {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  border-top: 1px solid var(--line);
+}
+.fp-pane-foot-right {
+  position: sticky;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
 }
 #footprint-5m-card:fullscreen {
   background: var(--surface);
@@ -5991,44 +6042,133 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
   max-height: 88vh; overflow: auto; padding: 18px; border-radius: 10px; border: 1px solid var(--line-strong); }
 .ci-modal-box .form-control { display: block; width: 100%; margin: 4px 0; }
 
-/* Wall migration path — state colors (concentration map, not a forecast) */
-.wall-spark-line {
-  font-size: 0.78rem;
-  margin-top: 6px;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-  line-height: 1.45;
+/* Wall migration path — timeline track (concentration map, not a forecast) */
+.wall-path-card {
+  margin-bottom: 10px;
+  padding: 8px 12px;
 }
-.wall-spark-line + .wall-spark-line { margin-top: 4px; }
-.wall-spark-label {
+.wall-path-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  margin-bottom: 4px;
+}
+.wall-path-title {
+  font-size: 0.68rem;
   font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--ink-mute);
-  margin-right: 4px;
 }
-.wall-spark-edge {
-  font-weight: 650;
-}
-.wall-spark-arrow {
+.wall-path-prior {
+  font-size: 0.66rem;
   color: var(--ink-faint);
-  margin: 0 3px;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.wall-spark-meta {
+
+.wall-spark-line { margin-top: 2px; }
+.wall-spark-line + .wall-spark-line { margin-top: 2px; }
+
+.wall-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 1.35rem;
+  font-size: 0.78rem;
+  line-height: 1.2;
+}
+.wall-strip-side {
+  flex: 0 0 22px;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
   color: var(--ink-mute);
 }
-.wall-spark-st {
+.wall-strip-side-cw { color: var(--stop); }
+.wall-strip-side-pw { color: var(--go); }
+.wall-strip-path {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-variant-numeric: tabular-nums;
+}
+.wall-strip-path::-webkit-scrollbar { display: none; }
+.wall-strip-arrow {
+  color: var(--ink-faint);
+  font-size: 0.7rem;
+  flex: 0 0 auto;
+}
+.wall-strip-more { color: var(--ink-faint); font-size: 0.72rem; }
+.wall-strip-empty { color: var(--ink-faint); }
+.wall-strip-edge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  color: var(--ink-mute);
+  white-space: nowrap;
+}
+.wall-strip-edge-tip {
+  color: var(--ink);
+  font-weight: 700;
+}
+.wall-strip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  background: var(--ink-faint);
+  flex: 0 0 auto;
+}
+.wall-strip-edge-dominant .wall-strip-dot { background: var(--go); }
+.wall-strip-edge-contested .wall-strip-dot { background: var(--warn); }
+.wall-strip-edge-weakening .wall-strip-dot { background: var(--stop); }
+.wall-strip-edge-migrating .wall-strip-dot { background: var(--spark); }
+.wall-strip-edge-expired .wall-strip-dot { background: var(--ink-faint); }
+.wall-strip-edge-tip .wall-strip-dot {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--spark) 30%, transparent);
+}
+.wall-strip-edge-prov .wall-strip-dot {
+  background: transparent;
+  border: 1px dashed var(--ink-faint);
+  box-sizing: border-box;
+}
+.wall-strip-k { font-variant-numeric: tabular-nums; }
+.wall-strip-when {
+  color: var(--ink-faint);
+  font-size: 0.66rem;
+  font-variant-numeric: tabular-nums;
+}
+.wall-strip-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 0.68rem;
+}
+.wall-strip-st {
   font-weight: 750;
   letter-spacing: 0.02em;
+  text-transform: uppercase;
+  font-size: 0.64rem;
 }
-.wall-spark-st-dominant,
-.wall-spark-edge-dominant { color: var(--go); }
-.wall-spark-st-contested,
-.wall-spark-edge-contested { color: var(--warn); }
-.wall-spark-st-weakening,
-.wall-spark-edge-weakening { color: var(--stop); }
-.wall-spark-st-migrating,
-.wall-spark-edge-migrating { color: var(--spark); }
-.wall-spark-st-expired,
-.wall-spark-edge-expired { color: var(--ink-faint); }
+.wall-strip-st-dominant { color: var(--go); }
+.wall-strip-st-contested { color: var(--warn); }
+.wall-strip-st-weakening { color: var(--stop); }
+.wall-strip-st-migrating { color: var(--spark); }
+.wall-strip-meta { color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+
 #kpi-call-wall-sub.wall-kpi-dominant,
 #kpi-put-wall-sub.wall-kpi-dominant { color: var(--go); }
 #kpi-call-wall-sub.wall-kpi-contested,
@@ -6039,3 +6179,8 @@ details.collapsible-matrix:not([open]) .matrix-chevron {
 #kpi-put-wall-sub.wall-kpi-migrating { color: var(--spark); }
 #kpi-call-wall-sub.wall-kpi-expired,
 #kpi-put-wall-sub.wall-kpi-expired { color: var(--ink-faint); }
+
+@media (max-width: 720px) {
+  .wall-strip { flex-wrap: wrap; gap: 4px 8px; }
+  .wall-strip-tail { margin-left: 22px; }
+}
