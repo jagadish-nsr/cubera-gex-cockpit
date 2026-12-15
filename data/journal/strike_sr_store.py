@@ -1176,7 +1176,13 @@ def acknowledge_alerts(event_ids: list[str]) -> int:
     return n
 
 
-def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
+def prune_old_sessions(
+    retain: int = RETAIN_SESSIONS,
+    *,
+    archive: bool = True,
+    archive_root: Path | None = None,
+) -> int:
+    """Archive and prune Strike S/R rows older than ``retain`` sessions."""
     ensure_schema()
     with _WRITE_LOCK:
         with _conn() as conn:
@@ -1187,14 +1193,6 @@ def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
                 ).fetchall()
             ]
             drop = days[retain:]
-            deleted = 0
-            if drop:
-                qmarks = ",".join("?" * len(drop))
-                cur = conn.execute(
-                    f"DELETE FROM strike_sr_levels WHERE session_date IN ({qmarks})",
-                    drop,
-                )
-                deleted += cur.rowcount
             poc_days = [
                 r[0]
                 for r in conn.execute(
@@ -1202,12 +1200,6 @@ def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
                 ).fetchall()
             ]
             poc_drop = poc_days[retain:]
-            if poc_drop:
-                qm = ",".join("?" * len(poc_drop))
-                cur_p = conn.execute(
-                    f"DELETE FROM strike_sr_pocs WHERE session_date IN ({qm})", poc_drop
-                )
-                deleted += cur_p.rowcount
             fvg_days = [
                 r[0]
                 for r in conn.execute(
@@ -1215,12 +1207,6 @@ def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
                 ).fetchall()
             ]
             fvg_drop = fvg_days[retain:]
-            if fvg_drop:
-                qf = ",".join("?" * len(fvg_drop))
-                cur_f = conn.execute(
-                    f"DELETE FROM strike_sr_fvgs WHERE session_date IN ({qf})", fvg_drop
-                )
-                deleted += cur_f.rowcount
             struct_days = [
                 r[0]
                 for r in conn.execute(
@@ -1228,24 +1214,67 @@ def prune_old_sessions(retain: int = RETAIN_SESSIONS) -> int:
                 ).fetchall()
             ]
             struct_drop = struct_days[retain:]
-            if struct_drop:
-                qs = ",".join("?" * len(struct_drop))
-                cur_s = conn.execute(
-                    f"DELETE FROM structural_levels WHERE session_date IN ({qs})", struct_drop
-                )
-                deleted += cur_s.rowcount
-            # Cap alert history (acked or older than retain window).
-            cur_a = conn.execute(
-                """
-                DELETE FROM strike_sr_alerts
-                WHERE id NOT IN (
+
+            deleted = 0
+            for tbl, d_list in (
+                ("strike_sr_levels", drop),
+                ("strike_sr_pocs", poc_drop),
+                ("strike_sr_fvgs", fvg_drop),
+                ("structural_levels", struct_drop),
+            ):
+                for day in d_list:
+                    if archive:
+                        from app.archive_manager import archive_query_by_date
+
+                        archive_query_by_date(
+                            conn,
+                            category="strike_sr",
+                            table=tbl,
+                            date_col="session_date",
+                            where_sql="session_date = ?",
+                            params=(day,),
+                            archive_root=archive_root,
+                        )
+                    cur = conn.execute(
+                        f'DELETE FROM "{tbl}" WHERE session_date = ?',
+                        (day,),
+                    )
+                    conn.commit()
+                    deleted += cur.rowcount
+
+            # Cap alert history using exact IDs so concurrent inserts cannot slip through.
+            alert_ids = [
+                int(r[0])
+                for r in conn.execute(
+                    """
                     SELECT id FROM strike_sr_alerts
-                    ORDER BY created_ts DESC LIMIT 500
+                    WHERE id NOT IN (
+                        SELECT id FROM strike_sr_alerts
+                        ORDER BY created_ts DESC LIMIT 500
+                    )
+                    """
+                ).fetchall()
+            ]
+            if alert_ids:
+                aqm = ",".join("?" * len(alert_ids))
+                if archive:
+                    from app.archive_manager import archive_query_by_date
+
+                    archive_query_by_date(
+                        conn,
+                        category="strike_sr",
+                        table="strike_sr_alerts",
+                        date_col="created_ts",
+                        where_sql=f"id IN ({aqm})",
+                        params=alert_ids,
+                        archive_root=archive_root,
+                    )
+                cur_a = conn.execute(
+                    f"DELETE FROM strike_sr_alerts WHERE id IN ({aqm})",
+                    alert_ids,
                 )
-                """
-            )
-            deleted += max(0, cur_a.rowcount)
-            conn.commit()
+                deleted += max(0, cur_a.rowcount)
+                conn.commit()
             return deleted
 
 

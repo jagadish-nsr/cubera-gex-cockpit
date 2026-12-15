@@ -44,6 +44,8 @@ _wal_truncate_done: set[str] = set()
 _wal_truncate_lock = threading.Lock()
 _rvol_refit_done: set[str] = set()
 _rvol_refit_lock = threading.Lock()
+_archive_prune_done: set[str] = set()
+_archive_prune_lock = threading.Lock()
 _task: asyncio.Task | None = None
 _wal_thread: threading.Thread | None = None
 _wal_thread_stop = threading.Event()
@@ -77,6 +79,8 @@ def reset_gap_cache() -> None:
         _wal_truncate_done.clear()
     with _rvol_refit_lock:
         _rvol_refit_done.clear()
+    with _archive_prune_lock:
+        _archive_prune_done.clear()
 
 
 def _iso(now: datetime) -> str:
@@ -103,6 +107,7 @@ def evaluate_alerts(
     feed_fn=None,
     include_gaps: bool = True,
     include_slo: bool = True,
+    include_maintenance: bool = True,
 ) -> dict:
     """Upsert or resolve alerts for the current conditions. Safe to call every minute."""
     now = as_ist(now or now_ist())
@@ -116,7 +121,8 @@ def evaluate_alerts(
     _token_alert(token_fn(), stamp)
     _feed_alert(feed_fn(), now, stamp)
     _wal_alert(root, stamp)
-    if owns_sentinel_wal():
+    if include_maintenance and owns_sentinel_wal():
+        _archive_and_prune_post_close(root, now)
         _wal_truncate_post_close(root, now, stamp)
         _rvol_baseline_post_close(root, now)
     if include_gaps:
@@ -317,6 +323,37 @@ def _rvol_baseline_post_close(root: Path, now: datetime) -> None:
             _rvol_refit_done.add(key)
 
 
+def _archive_and_prune_post_close(root: Path, now: datetime) -> None:
+    """Once per trading day after 15:45 IST, archive expiring rows/files before pruning."""
+    if Path(root).resolve() != ROOT.resolve():
+        return
+    now = as_ist(now)
+    if not is_trading_day(now.date()):
+        return
+    if now.time().replace(tzinfo=None) < time(15, 45):
+        return
+    key = now.date().isoformat()
+    with _archive_prune_lock:
+        if key in _archive_prune_done:
+            return
+    try:
+        from app.archive_manager import run_daily_archive_and_prune
+
+        summary = run_daily_archive_and_prune()
+        has_error = any(
+            isinstance(v, dict) and "error" in v
+            for v in (summary or {}).values()
+        )
+        if has_error:
+            log.warning("post-close archive+prune had step errors (%s); will retry: %s", key, summary)
+        else:
+            with _archive_prune_lock:
+                _archive_prune_done.add(key)
+            log.info("post-close archive+prune (%s): %s", key, summary)
+    except Exception as exc:
+        log.warning("post-close archive+prune failed (%s): %s", key, exc)
+
+
 def _wal_alert(root: Path, stamp: str) -> None:
     path = root / "data" / "sentinel.db-wal"
     db_path = root / "data" / "sentinel.db"
@@ -358,6 +395,7 @@ def run_wal_maintenance(root: Path | None = None, now: datetime | None = None) -
     root = Path(root) if root is not None else ROOT
     stamp = _iso(now)
     _wal_alert(root, stamp)
+    _archive_and_prune_post_close(root, now)
     _wal_truncate_post_close(root, now, stamp)
     _rvol_baseline_post_close(root, now)
 

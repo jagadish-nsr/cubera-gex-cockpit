@@ -202,7 +202,7 @@ def register_admin_routes(app: FastAPI) -> None:
     def admin_refresh_alerts():
         """Run one alert pass. The background loop also calls this every minute."""
         try:
-            return evaluate_alerts(data_root(), now=now_ist())
+            return evaluate_alerts(data_root(), now=now_ist(), include_maintenance=False)
         except Exception as exc:
             log_detail = str(exc)
             return JSONResponse(status_code=500, content={"detail": log_detail})

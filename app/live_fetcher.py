@@ -315,6 +315,11 @@ def publish_snapshot(symbol: str, window: str | None, data):
         }
     _persist_pickle(sym, window, data)
     _record_strike_heatmap(data)
+    try:
+        from app.chain_archiver import maybe_archive_5m_snapshot
+        maybe_archive_5m_snapshot(sym, window, data, slot_dt=fetched)
+    except Exception as exc:
+        log.warning("chain_archiver publish hook failed for %s: %s", sym, exc, exc_info=True)
     return fetched
 
 
@@ -623,6 +628,12 @@ def _loop(store_key) -> None:
                     }
                 _persist_pickle(symbol, window, data)
                 _record_strike_heatmap(data)
+                try:
+                    from app.chain_archiver import maybe_archive_5m_snapshot
+                    slot_ist = datetime.fromtimestamp(stamp, tz=timezone(timedelta(hours=5, minutes=30)))
+                    maybe_archive_5m_snapshot(symbol, window, data, slot_dt=slot_ist)
+                except Exception as arch_exc:
+                    log.warning("chain_archiver loop hook failed for %s: %s", symbol, arch_exc, exc_info=True)
                 fields = book_fields(data)
                 fields["symbol"] = fields.get("symbol") or symbol
                 chain_spot = fields.get("spot")
