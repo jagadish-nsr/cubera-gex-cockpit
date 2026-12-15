@@ -219,12 +219,41 @@ def _is_cash_hhmm(t: str | None) -> bool:
     return bool(nt and nt >= _CASH_OPEN_HHMM)
 
 
+def _occurred_at(row: dict[str, Any]) -> str:
+    """Latest IST HH:MM this insight fired (evidence last hit, else time_last)."""
+    ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+    candidates = [
+        row.get("time_last"),
+        row.get("time_ist"),
+        (ev or {}).get("last_time"),
+        (ev or {}).get("to"),
+    ]
+    bar_times = (ev or {}).get("bar_times") or []
+    if isinstance(bar_times, list) and bar_times:
+        candidates.insert(0, bar_times[-1])
+    for c in candidates:
+        nt = _norm_time(c)
+        if nt:
+            return nt
+    return ""
+
+
 def _time_sort_key(row: dict[str, Any]) -> tuple:
-    """Recent-first: time_last, then time_first, then strength."""
-    t_last = _norm_time(row.get("time_last") or row.get("time_ist")) or ""
-    t_first = _norm_time(row.get("time_first")) or t_last
+    """Recent-first by last occurrence, then started-at, then strength."""
+    t_occ = _occurred_at(row)
+    t_first = _norm_time(row.get("time_first")) or t_occ
+    # Prefer punctual/recent events over all-session stacks when last-hit ties.
+    span = 0
+    if t_occ and t_first:
+        try:
+            oh, om = (int(x) for x in t_occ.split(":"))
+            fh, fm = (int(x) for x in t_first.split(":"))
+            span = max(0, (oh * 60 + om) - (fh * 60 + fm))
+        except (TypeError, ValueError):
+            span = 0
     strength = float(row.get("strength") or 0)
-    return (t_last, t_first, strength)
+    # reverse=True ⇒ larger occurred_at first; smaller span first via negative span
+    return (t_occ, -span, t_first, strength)
 
 
 def _sort_insights_chrono(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -268,7 +297,7 @@ def _insight(
             f"{session_date}|{instrument_key}|{insight_type}|"
             f"{side or '-'}|{lvl:.2f}"
         )
-    return {
+    row = {
         "insight_key": key,
         "symbol": symbol,
         "instrument_key": instrument_key,
@@ -286,6 +315,8 @@ def _insight(
         "summary": summary,
         "evidence": evidence,
     }
+    row["occurred_at"] = _occurred_at(row)
+    return row
 
 
 def _footprint_insights(
@@ -773,7 +804,7 @@ def _read_persisted(
             ) or evidence.get("to")
         t_first = _norm_time(t_first) or _norm_time(t_ist)
         t_last = _norm_time(t_last) or t_first
-        out.append({
+        row_out = {
             "insight_key": r["insight_key"],
             "symbol": r["symbol"],
             "instrument_key": r["instrument_key"],
@@ -792,7 +823,9 @@ def _read_persisted(
             "evidence": evidence,
             "first_seen_ts": r["first_seen_ts"],
             "last_seen_ts": r["last_seen_ts"],
-        })
+        }
+        row_out["occurred_at"] = _occurred_at(row_out)
+        out.append(row_out)
     return _sort_insights_chrono(out)
 
 

@@ -5827,11 +5827,36 @@
     return s || "—";
   }
 
-  function _ofiTimeRange(ins) {
-    const a = String(ins.time_first || "").trim();
-    const b = String(ins.time_last || ins.time_ist || "").trim();
-    if (a && b && a !== b) return `${a}–${b}`;
-    return b || a || "—";
+  function _ofiOccurredAt(ins) {
+    const ev = (ins && ins.evidence) || {};
+    const bars = Array.isArray(ev.bar_times) ? ev.bar_times : [];
+    const raw = ins.occurred_at || (bars.length ? bars[bars.length - 1] : null)
+      || ins.time_last || ins.time_ist || ev.last_time || ev.to || "";
+    return String(raw || "").trim();
+  }
+
+  function _ofiTimeLabel(ins) {
+    // Lead with latest hit so recent-first sort matches what the eye reads.
+    const last = _ofiOccurredAt(ins);
+    const first = String(ins.time_first || "").trim();
+    if (last && first && first !== last) return `${last} ← ${first}`;
+    return last || first || "—";
+  }
+
+  function _ofiSpanMinutes(ins) {
+    const last = _ofiOccurredAt(ins);
+    const first = String(ins.time_first || "").trim();
+    if (!last || !first) return 0;
+    const parse = (t) => {
+      const p = String(t).split(":");
+      if (p.length < 2) return null;
+      const h = Number(p[0]); const m = Number(p[1]);
+      if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+      return h * 60 + m;
+    };
+    const a = parse(first); const b = parse(last);
+    if (a == null || b == null) return 0;
+    return Math.max(0, b - a);
   }
 
   function paintOrderflowInsights(payload, symbol) {
@@ -5848,30 +5873,29 @@
     const rawInsights = Array.isArray(pack.insights)
       ? pack.insights
       : (Array.isArray(payload && payload.insights) ? payload.insights.filter((i) => !i.symbol || i.symbol === sym) : []);
-    // Recent-first: time_last, then time_first (server already sorts; keep client deterministic).
+    // Recent-first: last occurrence, then shorter span, then strength.
     const insights = rawInsights.slice().sort((a, b) => {
-      const al = String(a.time_last || a.time_ist || "");
-      const bl = String(b.time_last || b.time_ist || "");
+      const al = _ofiOccurredAt(a);
+      const bl = _ofiOccurredAt(b);
       if (al !== bl) return bl.localeCompare(al);
-      const af = String(a.time_first || "");
-      const bf = String(b.time_first || "");
-      if (af !== bf) return bf.localeCompare(af);
+      const as = _ofiSpanMinutes(a);
+      const bs = _ofiSpanMinutes(b);
+      if (as !== bs) return as - bs;
       return Number(b.strength || 0) - Number(a.strength || 0);
     });
     const cov = pack.coverage || {};
-    const levels = Array.isArray(pack.levels) && pack.levels.length
-      ? pack.levels
-      : (() => {
-        const out = [];
-        const seen = new Set();
-        insights.forEach((ins) => {
-          const lvl = Number(ins.level);
-          if (!Number.isFinite(lvl) || seen.has(lvl)) return;
-          seen.add(lvl);
-          out.push(lvl);
-        });
-        return out;
-      })();
+    // Chips follow list order (recent first), not price sort.
+    const levels = (() => {
+      const out = [];
+      const seen = new Set();
+      insights.forEach((ins) => {
+        const lvl = Number(ins.level);
+        if (!Number.isFinite(lvl) || seen.has(lvl)) return;
+        seen.add(lvl);
+        out.push(lvl);
+      });
+      return out;
+    })();
     if (metaPill) metaPill.textContent = `${sym}-FUT · persisted`;
     if (covPill) {
       const thin = Boolean(cov.thin);
@@ -5893,23 +5917,20 @@
     insights.forEach((ins) => {
       const lvl = Number(ins.level);
       if (!Number.isFinite(lvl)) return;
+      if (metaByLevel[lvl]) return; // first = most recent in sorted list
       const side = String(ins.side || "").toLowerCase();
-      const tr = _ofiTimeRange(ins);
-      const cur = metaByLevel[lvl] || { side: "", times: [] };
-      if (side) cur.side = side;
-      if (tr && tr !== "—") cur.times.push(tr);
-      metaByLevel[lvl] = cur;
+      metaByLevel[lvl] = { side, time: _ofiOccurredAt(ins), label: _ofiTimeLabel(ins) };
     });
     levels.slice(0, 16).forEach((lvl) => {
       const chip = document.createElement("span");
       const meta = metaByLevel[Number(lvl)] || {};
       const side = meta.side || "";
-      const tLabel = (meta.times && meta.times[0]) || "";
+      const tLabel = meta.time || "";
       chip.className = `ofi-level-chip${side === "buy" ? " is-buy" : side === "sell" ? " is-sell" : ""}`;
       chip.textContent = tLabel
         ? `${Number(lvl).toLocaleString("en-IN")} · ${tLabel}`
         : Number(lvl).toLocaleString("en-IN");
-      chip.title = `Persisted OrderFlow level ${lvl}${tLabel ? ` @ ${tLabel}` : ""}`;
+      chip.title = `Persisted OrderFlow level ${lvl}${meta.label ? ` · ${meta.label}` : ""}`;
       levelsRow.appendChild(chip);
     });
 
@@ -5938,20 +5959,22 @@
       if (Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi) {
         lvlTxt = `${lo.toLocaleString("en-IN")}–${hi.toLocaleString("en-IN")}`;
       }
+      const timeEl = document.createElement("div");
+      timeEl.className = "ofi-time";
+      timeEl.textContent = _ofiTimeLabel(ins);
+      timeEl.title = _ofiTimeLabel(ins);
       const lvlEl = document.createElement("div");
       lvlEl.className = "ofi-lvl";
       lvlEl.textContent = lvlTxt;
-      const timeEl = document.createElement("div");
-      timeEl.className = "ofi-time";
-      timeEl.textContent = _ofiTimeRange(ins);
       const typeEl = document.createElement("div");
       typeEl.className = "ofi-type";
       typeEl.textContent = _ofiTypeShort(ins.insight_type);
       const sumEl = document.createElement("div");
       sumEl.className = "ofi-sum";
       sumEl.textContent = ins.summary || "";
-      row.appendChild(lvlEl);
+      // Time first so recent-first order is obvious while scanning the list.
       row.appendChild(timeEl);
+      row.appendChild(lvlEl);
       row.appendChild(typeEl);
       row.appendChild(sumEl);
       list.appendChild(row);
