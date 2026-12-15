@@ -3,14 +3,14 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
+Status counts: REGRESSION 19, PLANNED 20, PROPOSED 9, DEFERRED 2, VERIFIED 15
 
 ## REGRESSION
 
 ### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
 
 - Workflow: topology; category: latency
-- Seen 7 time(s), first 2026-11-26, last 2026-12-09
+- Seen 8 time(s), first 2026-11-26, last 2026-12-15
 - Fingerprint: `aedfdabb73cc79db`
 - Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
 - Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
@@ -66,7 +66,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0024 [P1] SENSEX-FUT has 287 of 376 in-session 1m bars (last 14:01)
 
 - Workflow: order_flow; category: completeness
-- Seen 4 time(s), first 2026-12-01, last 2026-12-14
+- Seen 5 time(s), first 2026-12-01, last 2026-12-15
 - Fingerprint: `185f236b86f8393f`
 - Root cause: On 10 Dec, SENSEX-FUT finished 315/376 bars (last 15:30). Missing bars were mid-session 2–5 minute skips (61 holes, mostly 12:00–14:00), not a dead tip. Four silence_resync events had tick_age≈0 and trailing_gap=8. tip_owns required internal_gap>=8 before healing a live tip, so every 2–5 minute mid-window hole was ignored until the tip itself lagged 8 minutes. The 7 Dec floor that blocks a 2-minute thrash still stands.
 - Fix plan: In sentinel/feed/live.py, when tip_owns is true, set need_internal from _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES=5 (not the stuck tip size of 8). Keep the 7 Dec rule that a 2-minute hole on a live tip does not resync. Use the existing 600s internal cooldown. Trail stuck at 8 still resyncs. Do not change lot sizes or the GEX sign.
@@ -150,7 +150,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0010 [P2] The Sentinel stream went silent and was resynced 20 times
 
 - Workflow: order_flow; category: reliability
-- Seen 10 time(s), first 2026-11-26, last 2026-12-14
+- Seen 11 time(s), first 2026-11-26, last 2026-12-15
 - Fingerprint: `89562c25104b18c5`
 - Root cause: On 7 Dec, prod v5.3.204 logged tick_age 0-1s, trailing_gap 1-2m, and internal_gap 2m, then scheduled a SENSEX-FUT resync 38 times. A live tip was reset for a 2-minute hole inside the window. The tape still reached 15:30.
 - Fix plan: When ticks are fresh, the aggregator is live, and the trailing gap is under 8 minutes, an internal hole under 8 minutes does not schedule a resync. Silence, a missing aggregator, or a stuck tip still resyncs. This rule is the one in sentinel/feed/live.py on v5.3.207. The new test locks the 7 Dec numbers.
@@ -164,7 +164,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0019 [P2] Burst of slow HTTP responses
 
 - Workflow: topology; category: live-PERFORMANCE
-- Seen 10 time(s), first 2026-11-30, last 2026-12-14
+- Seen 11 time(s), first 2026-11-30, last 2026-12-15
 - Fingerprint: `211ae4683a799215`
 - Root cause: The 2 Dec slow burst is shared across unrelated routes (cockpit-data p50 1362 ms, go/decision 1339, liquidation 1317, status 1455). The stage split never reached ops_events: 274 cockpit-data http.slow rows have no stages_ms. Starlette runs the route in another task, so the ContextVar set by note_stage_timings is empty when the middleware journals the request. The Server-Timing header is on the response and was not copied onto the event. No handler was changed.
 - Fix plan: In app/obs/http.py, parse the response Server-Timing header in the middleware and pass that dict into observe_request as stages, so slow and error events store stages_ms. Do not change route bodies, caching, the GEX sign, or stale handling.
@@ -178,7 +178,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0032 [P2] Sentinel 1m tape is behind the expected bar count
 
 - Workflow: order_flow; category: live-DATA_TRUTH
-- Seen 6 time(s), first 2026-12-01, last 2026-12-14
+- Seen 7 time(s), first 2026-12-01, last 2026-12-15
 - Fingerprint: `d8bed0f1710f3203`
 - Root cause: on_tick held the non-reentrant feed lock and called _schedule_gap_resync, which takes the same lock. A completed bar whose tip was at least 3 minutes behind froze the ingest thread with no error, so the 1m tape stopped.
 - Fix plan: on_tick records that a resync is needed and calls _schedule_gap_resync only after the lock block exits. The lock stays a plain Lock.
@@ -262,7 +262,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0039 [P3] One refusal reason explains 67% of 140 refusals
 
 - Workflow: recommendations; category: coverage
-- Seen 2 time(s), first 2026-12-08, last 2026-12-10
+- Seen 3 time(s), first 2026-12-08, last 2026-12-15
 - Fingerprint: `4e32988d6b1e3742`
 - Root cause: E1’s dominant refuse string is emitted by analytics/trade_ideas.py when levels.atm_iv is missing/≤0.05. In gex/levels.py::compute_levels, vendor-missing IVs are already derived from live mids onto the working `usable` frame (so walls/flip/gamma still name), but ATM IV is then mean’d from `snapshot.contracts` — the pre-fill copy that still has NaN/zero IV. Result: ideas clear wall/VWAP gates and then refuse “Missing ATM IV” even though an authentic mid-implied ATM IV was already computed for the book. That is why one reason can dominate coverage refusals without inventing a 14% default.
 - Fix plan: In gex/levels.py::compute_levels step 8, compute atm_iv (near-expiry, nearest-to-spot mean with iv>0.01) from the post-_fill_missing_iv `usable` frame, not snapshot.contracts. Keep PCR OI maths on snapshot.contracts. Do not add a 0.14/VIX fill; keep refuse when usable still has no ATM IV. No trade_ideas/sentinel change required once levels.atm_iv is honest.
@@ -338,7 +338,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0029 [P1] Spot WebSocket feed is silent or disconnected
 
 - Workflow: market_data; category: live-RELIABILITY
-- Seen 3 time(s), first 2026-12-01, last 2026-12-14
+- Seen 4 time(s), first 2026-12-01, last 2026-12-15
 - Fingerprint: `b1b3b3d6d4411855`
 - Root cause: E1 reports LIVE|readiness.feed-silence with reason feed_age_5639s (not ws_disconnected) across 176 monitor ticks and one flap, so the socket still looked connected while no tick arrived for roughly 94 minutes. Readiness correctly fails loud once age exceeds FEED_STALE_S; that is not the bug. In app/ws_spot_feed.py the recv loop treats WebSocketTimeoutException as continue and never checks last_tick_epoch age, and request_reconnect is only invoked from the token-refresh path in data/dhan.py. A connected-but-silent feed therefore stays degraded until something else resets it (E1 status_at_eval RESOLVED).
 - Fix plan: Leave readiness thresholds and FEED_DOWN semantics unchanged. (1) In app/ws_spot_feed.py add reconnect_if_silent(now=None, *, silence_s=60.0, cooldown_s=120.0): when config.is_market_open() is true, ws_connected is true, and last_tick_epoch age exceeds silence_s, call request_reconnect('stale_feed') at most once per cooldown_s, recording attempt time and a counter on _STATUS; expose those fields from get_status(). Choose silence_s above FEED_STALE_S so brief gaps do not churn. (2) Call it from write_beat in app/ingest_heartbeat.py (ingest owns the socket) inside try/except so heartbeat never fails because of it. Do not mark the feed live on reconnect alone; if ticks do not resume, feed_age_* / FEED_DOWN remain.
@@ -431,6 +431,66 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 - Success metric: vwap_refusals_after_open (baseline 661, expect down, min sample 1)
 - Plan hash: `be76a5a82efb`
 
+### CI-0057 [P1] SENSEX chain has not published for over 120s
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-14, last 2026-12-14
+- Fingerprint: `6890cc53df8e3b5c`
+- Root cause: E1 is a real SENSEX publish stall, not a false alert: the session monitor saw a non-degraded published book age past the readiness chain-stale gate (reason chain_age_137s, age_s 137.1) and correctly fired LIVE|readiness.chain-gap|SENSEX for one flap across two ticks (flaps 1, ticks 2) from first_seen near the open through last_seen mid-session, then RESOLVED when a fresh publish landed. In live_fetcher._loop, soft misses (yield_kept_prior skip or chain.failed) still set served to the grid stamp, so the next attempt waits a full phase interval instead of retrying soon; that leaves the last good SENSEX book aging until readiness reports chain_age_* and the desk must fail loud.
+- Fix plan: Keep CHAIN_STALE_S and fail-loud unchanged. In app/live_fetcher.py, after chain.yield_kept_prior or chain.failed while chain ingest is open for exact symbol SENSEX, use a short bounded retry wait (seconds-scale) and do not advance served as a successful grid tick, so a live owner republishes before age crosses the stale gate. Optionally, from the ingest arm/heartbeat path, when latest('SENSEX') fetched age is high but still under the stale gate, call force('SENSEX') / ensure with exact-symbol equality only. Do not raise the Dhan gate limit, do not restamp stale books as live, do not change lot sizes or the GEX sign model.
+- Test plan: Add a regression (e.g. tests/test_live_fetcher_publish_silence.py) that seeds a non-degraded SENSEX prior with fetched age already near the stale gate, monkeypatches load_dashboard to soft-fail once then return a live book, and asserts the owner path retries and refreshes fetched / emits chain.published on the short path before age would exceed CHAIN_STALE_S. Today served advances and the loop sleeps a full interval, so the readiness chain probe still reports chain_age_* / not ok and the test FAIL; after the fix the probe is ok and the test PASS. Keep a case where no successful refresh still fails loud with chain_age_*. Exact symbol SENSEX only (no substring checks).
+- Target files: `app/live_fetcher.py`, `tests/test_live_fetcher_publish_silence.py`
+- Success metric: LIVE|readiness.chain-gap|SENSEX flaps per session (baseline 1, expect down, min sample 3)
+- Plan hash: `b40b75eb5a9e`
+
+### CI-0058 [P1] NIFTY chain has not published for over 120s
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-14, last 2026-12-14
+- Fingerprint: `d2e05a3d9e8acd2b`
+- Root cause: E1 is a real LIVE|readiness.chain-gap|NIFTY: the NIFTY chain probe aged to age_s 364.6 (reason chain_age_364s), held across ticks=5 with flaps=0 from first_seen through last_seen, then RESOLVED. The fingerprint is chain-gap, not lkgs-degraded, so the published book grew past the over-120s stale threshold without a replacement publish and without a degraded tag. Soft gate yield alone cannot leave age at E1's level while the owner loop is healthy: yield_kept_prior only keeps a prior while under CHAIN_STALE_S, and past that the loop must publish fresh or fail-loud degraded. Age reaching E1's age_s means the ingest owner did not complete a NIFTY publish path for that whole window. Readiness and the session monitor failed loud correctly; run_prod.sh only respawns ingest when the PID is dead, so a hung-alive owner (or a multi-minute owner-down window) leaves chain age climbing until something external recovers—matching E1's RESOLVED end.
+- Fix plan: Smallest heal: add a pure helper in app/ingest_heartbeat.py (e.g. hung_ingest_should_restart) that is true only when the cash/F&O session is open, the ingest PID is still alive, and ingest.heartbeat age exceeds STALE_AFTER_S. In run_prod.sh's poll loop, when the helper is true, SIGTERM that PID (with cooldown) so the existing start_ingest path brings NIFTY publishing back. Do not raise the Dhan gate limit, do not weaken chain-gap detection, do not change lot sizes or the GEX sign model. Use exact symbol equality only if any force/ensure path is touched.
+- Test plan: Extend tests/test_ingest_heartbeat.py: (a) pid_alive=True and beat_age_s > STALE_AFTER_S with session open => hung_ingest_should_restart True — fails before the helper exists, passes after; (b) fresh beat => False; (c) pid_alive=False => False (dead PID stays on the existing kill -0 respawn path); (d) session closed with stale beat => False; (e) within kill cooldown => False. Keep an existing monitor assertion that NIFTY age above the chain-stale threshold still emits LIVE|readiness.chain-gap|NIFTY so fail-loud detection is unchanged.
+- Target files: `app/ingest_heartbeat.py`, `run_prod.sh`, `tests/test_ingest_heartbeat.py`
+- Success metric: NIFTY LIVE|readiness.chain-gap tick_count per session (baseline 5, expect down, min sample 3)
+- Plan hash: `9934b654bf73`
+
+### CI-0060 [P1] BANKNIFTY chain has not published for over 120s
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 1 time(s), first 2026-12-14, last 2026-12-14
+- Fingerprint: `873a21aaca5c0372`
+- Root cause: E1 is the live monitor correctly fail-loud on BANKNIFTY: age_s 360.3 with reason chain_age_360s (first_seen 09:56:33, last_seen 09:59:33, ticks 4, flaps 0, RESOLVED). That ~360s age matches the same-day post-session audit chain_cadence.BANKNIFTY.max_gap_min of 6. Soft Dhan gate yields cannot alone open a multi-minute hole (wait caps around seconds; yield_kept_prior only keeps a fresh prior for at most CHAIN_STALE_S=120s, else a degraded book is still published). Same session also had NIFTY/SENSEX chain-gap twins, P0 ingest-heartbeat stale, and 9 in-session ingest starts, so the shared ingest live_fetcher owner was hung, dead, or restarting across that window—not a BANKNIFTY-only rate-gate quirk. The alert is right; the defect is the publish silence that aged the book past 120s.
+- Fix plan: Do not mute LIVE|readiness.chain-gap|BANKNIFTY and do not raise the Dhan gate. Add the smallest hung-ingest heal already planned for the twin cadence items: in app/ingest_heartbeat.py a pure helper (e.g. hung_ingest_should_restart) that is True only when chain/F&O ingest is open, the recorded ingest PID is still alive, heartbeat age exceeds STALE_AFTER_S (90s), and a kill cooldown is clear. In run_prod.sh's 2s poll, when that helper is true, SIGTERM (then KILL if needed) that PID so the existing start_ingest() path respawns and BANKNIFTY publishing resumes before age crosses 120s for minutes. Keep exact symbol keys only if any force/ensure follow-on is added; no lot-size or GEX-sign changes.
+- Test plan: Extend tests/test_ingest_heartbeat.py with no network: (a) pid_alive=True and beat_age_s>STALE_AFTER_S with market/ingest open and cooldown clear => hung_ingest_should_restart True — fails before the helper exists, passes after; (b) beat_age_s under STALE_AFTER_S => False; (c) pid_alive=False => False (dead PID stays on kill -0 respawn); (d) within kill cooldown => False; (e) market/ingest closed + stale beat => False. Keep existing readiness EXTERNAL heartbeat tests green. Session check: chain_cadence.BANKNIFTY.max_gap_min and LIVE|readiness.chain-gap|BANKNIFTY ticks must fall once hung ingest is killed within ~90s instead of sitting silent for ~6 min.
+- Target files: `app/ingest_heartbeat.py`, `run_prod.sh`, `tests/test_ingest_heartbeat.py`
+- Success metric: chain_cadence.BANKNIFTY.max_gap_min (baseline 6, expect down, min sample 3)
+- Plan hash: `9964169c91b7`
+
+### CI-0050 [P2] /api/session-commentary logged 1362 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 2 time(s), first 2026-12-14, last 2026-12-15
+- Fingerprint: `a384295b55a80ff1`
+- Root cause: get_session_commentary always rebuilds the full payload (dashboard load plus _get_session_commentary_sync) with no route TTL or single-flight, while Lite polls the route on a short cadence (often per symbol). Under shared thread-pool pressure those rebuilds exceed the 1s http.slow threshold on nearly every poll, so topology sees count far above limit 200 (E1 count 2284; E2 count 1595).
+- Fix plan: In web_server.py only, mirror the liquidation/cockpit-data pattern on get_session_commentary: per-(symbol, window) TTL cache (~3–5s) plus single-flight so concurrent polls share one build. Keep empty/error payloads fail-loud; do not change commentary content, GEX sign, lot sizes, or client poll math.
+- Test plan: Add tests/test_web_server_endpoints.py::test_session_commentary_polls_share_one_build: monkeypatch _get_session_commentary_sync (and/or _aload_active_dashboard) to count calls and return a fixed dict; asyncio.gather three concurrent get_session_commentary for the same symbol/window and assert one underlying build with identical payloads; with TTL forced to 0 a fourth call increments the counter. Fails today (3 builds) and passes after the cache/single-flight change.
+- Target files: `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: http.slow count for route /api/session-commentary in one session (baseline 2284, expect down, min sample 2)
+- Plan hash: `3c4cff3726fc`
+
+### CI-0051 [P2] ingest started 9 times inside the session window
+
+- Workflow: topology; category: reliability
+- Seen 1 time(s), first 2026-12-14, last 2026-12-14
+- Fingerprint: `397560ac9d602890`
+- Root cause: E1 shows topology counted 9 ingest process.started events inside the cash window. Each successful scripts/run_ingest.py boot() emits one start; that many boots means the ingest owner was torn down and re-armed repeatedly during 09:15–15:30—not a single stable owner. The dominant amplifier is promote.sh kill+Popen(run_ingest.py) mid-session (each promote forces a fresh boot); run_prod.sh also respawns any dead ingest PID on its 2s poll, so a FEED_DOWN / short-lived exit window can add further cash-hours boots. Event-loop watchdog.restart is a different event and is not what E1 measures. A cash-hours refuse gate already landed in scripts/promote.sh after that session (protected; leave it); what remains unenforced in editable code is a cash-hours ingest boot budget on the supervisor respawn path.
+- Fix plan: Do not raise topology INSESSION_RESTARTS_MAX and do not soft-pedal readiness. Leave scripts/promote.sh alone (cash-hours block unless --force-cash-hours already exists; protected path). In app/ingest_heartbeat.py add a pure helper, e.g. cash_hours_ingest_boot_allowed(boots_so_far, max_boots=1) -> bool (allow only while boots_so_far < max_boots). In run_prod.sh start_ingest, when IST weekday cash hours are open, refuse further ingest respawns once the in-session boot count would exceed that budget: log loud, keep the dead-PID failure visible, do not silent-loop. Count only boots whose start time falls inside cash hours (pre-open arm must not consume the budget). Reset the counter when outside cash hours. Prefer this hard stop over unbounded crash backoff during the session.
+- Test plan: Extend tests/test_ingest_heartbeat.py (or add one new tests/test_*.py): (a) boots_so_far=0 -> cash_hours_ingest_boot_allowed True; (b) boots_so_far=1 -> False; (c) boots_so_far matching E1's starts=9 -> False. Assert run_prod.sh references the helper / budget before spawning scripts/run_ingest.py during cash hours (string/contract check). Before the helper and wiring exist the import/assertions fail; after they pass. Keep existing heartbeat stale/fresh cases green.
+- Target files: `app/ingest_heartbeat.py`, `run_prod.sh`
+- Success metric: in_session_starts.ingest (baseline 9, expect down, min sample 3)
+- Plan hash: `29e51b994e3b`
+
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -456,36 +516,6 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 - Plan hash: `1d54986df7fc`
 
 ## PROPOSED
-
-### CI-0057 [P1] SENSEX chain has not published for over 120s
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-14, last 2026-12-14
-- Fingerprint: `6890cc53df8e3b5c`
-
-### CI-0058 [P1] NIFTY chain has not published for over 120s
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-14, last 2026-12-14
-- Fingerprint: `d2e05a3d9e8acd2b`
-
-### CI-0060 [P1] BANKNIFTY chain has not published for over 120s
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 1 time(s), first 2026-12-14, last 2026-12-14
-- Fingerprint: `873a21aaca5c0372`
-
-### CI-0050 [P2] /api/session-commentary logged 1362 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 1 time(s), first 2026-12-14, last 2026-12-14
-- Fingerprint: `a384295b55a80ff1`
-
-### CI-0051 [P2] ingest started 9 times inside the session window
-
-- Workflow: topology; category: reliability
-- Seen 1 time(s), first 2026-12-14, last 2026-12-14
-- Fingerprint: `397560ac9d602890`
 
 ### CI-0052 [P2] web started 5 times inside the session window
 
@@ -526,8 +556,20 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0063 [P2] /api/market-intel logged 937 slow responses in one session
 
 - Workflow: topology; category: latency
-- Seen 1 time(s), first 2026-12-14, last 2026-12-14
+- Seen 2 time(s), first 2026-12-14, last 2026-12-15
 - Fingerprint: `66b815c8e3e853da`
+
+### CI-0064 [P2] The go_paper auditor crashed, so this workflow was not evaluated
+
+- Workflow: go_paper; category: evaluator
+- Seen 1 time(s), first 2026-12-15, last 2026-12-15
+- Fingerprint: `e94a699106646330`
+
+### CI-0065 [P2] The commentary auditor crashed, so this workflow was not evaluated
+
+- Workflow: commentary; category: evaluator
+- Seen 1 time(s), first 2026-12-15, last 2026-12-15
+- Fingerprint: `4b2c6a7aeccadf51`
 
 ## DEFERRED
 
@@ -540,7 +582,7 @@ Status counts: REGRESSION 19, PLANNED 15, PROPOSED 12, DEFERRED 2, VERIFIED 15
 ### CI-0005 [P2] /api/cockpit-data logged 536 slow responses in one session
 
 - Workflow: topology; category: latency
-- Seen 5 time(s), first 2026-11-26, last 2026-12-14
+- Seen 6 time(s), first 2026-11-26, last 2026-12-15
 - Fingerprint: `ed5b41d44d1b751f`
 
 ## VERIFIED

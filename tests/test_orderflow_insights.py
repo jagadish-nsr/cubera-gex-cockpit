@@ -102,6 +102,10 @@ def test_insights_detect_imbalance_stack_poc_and_bid_stack(tmp_path, monkeypatch
     assert buy_stack["time_last"]
     assert buy_stack["time_ist"]
 
+    # Recent-first chronological order (time_last desc)
+    times = [i.get("time_last") or i.get("time_ist") or "" for i in payload["insights"]]
+    assert times == sorted(times, reverse=True)
+
     # Persistence round-trip
     stored = ofi._read_persisted("NIFTY", day, "NIFTY-FUT")
     assert any(r["insight_type"] == "FP_BUY_IMBALANCE_STACK" and r["level"] == 25900.0 for r in stored)

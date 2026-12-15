@@ -219,6 +219,25 @@ def test_spark_collapses_repeats_and_marks_migration_time():
     assert events[0]["migrated_at"] == "2026-04-14T04:15:00Z"
 
 
+def test_spark_same_strike_updates_status_not_new_edge():
+    """Status/dominance changes on one title must not mint extra path nodes."""
+    base = datetime(2026, 4, 14, 4, 0, tzinfo=timezone.utc)
+    states = ["DOMINANT", "DOMINANT", "CONTESTED", "WEAKENING", "WEAKENING"]
+    hist = []
+    for i, st in enumerate(states):
+        hist.append({
+            "timestamp_utc": (base + timedelta(minutes=i * 5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "call_wall": 24600,
+            "cw_state": st,
+            "cw_dom": 0.8 - i * 0.05,
+        })
+    spark = wm.spark_from_history(hist, wall_key="call_wall", state_key="cw_state")
+    assert [p["strike"] for p in spark] == [24600]
+    assert spark[0]["since"] == "2026-04-14T04:00:00Z"
+    assert spark[0]["state"] == "WEAKENING"
+    assert spark[0]["dom"] == pytest.approx(0.6)
+
+
 def test_spark_drops_open_auction_thrash_under_hold():
     """1-minute put-wall flaps at the open must not appear as migration edges."""
     base = datetime(2026, 12, 14, 3, 45, tzinfo=timezone.utc)  # 09:15 IST
@@ -268,10 +287,9 @@ def test_spark_drops_open_auction_thrash_under_hold():
     strikes = [p["strike"] for p in spark]
     assert 25700 not in strikes
     assert 25800 not in strikes
-    assert strikes[0] == 25900
-    assert strikes[-1] == 25900
-    # At most one intermediate confirmed title if any 26000 held long enough — here none did.
-    assert strikes == [25900, 25900] or strikes == [25900]
+    # Noise between identical titles must not mint a second same-strike node.
+    assert strikes == [25900]
+    assert spark[0]["state"] == "CONTESTED"
 
 
 def test_append_and_load_ledger(tmp_path, monkeypatch):

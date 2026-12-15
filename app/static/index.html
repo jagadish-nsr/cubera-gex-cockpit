@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.74">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.78">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -553,24 +553,16 @@
             </div>
           </div>
 
-          <!-- Expiry-scoped wall migration spark (concentration map; prior expiry = context only) -->
-          <div id="wall-expiry-spark" class="ladder-card" style="margin-bottom:14px;padding:10px 14px;display:none"
-               aria-label="Expiry wall migration path">
-            <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline">
-              <div style="font-size:0.72rem;font-weight:750;text-transform:uppercase;color:var(--ink-mute)">
-                Wall path · <span id="wall-expiry-label">—</span>
-              </div>
-              <div id="wall-expiry-prior" style="font-size:0.72rem;color:var(--ink-faint)"></div>
+          <!-- Compact expiry wall path (concentration map; prior expiry = context only) -->
+          <div id="wall-expiry-spark" class="wall-path-card ladder-card" style="display:none"
+               aria-label="Expiry wall migration path"
+               title="State colors: dominant / contested / weakening / migrating · OI lags · not a defend claim">
+            <div class="wall-path-head">
+              <div class="wall-path-title">Wall path · <span id="wall-expiry-label">—</span></div>
+              <div id="wall-expiry-prior" class="wall-path-prior"></div>
             </div>
             <div id="wall-expiry-cw-spark" class="wall-spark-line"></div>
             <div id="wall-expiry-pw-spark" class="wall-spark-line"></div>
-            <div style="font-size:0.68rem;color:var(--ink-mute);margin-top:6px;display:flex;flex-wrap:wrap;gap:10px">
-              <span><span style="color:var(--go)">●</span> Dominant</span>
-              <span><span style="color:var(--warn)">●</span> Contested</span>
-              <span><span style="color:var(--stop)">●</span> Weakening</span>
-              <span><span style="color:var(--spark)">●</span> Migrating</span>
-              <span>OI lags · not a defend claim</span>
-            </div>
           </div>
 
           <!-- Session Desk Ask — ask row always visible; FAQs/thread expand on demand -->
@@ -849,10 +841,29 @@
                   <button type="button" id="fp-bin-toggle" class="sm-filter-btn" title="Toggle bin step (1x / 2x)">Bin 1×</button>
                   <button type="button" id="fp-maximize-btn" class="sm-filter-btn" title="Maximize footprint card">⛶ Maximize</button>
                 </div>
-                <span id="fp-cell-readout" class="ob-hover-readout">Hover any cell to inspect Bid × Ask · scroll for more</span>
+                <span id="fp-cell-readout" class="ob-hover-readout">Hover Bid × Ask cells · price column + Δ/CVD stay pinned while scrolling</span>
               </div>
-              <div class="fp-canvas-wrap">
-                <canvas id="footprint-5m-canvas" role="img" aria-label="5-minute footprint candlestick chart"></canvas>
+              <div class="fp-canvas-wrap" id="fp-canvas-wrap">
+                <div class="fp-sheet" id="fp-sheet">
+                  <div class="fp-pane fp-pane-gutter" aria-hidden="true">
+                    <canvas id="fp-left-gutter"></canvas>
+                  </div>
+                  <div class="fp-pane fp-pane-cells">
+                    <canvas id="footprint-5m-canvas" role="img" aria-label="5-minute footprint Bid × Ask cells"></canvas>
+                  </div>
+                  <div class="fp-pane fp-pane-prices" aria-hidden="true">
+                    <canvas id="fp-price-axis"></canvas>
+                  </div>
+                  <div class="fp-pane fp-pane-corner" aria-hidden="true">
+                    <canvas id="fp-metrics-corner"></canvas>
+                  </div>
+                  <div class="fp-pane fp-pane-metrics" aria-hidden="true">
+                    <canvas id="fp-metrics-row"></canvas>
+                  </div>
+                  <div class="fp-pane fp-pane-foot-right" aria-hidden="true">
+                    <canvas id="fp-foot-right"></canvas>
+                  </div>
+                </div>
               </div>
               <div class="fp-footer">
                 <span id="fp-note">Dhan Full ticks (ltp vs bid/ask Lee-Ready). Gold box = Bar POC.</span>
@@ -862,6 +873,24 @@
                   <span><i class="fp-sw is-sell"></i>Sell imb ≥3×</span>
                 </span>
               </div>
+            </section>
+
+            <section class="ladder-card orderflow-insights-card" id="orderflow-insights-card" aria-label="Orderflow heatmap and footprint insights">
+              <div class="structural-map-head">
+                <div class="structural-map-title-group">
+                  <h3>OrderFlow levels</h3>
+                  <span id="ofi-meta-pill" class="structural-map-mode-pill">Heatmap · Footprint</span>
+                </div>
+                <div class="structural-map-pills">
+                  <span id="ofi-cov-pill" class="structural-map-meta-pill">Coverage —</span>
+                  <span id="ofi-n-pill" class="structural-map-spot-pill">0 levels</span>
+                </div>
+              </div>
+              <div id="ofi-levels-row" class="ofi-levels-row" aria-label="Persisted insight price levels"></div>
+              <div id="ofi-list" class="ofi-list">
+                <div class="structural-map-empty">Waiting for heatmap / footprint tape…</div>
+              </div>
+              <p id="ofi-note" class="structural-map-summary" style="margin-top:6px">Persisted location map from depth stacks + 5m footprint. Not a direction call.</p>
             </section>
 
             <section class="ladder-card strike-heatmap-card" id="strike-heatmap-card" aria-label="Strike heatmap">
@@ -905,23 +934,6 @@
               </div>
             </section>
 
-            <section class="ladder-card orderflow-insights-card" id="orderflow-insights-card" aria-label="Orderflow heatmap and footprint insights">
-              <div class="structural-map-head">
-                <div class="structural-map-title-group">
-                  <h3>OrderFlow levels</h3>
-                  <span id="ofi-meta-pill" class="structural-map-mode-pill">Heatmap · Footprint</span>
-                </div>
-                <div class="structural-map-pills">
-                  <span id="ofi-cov-pill" class="structural-map-meta-pill">Coverage —</span>
-                  <span id="ofi-n-pill" class="structural-map-spot-pill">0 levels</span>
-                </div>
-              </div>
-              <div id="ofi-levels-row" class="ofi-levels-row" aria-label="Persisted insight price levels"></div>
-              <div id="ofi-list" class="ofi-list">
-                <div class="structural-map-empty">Waiting for heatmap / footprint tape…</div>
-              </div>
-              <p id="ofi-note" class="structural-map-summary" style="margin-top:6px">Persisted location map from depth stacks + 5m footprint. Not a direction call.</p>
-            </section>
           </div>
 
           <!-- TradingView Chart Card for Selected Index (1m, 5min, 15m Timeframes) -->
@@ -3703,7 +3715,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=7.09"></script>
+  <script src="/static/js/cockpit.js?v=7.15"></script>
 </body>
 
 </html>

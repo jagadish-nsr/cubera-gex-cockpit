@@ -198,6 +198,9 @@ def _load_depth_slices(
     return out
 
 
+_CASH_OPEN_HHMM = "09:15"
+
+
 def _norm_time(t: str | None) -> str | None:
     if not t:
         return None
@@ -209,6 +212,23 @@ def _norm_time(t: str | None) -> str | None:
     if len(parts) >= 2:
         return f"{parts[0].zfill(2)}:{parts[1].zfill(2)}"
     return s
+
+
+def _is_cash_hhmm(t: str | None) -> bool:
+    nt = _norm_time(t)
+    return bool(nt and nt >= _CASH_OPEN_HHMM)
+
+
+def _time_sort_key(row: dict[str, Any]) -> tuple:
+    """Recent-first: time_last, then time_first, then strength."""
+    t_last = _norm_time(row.get("time_last") or row.get("time_ist")) or ""
+    t_first = _norm_time(row.get("time_first")) or t_last
+    strength = float(row.get("strength") or 0)
+    return (t_last, t_first, strength)
+
+
+def _sort_insights_chrono(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(rows, key=_time_sort_key, reverse=True)
 
 
 def _insight(
@@ -230,13 +250,24 @@ def _insight(
     time_last: str | None = None,
 ) -> dict[str, Any]:
     lvl = round(float(level), 2)
-    key = (
-        f"{session_date}|{instrument_key}|{insight_type}|"
-        f"{side or '-'}|{lvl:.2f}"
-    )
     t_first = _norm_time(time_first) or _norm_time(time_ist)
     t_last = _norm_time(time_last) or t_first
     t_show = t_last or t_first
+    # Include occurrence time so same-level events (high-delta bars, imbalance streaks)
+    # do not collide on UNIQUE(insight_key).
+    if insight_type in ("FP_HIGH_DELTA_BAR", "HM_BOOK_IMBALANCE", "FP_CVD_DIVERGENCE") or (
+        insight_type.startswith("CROSS_")
+    ):
+        stamp = str(bar_ts or t_first or t_last or "")
+        key = (
+            f"{session_date}|{instrument_key}|{insight_type}|"
+            f"{side or '-'}|{lvl:.2f}|{stamp}"
+        )
+    else:
+        key = (
+            f"{session_date}|{instrument_key}|{insight_type}|"
+            f"{side or '-'}|{lvl:.2f}"
+        )
     return {
         "insight_key": key,
         "symbol": symbol,
@@ -646,19 +677,31 @@ def _cross_insights(
     return out
 
 
-def _upsert_insights(rows: list[dict[str, Any]]) -> None:
-    if not rows:
-        return
+def _replace_session_insights(
+    symbol: str,
+    session_date: str,
+    instrument_key: str,
+    rows: list[dict[str, Any]],
+) -> None:
+    """Replace one session's insights so moved POC / dead stacks do not leave stale times."""
     now_iso = _ist_now().isoformat()
     ensure_schema()
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in rows:
+        k = str(r.get("insight_key") or "")
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        deduped.append(r)
     with _WRITE_LOCK:
         with _conn() as conn:
-            for r in rows:
-                existing = conn.execute(
-                    "SELECT first_seen_ts FROM orderflow_insights WHERE insight_key=?",
-                    (r["insight_key"],),
-                ).fetchone()
-                first = existing["first_seen_ts"] if existing else now_iso
+            conn.execute(
+                "DELETE FROM orderflow_insights "
+                "WHERE symbol=? AND session_date=? AND instrument_key=?",
+                (symbol, session_date, instrument_key),
+            )
+            for r in deduped:
                 conn.execute(
                     """
                     INSERT INTO orderflow_insights (
@@ -667,17 +710,6 @@ def _upsert_insights(rows: list[dict[str, Any]]) -> None:
                         bar_ts, time_ist, time_first, time_last, summary, evidence_json,
                         first_seen_ts, last_seen_ts
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(insight_key) DO UPDATE SET
-                        strength=excluded.strength,
-                        level_lo=excluded.level_lo,
-                        level_hi=excluded.level_hi,
-                        bar_ts=excluded.bar_ts,
-                        time_ist=excluded.time_ist,
-                        time_first=excluded.time_first,
-                        time_last=excluded.time_last,
-                        summary=excluded.summary,
-                        evidence_json=excluded.evidence_json,
-                        last_seen_ts=excluded.last_seen_ts
                     """,
                     (
                         r["insight_key"],
@@ -696,7 +728,7 @@ def _upsert_insights(rows: list[dict[str, Any]]) -> None:
                         r.get("time_last"),
                         r["summary"],
                         json.dumps(r.get("evidence") or {}),
-                        first,
+                        now_iso,
                         now_iso,
                     ),
                 )
@@ -716,7 +748,8 @@ def _read_persisted(
             rows = conn.execute(
                 "SELECT * FROM orderflow_insights "
                 "WHERE symbol=? AND session_date=? AND instrument_key=? "
-                "ORDER BY strength DESC, last_seen_ts DESC LIMIT ?",
+                "ORDER BY COALESCE(time_last, time_ist, '') DESC, "
+                "COALESCE(time_first, '') DESC, strength DESC LIMIT ?",
                 (symbol, session_date, instrument_key, int(limit)),
             ).fetchall()
     except Exception:
@@ -760,7 +793,7 @@ def _read_persisted(
             "first_seen_ts": r["first_seen_ts"],
             "last_seen_ts": r["last_seen_ts"],
         })
-    return out
+    return _sort_insights_chrono(out)
 
 
 def _coverage(
@@ -822,9 +855,12 @@ def compute_and_persist_insights(
     bp = float(default_bin_pts(sym, "FUT"))
     tick = 0.5 if sym == "NIFTY" else 1.0
 
-    bars = _load_footprint_bars(ikey, session_date, bp, lot)
-    slices = _load_depth_slices(ikey, session_date)
-    cov = _coverage(slices, bars)
+    bars_all = _load_footprint_bars(ikey, session_date, bp, lot)
+    slices_all = _load_depth_slices(ikey, session_date)
+    # Insights use cash-hours only so pre-open 09:05 ticks do not skew POC / first times.
+    bars = [b for b in bars_all if _is_cash_hhmm(b.get("time"))]
+    slices = [s for s in slices_all if _is_cash_hhmm(s.get("time"))]
+    cov = _coverage(slices_all, bars_all)
 
     fp_rows = _footprint_insights(sym, ikey, session_date, bars, bp, lot)
     hm_rows = _heatmap_insights(sym, ikey, session_date, slices, tick)
@@ -833,15 +869,21 @@ def compute_and_persist_insights(
     high_delta = [r for r in fp_rows if r["insight_type"] == "FP_HIGH_DELTA_BAR"]
     high_delta.sort(key=lambda r: r["strength"], reverse=True)
     fp_core = [r for r in fp_rows if r["insight_type"] != "FP_HIGH_DELTA_BAR"] + high_delta[:6]
-    all_rows = fp_core + hm_rows + cross_rows
+    all_rows = _sort_insights_chrono(fp_core + hm_rows + cross_rows)
 
-    if persist and all_rows:
-        _upsert_insights(all_rows)
+    if persist:
+        _replace_session_insights(sym, session_date, ikey, all_rows)
 
-    stored = _read_persisted(sym, session_date, ikey) if persist else sorted(
-        all_rows, key=lambda r: r["strength"], reverse=True
-    )
-    levels = sorted({round(float(r["level"]), 2) for r in stored})
+    stored = _read_persisted(sym, session_date, ikey) if persist else list(all_rows)
+    # Chip strip follows recent-first order of unique levels
+    levels: list[float] = []
+    seen_lvl: set[float] = set()
+    for row in stored:
+        lvl = round(float(row["level"]), 2)
+        if lvl in seen_lvl:
+            continue
+        seen_lvl.add(lvl)
+        levels.append(lvl)
     return {
         "symbol": sym,
         "instrument": "FUT",
@@ -899,12 +941,12 @@ def get_insights_payload(
         by_sym[sym] = p
         all_insights.extend(p["insights"])
         all_levels.extend(p["levels"])
-    all_insights.sort(key=lambda r: (r.get("symbol") != config.DEFAULT_INDEX, -float(r.get("strength") or 0)))
+    all_insights = _sort_insights_chrono(all_insights)
     return {
         "session_date": day_s,
         "symbols": ["NIFTY", "BANKNIFTY", "SENSEX"],
         "by_symbol": by_sym,
-        "levels": sorted(set(all_levels)),
+        "levels": list(dict.fromkeys(all_levels)),
         "insights": all_insights[:60],
         "disclaimer": (
             "Positioning map from aggregated exchange depth + Lee-Ready prints. "
