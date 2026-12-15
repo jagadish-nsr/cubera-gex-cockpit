@@ -131,11 +131,17 @@ def last_n_eod_futures(symbol: str, n: int, before: date | None = None) -> list[
 
 # ---------- Purging ----------------------------------------------------------
 
-def purge_old_data(months: int = 2, force: bool = False) -> int:
-    """Delete any journal/eod files older than `months` months.
+def purge_old_data(
+    months: int = 2,
+    force: bool = False,
+    *,
+    archive: bool = True,
+    archive_root: Path | None = None,
+) -> int:
+    """Archive and delete any journal/eod files older than ``months`` months.
 
     Runs at most once per calendar day unless `force=True`. Returns the number
-    of files deleted. Also purges holiday cache files older than 2 years.
+    of files removed from active storage. Also purges holiday cache files older than 2 years.
     """
     today = date.today()
     cutoff = date(today.year, today.month, 1) - timedelta(days=months * 30)
@@ -149,6 +155,15 @@ def purge_old_data(months: int = 2, force: bool = False) -> int:
         except (ValueError, OSError):
             pass
 
+    journal_base = ROOT / "data" / "journal"
+    if archive:
+        from app.archive_manager import archive_file_before_delete
+
+    def _remove_file(p: Path) -> None:
+        if archive:
+            archive_file_before_delete(p, base_dir=journal_base, archive_root=archive_root)
+        p.unlink()
+
     deleted = 0
     # Purge EOD files
     if EOD_DIR.exists():
@@ -158,13 +173,22 @@ def purge_old_data(months: int = 2, force: bool = False) -> int:
             try:
                 file_date = date.fromisoformat(stem)
                 if file_date < cutoff:
-                    p.unlink()
+                    _remove_file(p)
                     deleted += 1
             except ValueError:
                 pass
 
     # Purge old intraday futures / timeseries / oi_strikes journals
-    for subdir_name in ("timeseries", "oi_strikes", "futures", "futures_intraday", "gamma_blast"):
+    for subdir_name in (
+        "timeseries",
+        "oi_strikes",
+        "oi_strikes_dhan",
+        "futures",
+        "futures_intraday",
+        "futures_intraday_dhan",
+        "gamma_blast",
+        "gamma_blast_dhan",
+    ):
         subdir = ROOT / "data" / "journal" / subdir_name
         if not subdir.exists():
             continue
@@ -173,15 +197,15 @@ def purge_old_data(months: int = 2, force: bool = False) -> int:
             try:
                 file_date = date.fromisoformat(stem)
                 if file_date < cutoff:
-                    p.unlink()
+                    _remove_file(p)
                     deleted += 1
             except ValueError:
                 pass
 
     # Purge old holiday cache (keep only last 3 years)
-    from data.holidays import HOLIDAY_DIR
-    if HOLIDAY_DIR.exists():
-        for p in HOLIDAY_DIR.glob("*.json"):
+    holiday_dir = ROOT / "data" / "journal" / "holidays"
+    if holiday_dir.exists():
+        for p in holiday_dir.glob("*.json"):
             try:
                 year = int(p.stem)
                 if year < today.year - 2:
@@ -198,5 +222,5 @@ def purge_old_data(months: int = 2, force: bool = False) -> int:
         pass
 
     if deleted:
-        log.info("Purged %d old journal files (cutoff: %s)", deleted, cutoff)
+        log.info("Archived and purged %d old journal files (cutoff: %s)", deleted, cutoff)
     return deleted

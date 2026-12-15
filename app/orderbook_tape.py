@@ -641,8 +641,13 @@ def get_heatmap_payload(
     }
 
 
-def prune_old_tape(retain_days: int = RETAIN_DAYS) -> int:
-    """Drop orderbook slices older than ``retain_days`` trading dates."""
+def prune_old_tape(
+    retain_days: int = RETAIN_DAYS,
+    *,
+    archive: bool = True,
+    archive_root: Path | None = None,
+) -> int:
+    """Archive and drop orderbook slices older than ``retain_days`` trading dates."""
     ensure_schema()
     with _WRITE_LOCK:
         with _conn() as conn:
@@ -655,10 +660,31 @@ def prune_old_tape(retain_days: int = RETAIN_DAYS) -> int:
             drop = days[retain_days:]
             if not drop:
                 return 0
-            qm = ",".join("?" * len(drop))
-            cur = conn.execute(
-                f"DELETE FROM orderbook_depth_slices WHERE session_date IN ({qm})",
-                drop,
-            )
-            conn.commit()
-            return cur.rowcount
+            total_deleted = 0
+            for day in drop:
+                if archive:
+                    from app.archive_manager import archive_full_table_for_dates, archive_query_by_date
+
+                    archive_query_by_date(
+                        conn,
+                        category="orderbook_tape",
+                        table="orderbook_depth_slices",
+                        date_col="session_date",
+                        where_sql="session_date = ?",
+                        params=(day,),
+                        archive_root=archive_root,
+                    )
+                    archive_full_table_for_dates(
+                        conn,
+                        category="orderbook_tape",
+                        table="orderbook_meta",
+                        dates=[day],
+                        archive_root=archive_root,
+                    )
+                cur = conn.execute(
+                    "DELETE FROM orderbook_depth_slices WHERE session_date = ?",
+                    (day,),
+                )
+                conn.commit()
+                total_deleted += cur.rowcount
+            return total_deleted

@@ -735,12 +735,15 @@ def purge_old_sentinel_data(
     bars_1m_days: int = 60,
     bars_5m_days: int = 180,
     signals_days: int = 365,
+    *,
+    archive: bool = True,
+    archive_root: Path | None = None,
 ) -> dict[str, int]:
-    """Purge historical sentinel data older than retention limits.
+    """Archive and purge historical sentinel data older than retention limits.
 
     Defaults match docs/signal-efficiency-guide.md:
       1m (and other non-5m TFs) → 60d; 5m → 180d; signals → 365d.
-    Outcomes orphaned by signal purge are removed.
+    Outcomes orphaned by signal purge are archived and removed.
 
     Returns dict with count of deleted rows per category:
       {'bars_1m': int, 'bars_other': int, 'bars_5m': int, 'signals': int, 'outcomes': int}
@@ -748,6 +751,71 @@ def purge_old_sentinel_data(
     with _WRITE_LOCK:
         conn = _get_write_conn()
         try:
+            if archive:
+                from app.archive_manager import archive_query_by_date, archive_table_rows_by_date
+
+                archive_query_by_date(
+                    conn,
+                    category="sentinel",
+                    table="sentinel_bars",
+                    date_col="start_ts",
+                    where_sql="timeframe = '1m' AND start_ts < date('now', ?)",
+                    params=(f"-{bars_1m_days} days",),
+                    archive_root=archive_root,
+                )
+                archive_query_by_date(
+                    conn,
+                    category="sentinel",
+                    table="sentinel_bars",
+                    date_col="start_ts",
+                    where_sql="timeframe NOT IN ('1m', '5m') AND start_ts < date('now', ?)",
+                    params=(f"-{bars_1m_days} days",),
+                    archive_root=archive_root,
+                )
+                archive_query_by_date(
+                    conn,
+                    category="sentinel",
+                    table="sentinel_bars",
+                    date_col="start_ts",
+                    where_sql="timeframe = '5m' AND start_ts < date('now', ?)",
+                    params=(f"-{bars_5m_days} days",),
+                    archive_root=archive_root,
+                )
+                archive_query_by_date(
+                    conn,
+                    category="sentinel",
+                    table="sentinel_signals",
+                    date_col="bar_start_ts",
+                    where_sql="bar_start_ts < date('now', ?)",
+                    params=(f"-{signals_days} days",),
+                    archive_root=archive_root,
+                )
+                out_cols = [str(r[1]) for r in conn.execute('PRAGMA table_info("signal_outcomes")').fetchall()]
+                out_col_sql = ", ".join(f'o."{c}"' for c in out_cols)
+                out_rows = conn.execute(
+                    f"""
+                    SELECT {out_col_sql}, COALESCE(substr(s.bar_start_ts, 1, 10), 'orphaned') AS arch_day
+                    FROM signal_outcomes o
+                    LEFT JOIN sentinel_signals s ON o.event_id = s.event_id
+                    WHERE s.bar_start_ts < date('now', ?)
+                       OR o.event_id NOT IN (SELECT event_id FROM sentinel_signals)
+                    """,
+                    (f"-{signals_days} days",),
+                ).fetchall()
+                if out_rows:
+                    grouped_out: dict[str, list[tuple]] = {}
+                    for r in out_rows:
+                        day_key = str(r[-1] or "orphaned")
+                        grouped_out.setdefault(day_key, []).append(tuple(r[:-1]))
+                    archive_table_rows_by_date(
+                        conn,
+                        category="sentinel",
+                        table="signal_outcomes",
+                        rows_by_date=grouped_out,
+                        columns=out_cols,
+                        archive_root=archive_root,
+                    )
+
             c1 = conn.execute(
                 "DELETE FROM sentinel_bars WHERE timeframe = '1m' AND start_ts < date('now', ?)",
                 (f"-{bars_1m_days} days",),
