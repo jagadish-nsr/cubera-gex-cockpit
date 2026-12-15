@@ -3115,7 +3115,7 @@ body {
 }
 .ofi-row {
   display: grid;
-  grid-template-columns: 72px 78px 88px minmax(0, 1fr);
+  grid-template-columns: 92px 72px 88px minmax(0, 1fr);
   gap: 8px;
   align-items: start;
   font-size: 0.72rem;
@@ -3128,8 +3128,8 @@ body {
 }
 .ofi-row .ofi-time {
   font-family: var(--mono);
-  font-size: 0.66rem;
-  font-weight: 650;
+  font-size: 0.7rem;
+  font-weight: 750;
   color: var(--ink);
   white-space: nowrap;
 }
