@@ -498,3 +498,40 @@ def test_implicated_files_exist_in_this_repo(prod):
             if not (repo / rel).exists():
                 missing.add((mod.WORKFLOW, rel))
     assert not missing, sorted(missing)
+
+
+def test_audit_context_ro_opens_wal_busy_db_via_fallback(tmp_path, monkeypatch):
+    """15-Dec: go_efficiency.db mode=ro failed while live held WAL — copy/immutable must work."""
+    import sqlite3 as _sq
+
+    root = tmp_path / "prod"
+    j = root / "data" / "journal"
+    j.mkdir(parents=True)
+    db = j / "go_efficiency.db"
+    w = _sq.connect(str(db))
+    w.execute("CREATE TABLE go_events (event_type TEXT, ts TEXT)")
+    w.execute("INSERT INTO go_events VALUES ('EMIT', '2026-11-26T10:00:00+05:30')")
+    w.execute("PRAGMA journal_mode=WAL")
+    w.commit()
+    # Keep writer open so a strict ro open can fail on some hosts.
+    ctx = AuditContext(session_date=DAY, prod_root=str(root))
+
+    opens = {"n": 0}
+    real_connect = _sq.connect
+
+    def _connect(*a, **k):
+        opens["n"] += 1
+        uri = a[0] if a else ""
+        # First plain mode=ro attempt fails; later immutable/copy succeed.
+        if opens["n"] == 1 and isinstance(uri, str) and "mode=ro" in uri and "immutable" not in uri:
+            raise _sq.OperationalError("unable to open database file")
+        return real_connect(*a, **k)
+
+    monkeypatch.setattr("app.ci_agent.auditors.base.sqlite3.connect", _connect)
+    conn = ctx.ro("data/journal/go_efficiency.db")
+    try:
+        n = conn.execute("SELECT COUNT(*) AS n FROM go_events").fetchone()["n"]
+        assert n == 1
+    finally:
+        conn.close()
+        w.close()

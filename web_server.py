@@ -3583,7 +3583,8 @@ def _with_stage_timing(payload, stages: dict[str, float], status_code: int = 200
 
 # 3-Dec: /api/cockpit-data logged 586 slow responses. Tabs poll faster than the
 # build; share one payload for a short TTL and single-flight concurrent builds.
-_COCKPIT_DATA_TTL_S = 2.0
+# 15-Dec: still 2.4k slows at 2s TTL — widen slightly so Lite polls share more hits.
+_COCKPIT_DATA_TTL_S = 3.0
 _COCKPIT_DATA_CACHE: Dict[tuple, tuple] = {}  # key -> (expires_at, payload)
 _COCKPIT_DATA_LOCK = threading.RLock()
 _COCKPIT_DATA_INFLIGHT: Dict[tuple, threading.Event] = {}
@@ -9499,13 +9500,69 @@ async def get_signal_efficiency(
         }
 
 
+# 15-Dec: /api/market-intel logged 1537 slow responses. Same poll stampede as
+# commentary — TTL + single-flight; do not invent intel content.
+_MARKET_INTEL_TTL_S = 4.0
+_MARKET_INTEL_CACHE: Dict[tuple, tuple] = {}  # (sym, win) -> (stored_at, payload)
+_MARKET_INTEL_LOCK = threading.Lock()
+_MARKET_INTEL_INFLIGHT: Dict[tuple, threading.Event] = {}
+
+
+def _market_intel_cached(sym: str, win: str) -> Optional[dict]:
+    key = (sym, win)
+    with _MARKET_INTEL_LOCK:
+        hit = _MARKET_INTEL_CACHE.get(key)
+        if hit and (time.time() - hit[0]) < _MARKET_INTEL_TTL_S:
+            return dict(hit[1])
+    return None
+
+
+def _reset_market_intel_cache() -> None:
+    with _MARKET_INTEL_LOCK:
+        _MARKET_INTEL_CACHE.clear()
+        _MARKET_INTEL_INFLIGHT.clear()
+
+
 @app.get("/api/market-intel")
 async def get_market_intel(symbol: Optional[str] = None, window: Optional[str] = None):
     """Market Intelligence Tab: Macro verdict, Pre-Open Digest, sectors, heavyweights, news."""
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     win = window or _ACTIVE_STATE["window"]
-    dash = await _aload_active_dashboard(sym, win)
-    return await asyncio.to_thread(_build_market_intel_sync, sym, dash)
+    key = (sym, win)
+    cached = _market_intel_cached(sym, win)
+    if cached is not None:
+        return cached
+    leader = False
+    waiter: Optional[threading.Event] = None
+    with _MARKET_INTEL_LOCK:
+        waiter = _MARKET_INTEL_INFLIGHT.get(key)
+        if waiter is None:
+            waiter = threading.Event()
+            _MARKET_INTEL_INFLIGHT[key] = waiter
+            leader = True
+    if not leader:
+        await asyncio.to_thread(waiter.wait, 8.0)
+        cached = _market_intel_cached(sym, win)
+        if cached is not None:
+            return cached
+    try:
+        dash = await _aload_active_dashboard(sym, win)
+        payload = await asyncio.to_thread(_build_market_intel_sync, sym, dash)
+        if isinstance(payload, dict) and not payload.get("error"):
+            with _MARKET_INTEL_LOCK:
+                _MARKET_INTEL_CACHE[key] = (time.time(), dict(payload))
+                if len(_MARKET_INTEL_CACHE) > 24:
+                    now = time.time()
+                    for old in [k for k, v in _MARKET_INTEL_CACHE.items()
+                                if (now - v[0]) >= _MARKET_INTEL_TTL_S]:
+                        _MARKET_INTEL_CACHE.pop(old, None)
+        return payload
+    finally:
+        if leader and waiter is not None:
+            with _MARKET_INTEL_LOCK:
+                if _MARKET_INTEL_INFLIGHT.get(key) is waiter:
+                    _MARKET_INTEL_INFLIGHT.pop(key, None)
+            waiter.set()
 
 
 def _build_market_intel_sync(sym: str, dash: Optional[DashboardData]) -> dict:
@@ -10615,13 +10672,70 @@ async def post_session_qa(request: Request):
         release_qa_slot(sym)
 
 
+# 15-Dec / CI-0050: commentary rebuilt on every Lite poll → 1.5k+ http.slow.
+# Mirror liquidation/cockpit: per-(symbol, window) TTL + single-flight.
+_COMMENTARY_TTL_S = 4.0
+_COMMENTARY_CACHE: Dict[tuple, tuple] = {}  # (sym, win) -> (stored_at, payload)
+_COMMENTARY_LOCK = threading.Lock()
+_COMMENTARY_INFLIGHT: Dict[tuple, threading.Event] = {}
+
+
+def _commentary_cached(sym: str, win: str) -> Optional[dict]:
+    key = (sym, win)
+    with _COMMENTARY_LOCK:
+        hit = _COMMENTARY_CACHE.get(key)
+        if hit and (time.time() - hit[0]) < _COMMENTARY_TTL_S:
+            return dict(hit[1])
+    return None
+
+
+def _reset_commentary_cache() -> None:
+    """Tests clear the short TTL + inflight table so cases do not poison each other."""
+    with _COMMENTARY_LOCK:
+        _COMMENTARY_CACHE.clear()
+        _COMMENTARY_INFLIGHT.clear()
+
+
 @app.get("/api/session-commentary")
 async def get_session_commentary(symbol: Optional[str] = None, window: Optional[str] = None):
     """Session Commentary Tab: Strictly single trading session date narrative, Morning Anchor pre-market card, and post-market scorecard."""
     sym = (symbol or _ACTIVE_STATE["symbol"]).upper()
     win = window or _ACTIVE_STATE["window"]
-    dash = await _aload_active_dashboard(sym, win)
-    return await asyncio.to_thread(_get_session_commentary_sync, sym, dash)
+    key = (sym, win)
+    cached = _commentary_cached(sym, win)
+    if cached is not None:
+        return cached
+    leader = False
+    waiter: Optional[threading.Event] = None
+    with _COMMENTARY_LOCK:
+        waiter = _COMMENTARY_INFLIGHT.get(key)
+        if waiter is None:
+            waiter = threading.Event()
+            _COMMENTARY_INFLIGHT[key] = waiter
+            leader = True
+    if not leader:
+        await asyncio.to_thread(waiter.wait, 8.0)
+        cached = _commentary_cached(sym, win)
+        if cached is not None:
+            return cached
+    try:
+        dash = await _aload_active_dashboard(sym, win)
+        payload = await asyncio.to_thread(_get_session_commentary_sync, sym, dash)
+        if isinstance(payload, dict) and not payload.get("error"):
+            with _COMMENTARY_LOCK:
+                _COMMENTARY_CACHE[key] = (time.time(), dict(payload))
+                if len(_COMMENTARY_CACHE) > 24:
+                    now = time.time()
+                    for old in [k for k, v in _COMMENTARY_CACHE.items()
+                                if (now - v[0]) >= _COMMENTARY_TTL_S]:
+                        _COMMENTARY_CACHE.pop(old, None)
+        return payload
+    finally:
+        if leader and waiter is not None:
+            with _COMMENTARY_LOCK:
+                if _COMMENTARY_INFLIGHT.get(key) is waiter:
+                    _COMMENTARY_INFLIGHT.pop(key, None)
+            waiter.set()
 
 
 def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dict:

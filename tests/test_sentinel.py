@@ -1147,8 +1147,8 @@ def test_silence_watchdog_does_not_resync_a_live_tip_for_a_two_minute_hole(monke
     assert ("SENSEX-FUT", "SENSEX") not in called
 
 
-def test_silence_watchdog_heals_a_five_minute_hole_while_the_tip_is_live(monkeypatch):
-    """10 Dec Sensex-FUT: tip-owned path ignored every mid-window hole under 8 minutes."""
+def test_silence_watchdog_heals_a_three_minute_hole_while_the_tip_is_live(monkeypatch):
+    """15-Dec Sensex-FUT: tip-owned 3–4 min afternoon holes must heal (2m still ignored)."""
     import time as _time
     from sentinel.feed.live import LiveSentinelManager, _INTERNAL_GAP_COOLDOWN_SEC
 
@@ -1165,11 +1165,11 @@ def test_silence_watchdog_heals_a_five_minute_hole_while_the_tip_is_live(monkeyp
     monkeypatch.setattr(mgr, "_schedule_gap_resync", _sched)
     monkeypatch.setattr("sentinel.feed.live.list_recent_bars", lambda *a, **k: [object()])
     monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 1)
-    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 5)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 3)
     mgr._poll_silent_instruments()
     sensex = [row for row in called if row[0] == "SENSEX-FUT"]
     assert sensex and sensex[0][2] == _INTERNAL_GAP_COOLDOWN_SEC
-    assert sensex[0][3] == 5
+    assert sensex[0][3] == 3
 
 
 def test_silence_watchdog_heals_a_live_aggregator_when_the_tip_is_stuck(monkeypatch):

@@ -1653,3 +1653,77 @@ def test_liquidation_polls_share_one_build(monkeypatch):
     assert calls["n"] == 2
     assert again["bins"] == [1]
     web_server._reset_liquidation_cache()
+
+
+def test_session_commentary_polls_share_one_build(monkeypatch):
+    """15-Dec / CI-0050: Lite polls must share one commentary build inside the TTL."""
+    import time
+
+    calls = {"n": 0}
+
+    async def _dash(sym, win):
+        return object()
+
+    def _sync(sym, dash):
+        calls["n"] += 1
+        time.sleep(0.05)
+        return {"symbol": sym, "entries": [{"id": 1}], "phase": "Morning"}
+
+    web_server._reset_commentary_cache()
+    monkeypatch.setattr(web_server, "_COMMENTARY_TTL_S", 4.0)
+    monkeypatch.setattr(web_server, "_aload_active_dashboard", _dash)
+    monkeypatch.setattr(web_server, "_get_session_commentary_sync", _sync)
+
+    async def _three():
+        return await asyncio.gather(
+            web_server.get_session_commentary("NIFTY", "current_week"),
+            web_server.get_session_commentary("NIFTY", "current_week"),
+            web_server.get_session_commentary("NIFTY", "current_week"),
+        )
+
+    rows = asyncio.run(_three())
+    assert calls["n"] == 1
+    assert all(r["symbol"] == "NIFTY" for r in rows)
+
+    monkeypatch.setattr(web_server, "_COMMENTARY_TTL_S", 0.0)
+    again = asyncio.run(web_server.get_session_commentary("NIFTY", "current_week"))
+    assert calls["n"] == 2
+    assert again["entries"]
+    web_server._reset_commentary_cache()
+
+
+def test_market_intel_polls_share_one_build(monkeypatch):
+    """15-Dec: market-intel poll stampede must share one build inside the TTL."""
+    import time
+
+    calls = {"n": 0}
+
+    async def _dash(sym, win):
+        return object()
+
+    def _sync(sym, dash):
+        calls["n"] += 1
+        time.sleep(0.05)
+        return {"symbol": sym, "verdict": "NEUTRAL", "sectors": []}
+
+    web_server._reset_market_intel_cache()
+    monkeypatch.setattr(web_server, "_MARKET_INTEL_TTL_S", 4.0)
+    monkeypatch.setattr(web_server, "_aload_active_dashboard", _dash)
+    monkeypatch.setattr(web_server, "_build_market_intel_sync", _sync)
+
+    async def _three():
+        return await asyncio.gather(
+            web_server.get_market_intel("BANKNIFTY", "current_week"),
+            web_server.get_market_intel("BANKNIFTY", "current_week"),
+            web_server.get_market_intel("BANKNIFTY", "current_week"),
+        )
+
+    rows = asyncio.run(_three())
+    assert calls["n"] == 1
+    assert [r["symbol"] for r in rows] == ["BANKNIFTY"] * 3
+
+    monkeypatch.setattr(web_server, "_MARKET_INTEL_TTL_S", 0.0)
+    again = asyncio.run(web_server.get_market_intel("BANKNIFTY", "current_week"))
+    assert calls["n"] == 2
+    assert again["verdict"] == "NEUTRAL"
+    web_server._reset_market_intel_cache()

@@ -59,14 +59,59 @@ class AuditContext:
         return Path(self.prod_root) / rel
 
     def ro(self, rel: str) -> sqlite3.Connection:
-        """Read-only connection to a prod SQLite file, or raise SourceMissing."""
+        """Read-only connection to a prod SQLite file, or raise SourceMissing.
+
+        15-Dec: ``go_efficiency.db`` failed open under plain ``mode=ro`` while
+        the live process held a WAL (auditor ERROR, GO workflow unscored).
+        Try URI ro → immutable snapshot → copy-on-read. Never invent rows.
+        """
+        import shutil
+        import tempfile
+
         p = self.path(rel)
         if not p.is_file():
             raise SourceMissing(f"{rel} not found")
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        return conn
+        abs_p = p.resolve()
+        uri_base = f"file:{abs_p.as_posix()}"
+
+        def _attach(conn: sqlite3.Connection) -> sqlite3.Connection:
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA query_only=ON")
+            except sqlite3.Error:
+                pass
+            return conn
+
+        last_err: Exception | None = None
+        for uri in (f"{uri_base}?mode=ro", f"{uri_base}?mode=ro&immutable=1"):
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                conn.execute("SELECT 1")
+                return _attach(conn)
+            except sqlite3.OperationalError as exc:
+                last_err = exc
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        # Copy-on-read: WAL companions when present so the snapshot is coherent.
+        td = Path(tempfile.mkdtemp(prefix="ci_ro_"))
+        dst = td / abs_p.name
+        try:
+            shutil.copy2(abs_p, dst)
+            for suf in ("-wal", "-shm"):
+                side = Path(str(abs_p) + suf)
+                if side.is_file():
+                    try:
+                        shutil.copy2(side, Path(str(dst) + suf))
+                    except OSError:
+                        pass
+            conn = sqlite3.connect(str(dst), timeout=5.0)
+            conn.execute("SELECT 1")
+            return _attach(conn)
+        except sqlite3.OperationalError as exc:
+            raise SourceMissing(f"{rel} unreadable ({exc or last_err})") from exc
 
 
 @dataclass
