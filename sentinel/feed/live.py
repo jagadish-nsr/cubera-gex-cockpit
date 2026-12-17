@@ -937,6 +937,11 @@ class LiveSentinelManager:
             for iid in _SILENCE_WATCH_INSTRUMENTS:
                 self._instrument_symbol.setdefault(iid, iid.replace("-FUT", ""))
         for instrument_id in sorted(instruments):
+            # Cash bars (NIFTY / BANKNIFTY / SENSEX) are built from IDX ticks.
+            # A broker charts resync on those ids returns empty and loops
+            # (17-Dec: ~33 silence resyncs per cash index after 14:03).
+            if not str(instrument_id).endswith("-FUT"):
+                continue
             symbol = self._instrument_symbol.get(
                 instrument_id, instrument_id.replace("-FUT", ""),
             )
@@ -958,9 +963,16 @@ class LiveSentinelManager:
             trail_limit = (
                 _GAP_RESYNC_STUCK_MINUTES if last_tick <= 0 else _GAP_RESYNC_MINUTES
             )
-            need_trail = (
-                silent_sec >= _TICK_SILENCE_SEC or trail_gap >= trail_limit
+            # 17-Dec: tick silence with a 2-minute tip resynced every cooldown
+            # while bars were still complete. Silence is a hole only when the
+            # latest bar is actually behind the trail limit (or there are no bars
+            # and a tick was seen). A fresh tip is not a dead feed.
+            silence_is_hole = (
+                silent_sec >= _TICK_SILENCE_SEC
+                and last_tick > 0
+                and (not bars or trail_gap >= trail_limit)
             )
+            need_trail = silence_is_hole or (bool(bars) and trail_gap >= trail_limit)
             # Boot with today's bars already on disk but no tick yet this process:
             # trailing_gap heals the prod-style hard stop. Cold start (no bars)
             # waits for the normal session sync — do not spam.
