@@ -1530,6 +1530,145 @@ body {
   white-space: nowrap;
 }
 
+/* Session Desk Ask + commentary share one row 50:50 */
+#tab-cockpit .session-ask-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+  margin-bottom: 14px;
+}
+
+#tab-cockpit .session-ask-row > #session-qa-panel,
+#tab-cockpit .session-ask-row > .cockpit-comm-mini {
+  margin-bottom: 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#tab-cockpit .session-ask-panel {
+  padding: 14px 16px;
+}
+
+#tab-cockpit .cockpit-comm-mini {
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px 16px;
+  gap: 6px;
+}
+
+#tab-cockpit .cockpit-comm-mini-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-weight: 800;
+  color: var(--ink);
+  letter-spacing: 0.01em;
+  flex: 0 0 auto;
+}
+
+#tab-cockpit .cockpit-comm-mini-link {
+  font-size: 0.7rem;
+  font-weight: 650;
+  letter-spacing: 0;
+  color: var(--spark);
+  text-decoration: none;
+}
+
+/* Viewport ≈ 2 richer notes (headline + LLM/heuristic snippet); older scroll inside */
+#tab-cockpit .cockpit-comm-mini-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 7.6rem;
+  max-height: 7.6rem;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+#tab-cockpit .cockpit-comm-mini-line {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 0.74rem;
+  line-height: 1.35;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+
+#tab-cockpit .cockpit-comm-mini-line:last-child {
+  border-bottom: 0;
+}
+
+#tab-cockpit .cockpit-comm-mini-time {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--ink-mute);
+  min-width: 2.8rem;
+  padding-top: 1px;
+}
+
+#tab-cockpit .cockpit-comm-mini-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+#tab-cockpit .cockpit-comm-mini-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#tab-cockpit .cockpit-comm-mini-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink);
+  font-weight: 700;
+}
+
+#tab-cockpit .cockpit-comm-mini-src {
+  font-size: 0.55rem;
+  padding: 0 5px;
+}
+
+#tab-cockpit .cockpit-comm-mini-body {
+  color: var(--ink-mute);
+  font-weight: 500;
+  font-size: 0.7rem;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+#tab-cockpit .cockpit-comm-mini-empty {
+  font-size: 0.74rem;
+  color: var(--ink-mute);
+  padding: 4px 0;
+}
+
+@media (max-width: 900px) {
+  #tab-cockpit .session-ask-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 #tab-cockpit .cockpit-orderflow-tape {
   background: var(--surface-1);
   border: 1px solid var(--line);

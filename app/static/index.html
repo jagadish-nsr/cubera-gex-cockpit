@@ -565,39 +565,49 @@
             <div id="wall-expiry-pw-spark" class="wall-spark-line"></div>
           </div>
 
-          <!-- Session Desk Ask — ask row always visible; FAQs/thread expand on demand -->
-          <div id="session-qa-panel" class="ladder-card" style="margin-bottom:14px;padding:14px 16px">
-            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:8px">
-              <div>
-                <div style="font-size:0.72rem;font-weight:750;text-transform:uppercase;color:var(--ink-mute)">
-                  Session Desk Ask
+          <!-- Session Desk Ask + session commentary (50:50) -->
+          <div class="session-ask-row" id="session-ask-row">
+            <div id="session-qa-panel" class="ladder-card session-ask-panel">
+              <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+                <div>
+                  <div style="font-size:0.72rem;font-weight:750;text-transform:uppercase;color:var(--ink-mute)">
+                    Session Desk Ask
+                  </div>
+                  <div style="font-size:0.9rem;font-weight:700;color:var(--ink);margin-top:2px">
+                    Grounded on this session’s book — you confirm
+                  </div>
                 </div>
-                <div style="font-size:0.9rem;font-weight:700;color:var(--ink);margin-top:2px">
-                  Grounded on this session’s book — you confirm
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span id="session-qa-meta" style="font-size:0.72rem;color:var(--ink-mute)"></span>
+                  <button id="session-qa-clear-btn" class="btn btn-secondary" type="button"
+                    style="font-size:0.72rem;padding:3px 9px;white-space:nowrap">Clear chat</button>
                 </div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <span id="session-qa-meta" style="font-size:0.72rem;color:var(--ink-mute)"></span>
-                <button id="session-qa-clear-btn" class="btn btn-secondary" type="button"
-                  style="font-size:0.72rem;padding:3px 9px;white-space:nowrap">Clear chat</button>
+              <div style="display:flex;gap:8px;align-items:stretch">
+                <input id="session-qa-input" class="form-control" type="text"
+                  placeholder="Ask about walls, stance, GO, catalysts…"
+                  style="flex:1;min-width:0;font-size:0.85rem"
+                  autocomplete="off" />
+                <button id="session-qa-ask-btn" class="btn btn-primary" style="font-size:0.78rem;white-space:nowrap"
+                  type="button">Ask</button>
               </div>
+              <details id="session-qa-more" class="session-qa-more">
+                <summary class="session-qa-more-summary">FAQ chips &amp; chat history</summary>
+                <div id="session-qa-faqs" style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0"></div>
+                <div id="session-qa-thread" style="display:flex;flex-direction:column;gap:10px;margin-top:4px;max-height:280px;overflow-y:auto"></div>
+                <div style="font-size:0.68rem;color:var(--ink-mute);margin-top:10px">
+                  Decision support from stamped session facts — you confirm; chat never stages orders.
+                </div>
+              </details>
             </div>
-            <div style="display:flex;gap:8px;align-items:stretch">
-              <input id="session-qa-input" class="form-control" type="text"
-                placeholder="Ask about walls, stance, GO, catalysts…"
-                style="flex:1;min-width:0;font-size:0.85rem"
-                autocomplete="off" />
-              <button id="session-qa-ask-btn" class="btn btn-primary" style="font-size:0.78rem;white-space:nowrap"
-                type="button">Ask</button>
-            </div>
-            <details id="session-qa-more" class="session-qa-more">
-              <summary class="session-qa-more-summary">FAQ chips &amp; chat history</summary>
-              <div id="session-qa-faqs" style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0"></div>
-              <div id="session-qa-thread" style="display:flex;flex-direction:column;gap:10px;margin-top:4px;max-height:280px;overflow-y:auto"></div>
-              <div style="font-size:0.68rem;color:var(--ink-mute);margin-top:10px">
-                Decision support from stamped session facts — you confirm; chat never stages orders.
+            <div class="cockpit-comm-mini ladder-card" id="cockpit-comm-mini" aria-label="Session commentary">
+              <div class="cockpit-comm-mini-head">
+                <span>Session commentary</span>
+                <a class="cockpit-comm-mini-link" href="#tab-commentary"
+                  onclick="window.switchTab('tab-commentary'); return false;">Full tab ↗</a>
               </div>
-            </details>
+              <div id="cockpit-comm-mini-list" class="cockpit-comm-mini-list"></div>
+            </div>
           </div>
 
           <!-- Signal desk: left (confluence / path) · right (sentinel + alert) -->

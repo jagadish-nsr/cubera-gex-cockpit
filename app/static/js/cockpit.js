@@ -8940,6 +8940,9 @@
 
       // Update the alert tape message
       updateMarketAlertTape(data);
+
+      // Session commentary mini-card (non-blocking; own fetch/TTL on the API).
+      refreshCockpitCommentaryMini(requestedSym);
     } catch (e) {
       console.error("Error loading cockpit:", e);
     } finally {
@@ -8947,6 +8950,84 @@
       if (_pendingReload.cockpit) {
         _pendingReload.cockpit = false;
         queueMicrotask(() => loadCockpit());
+      }
+    }
+  }
+
+  function _commMiniEscape(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .split('"').join("&quot;");
+  }
+
+  function _commMiniTimeShort(timeStr) {
+    const raw = String(timeStr || "");
+    // "16-12-2026 11:31:25 IST" → "11:31"
+    const m = raw.match(/(\d{1,2}:\d{2})(?::\d{2})?/);
+    return m ? m[1] : raw.slice(0, 5) || "--:--";
+  }
+
+  function _commMiniBodySnippet(body, limit) {
+    const raw = String(body || "").replace(/\s+/g, " ").trim();
+    if (!raw) return "";
+    const cap = Number(limit) > 0 ? Number(limit) : 140;
+    if (raw.length <= cap) return raw;
+    const cut = raw.slice(0, cap);
+    const at = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("; "), cut.lastIndexOf(", "), cut.lastIndexOf(" "));
+    const head = (at >= 60 ? cut.slice(0, at) : cut).trim().replace(/[.,;:]+$/, "");
+    return `${head}…`;
+  }
+
+  function paintCockpitCommentaryMini(data) {
+    const list = document.getElementById("cockpit-comm-mini-list");
+    if (!list) return;
+
+    const cards = ((data && (data.cards || data.entries)) || []).filter((c) => !c.is_placeholder);
+    if (!cards.length) {
+      list.innerHTML = '<div class="cockpit-comm-mini-empty">No session notes yet.</div>';
+      return;
+    }
+
+    const lineHtml = (c) => {
+      const t = _commMiniTimeShort(c.time_str || c.time || "");
+      const head = c.headline || c.topic || "—";
+      // Stored narrator prose (GenAI rewrite when verified; else template). No new LLM call on poll.
+      const snippet = _commMiniBodySnippet(c.body, 140);
+      const src = String(c.text_source || "heuristic").toLowerCase();
+      const isGenai = src === "genai" || c.template_fallback === false;
+      const model = c.llm_model ? ` · ${_commMiniEscape(c.llm_model)}` : "";
+      const badge = `<span class="session-read-llm-source cockpit-comm-mini-src${isGenai ? " is-genai" : ""}" title="Story prose source">${isGenai ? `GenAI${model}` : "Heuristic"}</span>`;
+      const bodyHtml = snippet
+        ? `<div class="cockpit-comm-mini-body">${_commMiniEscape(snippet)}</div>`
+        : "";
+      return `<div class="cockpit-comm-mini-line"><span class="cockpit-comm-mini-time">${_commMiniEscape(t)}</span><div class="cockpit-comm-mini-main"><div class="cockpit-comm-mini-top"><span class="cockpit-comm-mini-text">${_commMiniEscape(head)}</span>${badge}</div>${bodyHtml}</div></div>`;
+    };
+
+    // API is newest-first — keep that so the latest notes fill the viewport; scroll for older.
+    list.innerHTML = cards.map(lineHtml).join("");
+    list.scrollTop = 0;
+  }
+
+  async function refreshCockpitCommentaryMini(symbol) {
+    const list = document.getElementById("cockpit-comm-mini-list");
+    if (!list) return;
+    const sym = String(symbol || state.symbol || "NIFTY").toUpperCase();
+    try {
+      const res = await fetch(`/api/session-commentary?symbol=${encodeURIComponent(sym)}&window=1D`);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        if (!list.innerHTML) {
+          list.innerHTML = '<div class="cockpit-comm-mini-empty">Commentary unavailable.</div>';
+        }
+        return;
+      }
+      if (String(state.symbol || "").toUpperCase() !== sym) return;
+      paintCockpitCommentaryMini(data);
+    } catch (e) {
+      if (!list.innerHTML) {
+        list.innerHTML = '<div class="cockpit-comm-mini-empty">Commentary unavailable.</div>';
       }
     }
   }
