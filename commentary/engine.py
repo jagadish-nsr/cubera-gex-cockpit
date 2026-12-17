@@ -182,7 +182,9 @@ class SessionCommentaryEngine:
                 cur = con.cursor()
                 inst_id = f"{symbol.upper()}-FUT"
                 cur.execute(
-                    "SELECT start_ts, open, high, low, close, volume_units, vwap FROM sentinel_bars "
+                    "SELECT start_ts, open, high, low, close, volume_units, vwap, "
+                    "vwap_sigma_1, vwap_sigma_2, vwap_lower_1, vwap_lower_2 "
+                    "FROM sentinel_bars "
                     "WHERE instrument_id=? AND timeframe='1m' AND start_ts >= ? AND start_ts <= ? "
                     "ORDER BY start_ts ASC",
                     (inst_id, session_open_iso(now_ist), now_ist.isoformat()),
@@ -191,7 +193,19 @@ class SessionCommentaryEngine:
                 con.close()
                 if rows:
                     candles_1m = [
-                        {"start_ts": r[0], "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]), "volume": float(r[5]), "vwap": float(r[6])}
+                        {
+                            "start_ts": r[0],
+                            "open": float(r[1]),
+                            "high": float(r[2]),
+                            "low": float(r[3]),
+                            "close": float(r[4]),
+                            "volume": float(r[5]),
+                            "vwap": float(r[6]),
+                            "vwap_sigma_1": float(r[7] or 0.0),
+                            "vwap_sigma_2": float(r[8] or 0.0),
+                            "vwap_lower_1": float(r[9] or 0.0),
+                            "vwap_lower_2": float(r[10] or 0.0),
+                        }
                         for r in rows
                     ]
             except Exception as e:
@@ -203,8 +217,16 @@ class SessionCommentaryEngine:
         # Build extra facts for level-down detectors
         extra_facts: dict[str, Any] = {}
         if candles_1m:
-            extra_facts["session_vwap"] = float(candles_1m[-1].get("vwap", spot))
+            tip = candles_1m[-1]
+            extra_facts["session_vwap"] = float(tip.get("vwap", spot))
             extra_facts["vwap"] = extra_facts["session_vwap"]
+            for key in ("vwap_sigma_1", "vwap_sigma_2", "vwap_lower_1", "vwap_lower_2"):
+                try:
+                    val = float(tip.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    val = 0.0
+                if val > 0.0:
+                    extra_facts[key] = val
 
         pcr_val = getattr(levels, "pcr", None) or getattr(levels, "pcr_oi", None)
         if pcr_val is not None:
@@ -390,12 +412,26 @@ class SessionCommentaryEngine:
             cur = con.cursor()
             day_hi = f"{session_date}\uffff"
             cur.execute(
-                "SELECT start_ts, open, high, low, close, volume_units, vwap FROM sentinel_bars "
+                "SELECT start_ts, open, high, low, close, volume_units, vwap, "
+                "vwap_sigma_1, vwap_sigma_2, vwap_lower_1, vwap_lower_2 "
+                "FROM sentinel_bars "
                 "WHERE instrument_id=? AND timeframe='1m' AND start_ts >= ? AND start_ts < ? ORDER BY start_ts ASC",
                 (f"{sym}-FUT", session_date, day_hi),
             )
             all_bars = [
-                {"start_ts": r[0], "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]), "volume": float(r[5]), "vwap": float(r[6])}
+                {
+                    "start_ts": r[0],
+                    "open": float(r[1]),
+                    "high": float(r[2]),
+                    "low": float(r[3]),
+                    "close": float(r[4]),
+                    "volume": float(r[5]),
+                    "vwap": float(r[6]),
+                    "vwap_sigma_1": float(r[7] or 0.0),
+                    "vwap_sigma_2": float(r[8] or 0.0),
+                    "vwap_lower_1": float(r[9] or 0.0),
+                    "vwap_lower_2": float(r[10] or 0.0),
+                }
                 for r in cur.fetchall()
             ]
             cur.execute(
@@ -454,8 +490,10 @@ class SessionCommentaryEngine:
             if cur_bars:
                 # Futures VWAP, the same series as the live path. Detectors compare it
                 # with the futures close (session_bars.futures_basis_price), not with spot.
-                vwap_val = round(float(cur_bars[-1]["vwap"]), 1)
+                tip = cur_bars[-1]
+                vwap_val = round(float(tip["vwap"]), 1)
             else:
+                tip = {}
                 vwap_val = 0.0  # no session bars yet: no VWAP, detectors stay silent
 
             pcr_val = float(row.get("pcr_oi", 1.0) or 1.0)
@@ -466,6 +504,13 @@ class SessionCommentaryEngine:
                 "pcr": pcr_val,
                 "pcr_oi": pcr_val,
             }
+            for key in ("vwap_sigma_1", "vwap_sigma_2", "vwap_lower_1", "vwap_lower_2"):
+                try:
+                    bval = float(tip.get(key) or 0.0)
+                except (TypeError, ValueError, AttributeError):
+                    bval = 0.0
+                if bval > 0.0:
+                    extra_facts[key] = bval
 
             cw = float(row["call_wall"])
             pw = float(row["put_wall"])

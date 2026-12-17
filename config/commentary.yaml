@@ -57,6 +57,7 @@ detectors:
     defense_band_pts: 12.0
     extension_mult: 0.70
     cooldown_minutes: 15
+    # True ±2σ touch uses Sentinel bar bands (vwap_sigma_2 / vwap_lower_2); edge clears inside ±1σ.
   sector_breadth:
     lead_threshold_pct: 1.0
     cooldown_minutes: 30
