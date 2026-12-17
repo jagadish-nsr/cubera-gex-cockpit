@@ -621,8 +621,21 @@ def load_dashboard(window: str | None = None, use_demo: bool = False,
                 # Sticky no-expiries: force_live entitlement probe on a long cool
                 # (14-Dec). HALF_OPEN thrash is not recovery.
                 try:
-                    from app.entitlement_heal import maybe_reprobe_expiries
-                    maybe_reprobe_expiries(idx.symbol, str(exc))
+                    # 17-Dec 13:54–14:03: a force-live expiry probe on the chain
+                    # thread sat inside the failure path while all three books
+                    # stopped publishing. Probe off-thread; cool still applies.
+                    def _reprobe(sym: str = idx.symbol, reason: str = str(exc)) -> None:
+                        try:
+                            from app.entitlement_heal import maybe_reprobe_expiries
+                            maybe_reprobe_expiries(sym, reason)
+                        except Exception:
+                            pass
+
+                    threading.Thread(
+                        target=_reprobe,
+                        name=f"entitlement-reprobe-{idx.symbol}",
+                        daemon=True,
+                    ).start()
                 except Exception:
                     pass
             deg_data, is_deg, stale_sec, reason = lkgs.get_degraded_snapshot(

@@ -1692,6 +1692,62 @@ def test_session_commentary_polls_share_one_build(monkeypatch):
     web_server._reset_commentary_cache()
 
 
+def test_orderflow_insights_polls_share_one_build(monkeypatch):
+    """16/17-Dec: orderflow-insights poll stampede shares one build inside the TTL."""
+    import time
+
+    calls = {"n": 0}
+
+    def _payload(sym, day=None, refresh=True):
+        calls["n"] += 1
+        time.sleep(0.05)
+        return {"symbol": sym, "insights": [{"k": 1}], "levels": []}
+
+    web_server._reset_of_insights_cache()
+    monkeypatch.setattr(web_server, "_OF_INSIGHTS_TTL_S", 4.0)
+    monkeypatch.setattr("app.orderflow_insights.get_insights_payload", _payload)
+
+    async def _three():
+        return await asyncio.gather(
+            web_server.get_orderflow_insights("NIFTY"),
+            web_server.get_orderflow_insights("NIFTY"),
+            web_server.get_orderflow_insights("NIFTY"),
+        )
+
+    rows = asyncio.run(_three())
+    assert calls["n"] == 1
+    assert all(r["symbol"] == "NIFTY" for r in rows)
+    web_server._reset_of_insights_cache()
+
+
+def test_strike_heatmap_polls_share_one_build(monkeypatch):
+    """16/17-Dec: strike-heatmap polls share one build inside the TTL."""
+    import time
+
+    calls = {"n": 0}
+
+    async def _impl(**kw):
+        calls["n"] += 1
+        time.sleep(0.05)
+        return {"symbol": kw.get("symbol"), "cells": [1], "empty": False}
+
+    web_server._reset_strike_hm_cache()
+    monkeypatch.setattr(web_server, "_STRIKE_HM_TTL_S", 4.0)
+    monkeypatch.setattr(web_server, "_strike_heatmap_impl", _impl)
+
+    async def _three():
+        return await asyncio.gather(
+            web_server.get_strike_heatmap("SENSEX"),
+            web_server.get_strike_heatmap("SENSEX"),
+            web_server.get_strike_heatmap("SENSEX"),
+        )
+
+    rows = asyncio.run(_three())
+    assert calls["n"] == 1
+    assert all(r["symbol"] == "SENSEX" for r in rows)
+    web_server._reset_strike_hm_cache()
+
+
 def test_market_intel_polls_share_one_build(monkeypatch):
     """15-Dec: market-intel poll stampede must share one build inside the TTL."""
     import time

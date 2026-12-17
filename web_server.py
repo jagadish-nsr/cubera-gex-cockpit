@@ -3225,8 +3225,73 @@ async def get_orderbook_heatmap(
         })
 
 
+# 16/17-Dec: /api/strike-heatmap was the slowest poll (128 then 254).
+# Share one build per symbol/mode/metric for a few seconds.
+_STRIKE_HM_TTL_S = 4.0
+_STRIKE_HM_CACHE: Dict[tuple, tuple] = {}
+_STRIKE_HM_LOCK = threading.Lock()
+_STRIKE_HM_INFLIGHT: Dict[tuple, threading.Event] = {}
+
+
+def _strike_hm_cached(key: tuple) -> Optional[dict]:
+    with _STRIKE_HM_LOCK:
+        hit = _STRIKE_HM_CACHE.get(key)
+        if hit and (time.time() - hit[0]) < _STRIKE_HM_TTL_S:
+            return dict(hit[1])
+    return None
+
+
+def _reset_strike_hm_cache() -> None:
+    with _STRIKE_HM_LOCK:
+        _STRIKE_HM_CACHE.clear()
+        _STRIKE_HM_INFLIGHT.clear()
+
+
 @app.get("/api/strike-heatmap")
 async def get_strike_heatmap(
+    symbol: Optional[str] = None,
+    mode: str = "expiry",
+    metric: str = "net_gex",
+    band_steps: int = 8,
+    limit: int = 48,
+    window: Optional[str] = None,
+):
+    """2D Strike Heatmap. TTL + single-flight so Lite polls share one build."""
+    sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    key = (sym, str(mode or "expiry"), str(metric or "net_gex"), int(band_steps), int(limit))
+    cached = _strike_hm_cached(key)
+    if cached is not None:
+        return cached
+    leader = False
+    waiter: Optional[threading.Event] = None
+    with _STRIKE_HM_LOCK:
+        waiter = _STRIKE_HM_INFLIGHT.get(key)
+        if waiter is None:
+            waiter = threading.Event()
+            _STRIKE_HM_INFLIGHT[key] = waiter
+            leader = True
+    if not leader:
+        await asyncio.to_thread(waiter.wait, 8.0)
+        cached = _strike_hm_cached(key)
+        if cached is not None:
+            return cached
+    try:
+        payload = await _strike_heatmap_impl(
+            symbol=sym, mode=mode, metric=metric, band_steps=band_steps, limit=limit, window=window,
+        )
+        if isinstance(payload, dict) and not payload.get("error"):
+            with _STRIKE_HM_LOCK:
+                _STRIKE_HM_CACHE[key] = (time.time(), dict(payload))
+        return payload
+    finally:
+        if leader and waiter is not None:
+            with _STRIKE_HM_LOCK:
+                if _STRIKE_HM_INFLIGHT.get(key) is waiter:
+                    _STRIKE_HM_INFLIGHT.pop(key, None)
+            waiter.set()
+
+
+async def _strike_heatmap_impl(
     symbol: Optional[str] = None,
     mode: str = "expiry",
     metric: str = "net_gex",
@@ -3325,6 +3390,27 @@ async def get_strike_heatmap(
         })
 
 
+# 16/17-Dec: /api/orderflow-insights logged 79 then 205 slow responses.
+_OF_INSIGHTS_TTL_S = 4.0
+_OF_INSIGHTS_CACHE: Dict[tuple, tuple] = {}
+_OF_INSIGHTS_LOCK = threading.Lock()
+_OF_INSIGHTS_INFLIGHT: Dict[tuple, threading.Event] = {}
+
+
+def _of_insights_cached(key: tuple) -> Optional[dict]:
+    with _OF_INSIGHTS_LOCK:
+        hit = _OF_INSIGHTS_CACHE.get(key)
+        if hit and (time.time() - hit[0]) < _OF_INSIGHTS_TTL_S:
+            return dict(hit[1])
+    return None
+
+
+def _reset_of_insights_cache() -> None:
+    with _OF_INSIGHTS_LOCK:
+        _OF_INSIGHTS_CACHE.clear()
+        _OF_INSIGHTS_INFLIGHT.clear()
+
+
 @app.get("/api/orderflow-insights")
 async def get_orderflow_insights(
     symbol: Optional[str] = None,
@@ -3336,13 +3422,34 @@ async def get_orderflow_insights(
 
     Default: active symbol. Pass ``all_symbols=1`` for Nifty + Bank Nifty + Sensex.
     Insights upsert into ``orderflow_tape.db`` with level / level_lo / level_hi.
+    Polls inside the TTL share one build.
     """
+    all_flag = bool(all_symbols or (symbol or "").strip().upper() in ("ALL", "*"))
+    sym = None if all_flag else config.index_key(symbol or _ACTIVE_STATE["symbol"])
+    key = ("ALL" if all_flag else sym, day or "", bool(refresh))
+    cached = _of_insights_cached(key)
+    if cached is not None:
+        return cached
+    leader = False
+    waiter: Optional[threading.Event] = None
+    with _OF_INSIGHTS_LOCK:
+        waiter = _OF_INSIGHTS_INFLIGHT.get(key)
+        if waiter is None:
+            waiter = threading.Event()
+            _OF_INSIGHTS_INFLIGHT[key] = waiter
+            leader = True
+    if not leader:
+        await asyncio.to_thread(waiter.wait, 8.0)
+        cached = _of_insights_cached(key)
+        if cached is not None:
+            return cached
     try:
         from app.orderflow_insights import get_insights_payload
-        if all_symbols or (symbol or "").strip().upper() in ("ALL", "*"):
-            return await asyncio.to_thread(get_insights_payload, None, day=day, refresh=refresh)
-        sym = config.index_key(symbol or _ACTIVE_STATE["symbol"])
-        return await asyncio.to_thread(get_insights_payload, sym, day=day, refresh=refresh)
+        payload = await asyncio.to_thread(get_insights_payload, sym, day=day, refresh=refresh)
+        if isinstance(payload, dict) and not payload.get("error"):
+            with _OF_INSIGHTS_LOCK:
+                _OF_INSIGHTS_CACHE[key] = (time.time(), dict(payload))
+        return payload
     except Exception as exc:
         log.warning("orderflow insights: %s", exc)
         return JSONResponse(status_code=500, content={
@@ -3351,6 +3458,12 @@ async def get_orderflow_insights(
             "levels": [],
             "error": str(exc),
         })
+    finally:
+        if leader and waiter is not None:
+            with _OF_INSIGHTS_LOCK:
+                if _OF_INSIGHTS_INFLIGHT.get(key) is waiter:
+                    _OF_INSIGHTS_INFLIGHT.pop(key, None)
+            waiter.set()
 
 
 @app.get("/api/liquidation")
@@ -10989,7 +11102,7 @@ def _get_session_commentary_sync(sym: str, dash: Optional[DashboardData]) -> dic
                 card_cls, topic_cls, icon = "comm-card-bearish", "topic-bearish", "🔴"
             elif any(k in hl_lower for k in ["call wall", "put wall", "wall test", "wall break", "wall migrat", "gamma flip", "gex", "max pain"]):
                 card_cls, topic_cls, icon = "comm-card-wall", "topic-wall", "🟣"
-            elif any(k in hl_lower for k in ["divergence", "footprint", "absorption", "warning", "unwind", "decay"]):
+            elif any(k in hl_lower for k in ["divergence", "footprint", "absorption", "warning", "unwind", "decay", "vwap 2σ", "vwap 2sigma", "2σ", "2sigma"]):
                 card_cls, topic_cls, icon = "comm-card-warning", "topic-warning", "⚡"
             else:
                 card_cls, topic_cls, icon = "comm-card-impulse", "topic-impulse", "🌊"
