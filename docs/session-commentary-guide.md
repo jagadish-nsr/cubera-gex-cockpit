@@ -99,6 +99,13 @@ Directly bridges trader-bookmarked cards in the **Journal / Recommendations Stor
 - **`TARGET_HIT`**: Live spot or option LTP touches Target 1. Celebrates the profit milestone and logs the execution victory.
 - **`INVALIDATION_WARNING` / `INVALIDATED`**: Spot violates the designated invalidation boundary. Alerts the trader that the setup is invalid.
 
+### 2.5 Session ±2σ VWAP touch (`detectors/vwap_dynamics.py`)
+- **Event:** `VWAP_2SIGMA_TOUCH` when futures close first reaches Sentinel session `vwap_sigma_2` / `vwap_lower_2`.
+- **Basis:** futures close vs futures VWAP bands only (same series). Missing bands → silent; no invented σ.
+- **Dedup:** rising edge; latch clears when price returns inside ±1σ; 15-minute detector cooldown.
+- **Not a fade call.** Separate from the older proxy stretch event `VWAP_BAND_EXTENSION`.
+- **Cockpit:** Main tab places a Session commentary card beside Session Desk Ask (50:50). Each line is time, headline, a GenAI or Heuristic badge, and a short stored body snippet (no extra LLM call on poll). Older notes scroll inside the card. Full cards remain on the Session Commentary tab.
+
 ---
 
 ## 3. Actionable Suggestion Bites Taxonomy

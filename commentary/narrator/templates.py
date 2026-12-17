@@ -279,6 +279,16 @@ def render_event_template(event: Event, context: dict[str, Any] | None = None) -
             f"Same basis on both sides, so the sign is real. Reversion is a measure, not a call."
         )
 
+    elif evt_type == "VWAP_2SIGMA_TOUCH":
+        band = str(f.get("band", "UPPER") or "UPPER").upper()
+        px = float(f.get("futures_close", f.get("spot", 0.0)) or 0.0)
+        band_px = float(f.get("band_px", 0.0) or 0.0)
+        if band == "LOWER":
+            headline = f"VWAP 2σ: FUT {px:,.0f} ≤ −2σ {band_px:,.0f}"
+        else:
+            headline = f"VWAP 2σ: FUT {px:,.0f} ≥ +2σ {band_px:,.0f}"
+        body = "Session ±2σ band touch on futures VWAP — stretch note, not a fade."
+
     elif evt_type == "SECTOR_LEADERSHIP":
         leader = f.get("leader", "")
         leader_pct = f.get("leader_pct", 0.0)
