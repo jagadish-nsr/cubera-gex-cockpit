@@ -318,6 +318,22 @@ UNDERLYING = INDICES[DEFAULT_INDEX].symbol   # back-compat alias for the default
 MARKET_OPEN_MIN = 9 * 60 + 15        # 09:15
 FNO_CLOSE_MIN = 15 * 60 + 40         # 15:40 (F&O), effective 2026-08-03; was 15:30
 CASH_CLOSE_MIN = 15 * 60 + 30        # 15:30 continuous cash (CAS auction 15:15–15:35 sets the close)
+# VERIFY-LIVE: from 2026-12-07, trading in *expiring* index derivatives ceases at
+# 15:30 on expiry day (NSE CAS 2.0 FAQ / BSE notice). Non-expiring F&O still uses
+# FNO_CLOSE_MIN until the separate 15:45 clock ticket. Confirm on the circular
+# and a live broker screen before treating this as settled.
+EXPIRING_INDEX_CEASE_MIN = 15 * 60 + 30  # 15:30 expiry-day cease for the expiring ladder
+
+
+def blast_close_min(*, is_expiry: bool) -> int:
+    """Last minute the gamma-blast watch may score this book.
+
+    Expiry day: the expiring index ladder ceases at EXPIRING_INDEX_CEASE_MIN.
+    Other days: the cockpit F&O close. Logged on every blast print.
+    """
+    if is_expiry:
+        return int(EXPIRING_INDEX_CEASE_MIN)
+    return int(FNO_CLOSE_MIN)
 
 # --- Risk-free / dividend sourcing ------------------------------------------
 # r and q are IMPLIED per-expiry from put-call parity off the same chain — no

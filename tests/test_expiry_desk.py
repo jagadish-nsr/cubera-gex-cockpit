@@ -274,6 +274,7 @@ def test_expiry_tab_owns_the_blast_card():
     assert 'id="crossover-watch"' not in cockpit
     assert 'id="gamma-blast-card"' in expiry
     assert 'id="crossover-watch"' in expiry
+    assert 'id="expiry-final-window"' in expiry
     assert 'id="session-desk"' in cockpit
     assert 'id="book-structure-card"' in cockpit
     # No Cockpit redirects to Expiry — the tab button is enough.
@@ -284,8 +285,8 @@ def test_expiry_tab_owns_the_blast_card():
 
 
 def test_calendar_expiry_after_close_keeps_the_tab(desk):
-    """After 15:30 IST on an expiry Tuesday, location score returns is_expiry=False.
-    The desk must still mark the session as expiry so the Expiry tab stays live."""
+    """If the location score returns is_expiry=False after the close, the desk
+    must still mark a calendar expiry day so the Expiry tab stays live."""
     dash = _Dash(24520, 1000, 100, at(16, 5))
     out = desk.attach_expiry(
         "NIFTY", dash, {"is_expiry": False, "score": 0, "state": "NO_TRIGGER"}, dash.fetched_at,
@@ -451,3 +452,16 @@ def test_desk_with_book_merges_concurrent_points(desk):
     desk._note_point("NIFTY", day, "13:50:40", 24550.0, 24570.0, chain)
     pts = desk._load("NIFTY", day)["points"]
     assert "13:50:10" in pts and "13:50:40" in pts
+
+
+def test_attach_expiry_prints_synthetic_without_a_verdict(desk):
+    dash = _Dash(24520, 1000, 100, at(14, 10))
+    # Nearest listed strike to 24520 is 24500: C200 − P40 → forward 24660.
+    out = desk.attach_expiry(
+        "NIFTY", dash, {"is_expiry": True, "score": 40, "state": "COILING"}, dash.fetched_at,
+    )
+    assert out["synthetic"] == 24660.0
+    assert out["spot_synth_gap"] == 24520 - 24660
+    assert "no combined verdict" in (out.get("final_window_note") or "").lower()
+    assert "ALIGNED" not in str(out.get("final_window_note") or "")
+    assert out.get("blast_close") == "15:30"

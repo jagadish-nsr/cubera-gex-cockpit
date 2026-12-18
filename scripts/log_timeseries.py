@@ -64,7 +64,7 @@ def _in_session(ist: datetime) -> bool:
     return config.is_market_open(ist, include_fno_extended=False)
 
 
-def _in_blast_window(ist: datetime) -> bool:
+def _in_blast_window(ist: datetime, *, is_expiry: bool = False) -> bool:
     if ist.weekday() >= 5:
         return False
     try:
@@ -75,8 +75,10 @@ def _in_blast_window(ist: datetime) -> bool:
         pass
     m = ist.hour * 60 + ist.minute
     import config
-    # F&O trades until 15:40. The last captured minute is 15:39.
-    return _mins(_BLAST_START_IST) <= m < int(getattr(config, "FNO_CLOSE_MIN", 15 * 60 + 40))
+    # Expiry capture ends when the expiring ladder ceases (15:30). Other
+    # afternoon uses still follow the cockpit F&O close.
+    close_min = int(config.blast_close_min(is_expiry=is_expiry))
+    return _mins(_BLAST_START_IST) <= m < close_min
 
 
 def seconds_until_next_blast_minute(ist: datetime) -> float:
@@ -261,7 +263,7 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
             fetched_at=getattr(data, "fetched_at", None),
             strike_frames=_frames,
             persist=True,  # gated inside pack: NSE session + non-demo only
-            in_blast_window=_in_blast_window(ist),
+            in_blast_window=_in_blast_window(ist, is_expiry=_is_expiry_day(data)),
             source=getattr(data, "source", None),
             market_open=_in_session(ist),
             is_degraded=bool(getattr(data, "is_degraded", False)),
@@ -298,7 +300,7 @@ def capture_once(min_gap: float = 10.0, symbol: str | None = None,
     # a second snapshot of the same minute into that file.
     # Outside the window on expiry, still journal the score + desk (morning gap fix).
     blast_tag = ""
-    if _is_expiry_day(data) and _in_blast_window(ist):
+    if _is_expiry_day(data) and _in_blast_window(ist, is_expiry=True):
         if _blast_already_running():
             blast_tag = "  [blast left to the minute loop]"
         else:
@@ -345,7 +347,9 @@ def _oi_and_futures_followup(data, date_ist: str, min_gap: float) -> str:
     """
     ist = data.fetched_at + timedelta(hours=5, minutes=30)
     bf_tag = ""
-    if str(data.source or "").lower().startswith("dhan") and not _in_blast_window(ist):
+    if str(data.source or "").lower().startswith("dhan") and not (
+        _is_expiry_day(data) and _in_blast_window(ist, is_expiry=True)
+    ):
         try:
             from app.oi_backfill import maybe_backfill_oi
             r = maybe_backfill_oi(data.symbol, date_ist, log=lambda *a: None)
@@ -652,7 +656,7 @@ def _run_blast_window(symbol: str | None, not_today: set[str] | None = None) -> 
     try:
         while True:
             ist = _ist_now()
-            if not _in_blast_window(ist):
+            if not _in_blast_window(ist, is_expiry=True):
                 _print(f"{ist:%H:%M} IST  blast window over — bundled 1-min capture stopped")
                 return
             pending = [sym for sym in symbols if sym not in skipped]
@@ -664,7 +668,7 @@ def _run_blast_window(symbol: str | None, not_today: set[str] | None = None) -> 
             if delay > 0:
                 _time.sleep(delay)
             ist = _ist_now()
-            if not _in_blast_window(ist):
+            if not _in_blast_window(ist, is_expiry=True):
                 _print(f"{ist:%H:%M} IST  blast window over — bundled 1-min capture stopped")
                 return
             now_epoch = _time.time()
@@ -866,7 +870,7 @@ def main() -> None:
         # Stay up through the F&O close when any of the three indices expires today.
         # The lock ignores the later 15-minute fires so they do not stack a second loop.
         entered_blast = False
-        if _in_blast_window(ist):
+        if _in_blast_window(ist, is_expiry=True):
             if _blast_already_running():
                 _print(f"{ist:%H:%M} IST  gamma-blast window already running")
             else:
@@ -908,7 +912,7 @@ def main() -> None:
                         _print(msg)
                         _note_capture(msg, data)
                         # Tighten to 1-min cadence in the blast window on expiry days.
-                        if _is_expiry_day(data) and _in_blast_window(ist):
+                        if _is_expiry_day(data) and _in_blast_window(ist, is_expiry=True):
                             interval = 60.0
                     except Exception as e:  # noqa: BLE001 - one bad pull must not stop the day
                         _print(f"{ist:%H:%M} IST  [{sym}] capture FAILED (kept looping): {e}")

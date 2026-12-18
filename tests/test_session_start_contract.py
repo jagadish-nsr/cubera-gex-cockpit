@@ -363,7 +363,7 @@ def test_once_fire_releases_its_lock_before_the_blast_loop(monkeypatch, tmp_path
         lambda min_gap=0, symbol=None, **_k: (f"[{symbol}] ok", data),
     )
     monkeypatch.setattr(lt, "_note_capture", lambda *a, **k: None)
-    monkeypatch.setattr(lt, "_in_blast_window", lambda ist: True)
+    monkeypatch.setattr(lt, "_in_blast_window", lambda ist, **k: True)
     monkeypatch.setattr(lt, "_blast_already_running", lambda: False)
     monkeypatch.setattr(lt, "_capture_other_blasts", lambda sym: (True, set()))
     monkeypatch.setattr(lt, "_is_expiry_day", lambda d: True)

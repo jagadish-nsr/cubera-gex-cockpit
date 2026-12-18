@@ -2050,6 +2050,40 @@
     }
   }
 
+  function _fmtMaybe(v, digits) {
+    if (v == null || v === "" || !Number.isFinite(Number(v))) return "—";
+    return Number(v).toFixed(digits == null ? 1 : digits);
+  }
+
+  function _expiryFinalWindowHtml(gb, stamp) {
+    const g = gb || {};
+    const bits = [];
+    bits.push(`Synthetic ${_fmtMaybe(g.synthetic)} (K ${_fmtMaybe(g.synth_k, 0)} + C − P; ${g.df_note || "DF≈1 on expiry day"})`);
+    bits.push(`Spot − synthetic ${_fmtMaybe(g.spot_synth_gap)}`);
+    bits.push(`Synthetic ATM ${_fmtMaybe(g.synth_atm, 0)} · straddle ${_fmtMaybe(g.synth_straddle)} (${_fmtMaybe(g.synth_straddle_pct, 3)}% of synthetic)`);
+    if (g.box_pts != null) {
+      bits.push(`Afternoon box ${_fmtMaybe(g.box_pts)} pts (${_fmtMaybe(g.box_low)}–${_fmtMaybe(g.box_high)}, span ${_fmtMaybe(g.box_span_min, 0)} min)`);
+    } else {
+      bits.push(g.box_note || "Afternoon box blank");
+    }
+    bits.push(`Synthetic vs call-gamma wall ${_fmtMaybe(g.synth_minus_call_wall)} · put-gamma wall ${_fmtMaybe(g.synth_minus_put_wall)}`);
+    bits.push(`Synthetic vs max call OI ${_fmtMaybe(g.synth_minus_max_call_oi)} · max put OI ${_fmtMaybe(g.synth_minus_max_put_oi)} (OI strikes are a second map)`);
+    const decay = g.two_sided_decay === true || g.two_sided_decay === 1 || g.two_sided_decay === "1"
+      ? "both sides' OI fell — settlement-decay context, not ignition"
+      : (g.two_sided_decay === false || g.two_sided_decay === 0 || g.two_sided_decay === "0"
+        ? "two-sided OI fall not on"
+        : "two-sided OI tape unknown");
+    bits.push(`Cover call ${_fmtMaybe(g.cover_call, 3)} · put ${_fmtMaybe(g.cover_put, 3)} · ${decay}`);
+    bits.push(`Futures 5-min close ${_fmtMaybe(g.fut_close_5m)} · vs box ${g.fut_vs_box || "—"} · RVOL ${_fmtMaybe(g.fut_rvol, 2)}`);
+    if (g.fut_note) bits.push(String(g.fut_note));
+    if (g.oi_timestamp) bits.push(`OI stamp ${g.oi_timestamp}`);
+    bits.push(g.final_window_note || "Location map. No combined verdict.");
+    const body = bits.map((p) => String(p).replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ))).join("<br>");
+    return `${body}${stamp || ""}`;
+  }
+
   function renderGammaBlastDeskStrip(blast) {
     const el = document.getElementById("gamma-blast-desk-strip");
     if (!el) return;
@@ -2069,6 +2103,12 @@
     if (gb.pin_geometry === true || gb.pin_geometry === 1 || gb.pin_geometry === "1"
         || blastIsPin(gb)) {
       parts.push("Pin geometry: concentration map — not expansion");
+    }
+    if (gb.synthetic != null && Number.isFinite(Number(gb.synthetic))) {
+      parts.push(`Synthetic ${Number(gb.synthetic).toFixed(1)}`);
+    }
+    if (gb.blast_close) {
+      parts.push(`Expiring ladder cease ${gb.blast_close}`);
     }
     let html = parts.length ? `<span>${parts.map((p) => {
       // esc via text — parts are numeric/fixed strings
@@ -2196,6 +2236,31 @@
       study_rdelta: null,
       study_move3: null,
       study_action: "No entry yet. Trail 30. Flat 15:25. Nothing is staged.",
+      // Hand check: K 24500 + C 22 − P 44 = 24478. Spot 24524 − 24478 = +46.
+      blast_close: "15:30",
+      synthetic: 24478,
+      synth_k: 24500,
+      spot_synth_gap: 46,
+      synth_atm: 24500,
+      synth_straddle: 66,
+      synth_straddle_pct: 0.2696,
+      df_note: "DF≈1 on expiry day (discount ignored)",
+      box_pts: 80,
+      box_low: 24420,
+      box_high: 24500,
+      box_span_min: 95,
+      synth_minus_call_wall: -122,
+      synth_minus_put_wall: 78,
+      synth_minus_max_call_oi: -122,
+      synth_minus_max_put_oi: 78,
+      cover_call: 0.02,
+      cover_put: 0.01,
+      two_sided_decay: false,
+      fut_close_5m: 24470,
+      fut_vs_box: "inside",
+      fut_rvol: 0.9,
+      oi_timestamp: "PREVIEW sample",
+      final_window_note: "Location map. Four measurements, no combined verdict. OI is not flow. Walls are concentration.",
     };
   }
 
@@ -2525,6 +2590,14 @@
           ? "Cross read from premiums (fewer than two spot prints)."
           : "Cross read from spot minus parity strike.";
         anchors.innerHTML = `<table class="expiry-anchor-table"><thead><tr><th>Anchor</th><th>Strike</th><th>Call</th><th>Put</th><th>Call−Put</th></tr></thead><tbody>${body}</tbody></table><div class="session-desk-sub">${basis}</div>`;
+      }
+    }
+    const finalWin = document.getElementById("expiry-final-window");
+    if (finalWin) {
+      if (!expiry) {
+        finalWin.textContent = "";
+      } else {
+        finalWin.innerHTML = _expiryFinalWindowHtml(gb, stamp);
       }
     }
     // Own the crossover body so a later poll never reintroduces the legacy live-book block under a preview chart.

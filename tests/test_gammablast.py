@@ -144,7 +144,7 @@ def test_expired_near_book_names_no_wall():
     dash.dte_now = 0.0
     dash.expiries = []
     dash.oi_strikes = []
-    dash.fetched_at = datetime(2026, 11, 3, 10, 0, tzinfo=timezone.utc)  # 15:30 IST
+    dash.fetched_at = datetime(2026, 11, 3, 9, 59, tzinfo=timezone.utc)  # 15:29 IST
     res = evaluate_dashboard_gamma_blast(dash, "NIFTY")
     assert res["state"] == "NO_TRIGGER"
     assert res["primary_strike"] is None
@@ -915,3 +915,83 @@ def test_capture_skips_score_journal_when_attach_fails(tmp_path, monkeypatch):
     assert out.get("_attach_failed") is True
     assert out.get("_score_journaled") is False
     assert not (tmp_path / "SENSEX").exists()
+
+
+def _expiry_close_dash(when_utc, symbol_dte=0.0):
+    from datetime import timezone
+    from unittest.mock import MagicMock
+    dash = MagicMock()
+    dash.levels.spot = 23020.0
+    dash.levels.call_wall = 23000.0
+    dash.levels.put_wall = 22600.0
+    dash.levels.flip = 22950.0
+    dash.levels.magnet = 22900.0
+    dash.levels.total_net_gex = -50_000_000.0
+    dash.levels.flags = []
+    dash.view.regime = "NEGATIVE"
+    dash.dte_now = symbol_dte
+    dash.expiries = []
+    dash.oi_strikes = [{"strike": 23000.0, "call_oi": 100000.0, "put_oi": 80000.0}]
+    dash.fetched_at = when_utc.replace(tzinfo=timezone.utc)
+    return dash
+
+
+def test_expiring_ladder_ceases_at_1530_on_expiry_day(tmp_path, monkeypatch):
+    """Post-CAS: 15:29 still scores; 15:30 and 15:31 do not. Nifty Tuesday sample."""
+    from datetime import datetime
+    import app.gammablast as gb
+    monkeypatch.setattr(gb, "OI_TAPE_DIR", tmp_path)
+    reset_strike_oi_history()
+    live = evaluate_dashboard_gamma_blast(
+        _expiry_close_dash(datetime(2026, 12, 15, 9, 59)), "NIFTY",
+    )
+    assert live["is_expiry"] is True
+    assert live["in_blast_window"] is True
+    assert live["badge"] != "GAMMA BLAST: SESSION CONCLUDED"
+
+    ceased = evaluate_dashboard_gamma_blast(
+        _expiry_close_dash(datetime(2026, 12, 15, 10, 0)), "NIFTY",
+    )
+    assert ceased["is_expiry"] is True
+    assert ceased["in_blast_window"] is False
+    assert ceased["state"] == "NO_TRIGGER"
+    assert ceased["score"] == 0
+    assert "15:30" in ceased["description"]
+    assert "ceased" in ceased["description"].lower()
+
+    later = evaluate_dashboard_gamma_blast(
+        _expiry_close_dash(datetime(2026, 12, 15, 10, 1)), "NIFTY",
+    )
+    assert later["state"] == "NO_TRIGGER"
+    assert later["score"] == 0
+    assert later["badge"] == "GAMMA BLAST: SESSION CONCLUDED"
+
+
+def test_sensex_and_banknifty_expiry_cease_uses_own_calendar(tmp_path, monkeypatch):
+    from datetime import datetime
+    import app.gammablast as gb
+    monkeypatch.setattr(gb, "OI_TAPE_DIR", tmp_path)
+    reset_strike_oi_history()
+    sx = evaluate_dashboard_gamma_blast(
+        _expiry_close_dash(datetime(2026, 12, 17, 10, 1)), "SENSEX",
+    )
+    assert sx["is_expiry"] is True
+    assert sx["score"] == 0
+    bn = evaluate_dashboard_gamma_blast(
+        _expiry_close_dash(datetime(2026, 12, 29, 10, 1)), "BANKNIFTY",
+    )
+    # 29 Dec 2026 is the last Tuesday — Bank Nifty monthly expiry.
+    assert bn["is_expiry"] is True
+    assert bn["score"] == 0
+
+
+def test_off_expiry_wednesday_1531_is_not_the_expiring_cease(tmp_path, monkeypatch):
+    from datetime import datetime
+    import app.gammablast as gb
+    monkeypatch.setattr(gb, "OI_TAPE_DIR", tmp_path)
+    reset_strike_oi_history()
+    dash = _expiry_close_dash(datetime(2026, 12, 16, 10, 1), symbol_dte=3.5)
+    res = evaluate_dashboard_gamma_blast(dash, "NIFTY")
+    assert res["is_expiry"] is False
+    assert "NON-EXPIRY" in res["badge"]
+    assert res["score"] is not None and res["score"] <= 32

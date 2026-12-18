@@ -730,9 +730,9 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
         blast["lot"] = int(config.INDICES[_key(symbol)].lot_size)
         return blast
     if not blast.get("is_expiry") and cal_expiry:
-        # After 15:30 IST on an expiry day, evaluate_dashboard_gamma_blast returns
-        # SESSION CONCLUDED with is_expiry=False. Keep score/state intact (siren off)
-        # while marking the session as an expiry day for the Expiry tab and Cockpit link.
+        # After the F&O close the evaluator can return is_expiry=False even on
+        # a calendar expiry day. Keep score/state intact (siren off) while
+        # marking the session as an expiry day for the Expiry tab.
         blast["is_expiry"] = True
         blast["session_closed"] = True
     oi = getattr(dash, "oi_strikes", None) or []
@@ -831,7 +831,139 @@ def attach_expiry(symbol: str, dash, blast: dict, now=None) -> dict:
         book_points, day, symbol, chart_strike, getattr(dash, "source", None)
     )
     blast["pin_flag"] = _pin_flag(symbol, dash, dt)
+    blast.update(_final_window(symbol, dash, blast, dt, oi, levels, spot))
     return _hold(symbol, blast, dt)
+
+
+def _note_synth(symbol: str, day: str, stamp: str, fwd: float) -> list[dict]:
+    """Keep a same-day synthetic tape on the desk book. Returns samples with ts."""
+
+    def mut(book):
+        tape = list(book.get("synth") or [])
+        tape.append({"stamp": stamp, "fwd": float(fwd)})
+        # One session of 10s-ish polls would be large; keep unique stamps, last 3h.
+        by_stamp = {}
+        for item in tape:
+            key = str(item.get("stamp") or "")
+            if key:
+                by_stamp[key] = item
+        kept = [by_stamp[k] for k in sorted(by_stamp)]
+        book["synth"] = kept[-1200:]
+        return list(book["synth"])
+
+    raw = _with_book(symbol, day, mut) or []
+    out = []
+    for item in raw:
+        ts = None
+        try:
+            hhmmss = str(item.get("stamp") or "")
+            parts = hhmmss.split(":")
+            ts = datetime.strptime(day, "%Y-%m-%d").replace(
+                hour=int(parts[0]), minute=int(parts[1]),
+                second=int(float(parts[2])) if len(parts) > 2 else 0,
+            )
+        except (TypeError, ValueError, IndexError):
+            continue
+        out.append({"ts": ts, "fwd": item.get("fwd")})
+    return out
+
+
+def _futures_rows(symbol: str, day: str, source: str | None) -> list[dict]:
+    try:
+        from app.futures_buildup import (
+            futures_intraday_dir_for,
+            load_futures_intraday_day,
+        )
+        frame = load_futures_intraday_day(
+            day, _key(symbol), directory=futures_intraday_dir_for(source),
+        )
+        if frame is None or getattr(frame, "empty", True):
+            other = "dhan" if not str(source or "").lower().startswith("dhan") else "nse"
+            frame = load_futures_intraday_day(
+                day, _key(symbol), directory=futures_intraday_dir_for(other),
+            )
+        if frame is None or getattr(frame, "empty", True):
+            return []
+        return frame.to_dict("records")
+    except Exception:
+        return []
+
+
+def _final_window(symbol, dash, blast, dt, oi, levels, spot) -> dict:
+    """Anchors + four measurements. Location only — no ALIGNED flag."""
+    from app.expiry_anchors import (
+        afternoon_box,
+        concentration_distances,
+        futures_five_min,
+        synthetic_pack,
+        two_sided_decay,
+    )
+    from app.gammablast import window_cover_frac
+
+    pack = synthetic_pack(oi, float(spot or 0.0))
+    day = dt.strftime("%Y-%m-%d")
+    samples = []
+    if pack.get("forward") is not None:
+        samples = _note_synth(symbol, day, _stamp(dt), float(pack["forward"]))
+    # afternoon_box compares naive datetimes; desk dt is IST-naive.
+    now_naive = dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) else dt
+    box = afternoon_box(samples, now_naive)
+    conc = concentration_distances(pack.get("forward"), levels, oi)
+    strike = pack.get("atm") or blast.get("primary_strike")
+    call_cover = put_cover = None
+    if strike is not None:
+        try:
+            call_cover = window_cover_frac(symbol, float(strike), "call", dt)
+            put_cover = window_cover_frac(symbol, float(strike), "put", dt)
+        except Exception:
+            call_cover = put_cover = None
+    decay = two_sided_decay(call_cover, put_cover)
+    fut = futures_five_min(
+        _futures_rows(symbol, day, getattr(dash, "source", None)),
+        day, now_naive, box,
+    )
+    oi_ts = getattr(dash, "oi_timestamp", None) or getattr(dash, "fetched_at", None)
+    close_min = int(config.blast_close_min(is_expiry=True))
+    return {
+        "blast_close": f"{close_min // 60:02d}:{close_min % 60:02d}",
+        "synthetic": pack.get("forward"),
+        "spot_synth_gap": pack.get("spot_gap"),
+        "synth_k": pack.get("k"),
+        "synth_call": pack.get("call"),
+        "synth_put": pack.get("put"),
+        "synth_px_src": (
+            f"call {pack.get('call_src') or '—'} / put {pack.get('put_src') or '—'}"
+        ),
+        "synth_atm": pack.get("atm"),
+        "synth_straddle": pack.get("straddle"),
+        "synth_straddle_pct": pack.get("straddle_pct"),
+        "synth_note": pack.get("note") or pack.get("df_note"),
+        "df_note": pack.get("df_note"),
+        "box_high": box.get("high"),
+        "box_low": box.get("low"),
+        "box_pts": box.get("pts"),
+        "box_span_min": box.get("span_min"),
+        "box_note": box.get("note"),
+        "synth_minus_call_wall": conc.get("synth_minus_call_wall"),
+        "synth_minus_put_wall": conc.get("synth_minus_put_wall"),
+        "synth_minus_max_call_oi": conc.get("synth_minus_max_call_oi"),
+        "synth_minus_max_put_oi": conc.get("synth_minus_max_put_oi"),
+        "max_call_oi_strike": conc.get("max_call_oi"),
+        "max_put_oi_strike": conc.get("max_put_oi"),
+        "cover_call": None if call_cover is None else round(float(call_cover), 4),
+        "cover_put": None if put_cover is None else round(float(put_cover), 4),
+        "two_sided_decay": decay,
+        "fut_close_5m": fut.get("close"),
+        "fut_bucket": fut.get("bucket"),
+        "fut_rvol": fut.get("rvol"),
+        "fut_vs_box": fut.get("vs_box"),
+        "fut_note": fut.get("note") or fut.get("rvol_note"),
+        "oi_timestamp": None if oi_ts is None else str(oi_ts),
+        "final_window_note": (
+            "Location map. Four measurements, no combined verdict. "
+            "OI is not flow. Walls are concentration."
+        ),
+    }
 
 
 def _pin_flag(symbol: str, dash, dt: datetime) -> str | None:

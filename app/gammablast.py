@@ -979,24 +979,10 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
         dt_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
 
     ist_min = dt_ist.hour * 60 + dt_ist.minute
-    # Afternoon watch runs from 13:00 through the F&O close (15:40).
     import config
-    fno_close = int(getattr(config, "FNO_CLOSE_MIN", 15 * 60 + 40))
-    in_blast_window = 13 * 60 <= ist_min < fno_close
 
-    # Off-market hours safety gate: the blast watch is an open-session read.
-    if not config.is_market_open(dt_ist):
-        return _blast_card(
-            state="NO_TRIGGER",
-            badge="GAMMA BLAST: SESSION CONCLUDED",
-            description="Market session closed at 15:40 IST (F&O close). The gamma-blast watch is off.",
-            score=0,
-            is_expiry=False,
-            in_blast_window=False,
-            primary_strike=None,
-        )
-
-    # 2. 0-DTE Expiry Gate
+    # 2. 0-DTE Expiry Gate — needed before the close so the expiring ladder
+    # can cease at 15:30 while non-expiry F&O still uses FNO_CLOSE_MIN.
     dte_now = getattr(dash, "dte_now", None)
     expiries = getattr(dash, "expiries", []) or []
     is_expiry = False
@@ -1014,6 +1000,50 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
             is_expiry = is_expiry_day(symbol, dt_ist.strftime("%Y-%m-%d"))
         except Exception:
             pass
+
+    cal_expiry = False
+    try:
+        from data.session_flags import is_expiry_day
+        cal_expiry = bool(is_expiry_day(symbol, dt_ist.strftime("%Y-%m-%d")))
+    except Exception:
+        cal_expiry = False
+
+    # Cease uses the calendar as well: after 15:30 the nearest listed expiry
+    # can roll to next week, which would otherwise look like a non-expiry book.
+    expiry_for_close = bool(is_expiry or cal_expiry)
+    blast_close = int(config.blast_close_min(is_expiry=expiry_for_close))
+    in_blast_window = 13 * 60 <= ist_min < blast_close
+
+    # Expiring index ladder ceases at 15:30 on expiry day. Do not score it
+    # through the later cockpit F&O close.
+    if expiry_for_close and ist_min >= blast_close:
+        cease = f"{blast_close // 60:02d}:{blast_close % 60:02d}"
+        return _blast_card(
+            state="NO_TRIGGER",
+            badge="GAMMA BLAST: SESSION CONCLUDED",
+            description=(
+                f"Expiring index contracts ceased at {cease} IST. "
+                "The gamma-blast watch on this ladder is off."
+            ),
+            score=0,
+            is_expiry=True,
+            in_blast_window=False,
+            primary_strike=None,
+        )
+
+    # Off-market hours safety gate: the blast watch is an open-session read.
+    if not config.is_market_open(dt_ist):
+        fno_close = int(getattr(config, "FNO_CLOSE_MIN", 15 * 60 + 40))
+        close_lbl = f"{fno_close // 60:02d}:{fno_close % 60:02d}"
+        return _blast_card(
+            state="NO_TRIGGER",
+            badge="GAMMA BLAST: SESSION CONCLUDED",
+            description=f"Market session closed at {close_lbl} IST (F&O close). The gamma-blast watch is off.",
+            score=0,
+            is_expiry=False,
+            in_blast_window=False,
+            primary_strike=None,
+        )
 
     try:
         from config import strike_step_for
@@ -1097,7 +1127,7 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
         else:
             state = "NO_TRIGGER"
             badge = "GAMMA BLAST: INACTIVE (MORNING)"
-            desc = "0-DTE morning. No blast trigger yet. The blast window is 13:00–15:40 IST."
+            desc = "0-DTE morning. No blast trigger yet. The blast window is 13:00–15:30 IST."
         return _blast_card(
             state=state,
             badge=badge,
@@ -1245,7 +1275,7 @@ def evaluate_dashboard_gamma_blast(dash, symbol: str = "NIFTY") -> dict:
         spot=spot,
         now=dt_ist,
         step=step,
-        fno_close_min=fno_close,
+        fno_close_min=blast_close,
         primary_strike=primary_strike,
         state=state,
         badge=badge,
@@ -1286,6 +1316,16 @@ _SCORE_FIELDS = (
     "location_score", "cross_score", "verdict_primary",
     "study_state", "study_trade", "study_action",
     "near_book_expired",
+    # Final-window measurements (desk). Empty off expiry / before attach.
+    "blast_close",
+    "synthetic",
+    "spot_synth_gap",
+    "synth_atm",
+    "synth_straddle",
+    "box_pts",
+    "two_sided_decay",
+    "fut_close_5m",
+    "fut_vs_box",
 )
 _score_written: dict[str, tuple] = {}
 BLAST_SCORE_DIR = (
@@ -1357,6 +1397,7 @@ def _desk_fields_richer(new: dict, prior: dict) -> bool:
     for key in (
         "cross_score", "verdict_primary", "study_state", "study_trade",
         "location_score", "study_action",
+        "synthetic", "box_pts", "fut_close_5m",
     ):
         if new.get(key) not in (None, "") and prior.get(key) in (None, ""):
             return True
@@ -1470,6 +1511,15 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
         "study_trade": result.get("study_trade") or "",
         "study_action": (result.get("study_action") or "")[:160],
         "near_book_expired": _fmt(bool(result.get("near_book_expired"))),
+        "blast_close": result.get("blast_close") or "",
+        "synthetic": _fmt(result.get("synthetic")),
+        "spot_synth_gap": _fmt(result.get("spot_synth_gap")),
+        "synth_atm": _fmt(result.get("synth_atm")),
+        "synth_straddle": _fmt(result.get("synth_straddle")),
+        "box_pts": _fmt(result.get("box_pts")),
+        "two_sided_decay": _fmt(result.get("two_sided_decay")),
+        "fut_close_5m": _fmt(result.get("fut_close_5m")),
+        "fut_vs_box": result.get("fut_vs_box") or "",
     }
 
     # Cross-process critical section: flock → load → replace-or-append.
@@ -1492,6 +1542,9 @@ def journal_blast_read(symbol: str, spot: float, result: dict, fetched_at=None) 
                     for k in (
                         "location_score", "cross_score", "verdict_primary",
                         "study_state", "study_trade", "study_action", "near_book_expired",
+                        "blast_close", "synthetic", "spot_synth_gap", "synth_atm",
+                        "synth_straddle", "box_pts", "two_sided_decay",
+                        "fut_close_5m", "fut_vs_box",
                     ):
                         if row.get(k) not in (None, "") and merged.get(k) in (None, ""):
                             merged[k] = row[k]
@@ -1569,6 +1622,12 @@ def capture_expiry_blast_tape(dash, symbol: str = "NIFTY", *, journal: bool = Tr
             pass
     if result.get("location_score") is None and result.get("score") is not None:
         result["location_score"] = result.get("score")
+    try:
+        import config
+        close_min = int(config.blast_close_min(is_expiry=bool(result.get("is_expiry"))))
+        result["blast_close"] = f"{close_min // 60:02d}:{close_min % 60:02d}"
+    except Exception:
+        result["blast_close"] = result.get("blast_close") or ""
     wrote = False
     # Score tape: evaluator expiry + successful desk attach (no silent empty desk cols).
     if journal and eval_expiry and attach_ok and result.get("score") is not None:
