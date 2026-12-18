@@ -52,7 +52,7 @@ badge            human label (ACTIVE / COILING / INACTIVE / …)
 description      plain map-language diagnostic
 score            int | None
 is_expiry        bool
-in_blast_window  bool   # 13:00 IST ≤ t < FNO_CLOSE_MIN (15:40)
+in_blast_window  bool   # 13:00 IST ≤ t < blast_close_min (15:30 on expiry day)
 primary_strike   call or put wall chosen for the cover read | None
 ```
 
@@ -61,15 +61,17 @@ primary_strike   call or put wall chosen for the cover read | None
 ```mermaid
 flowchart TD
   A[Spot on book?] -->|no| Z1[NO_TRIGGER score null]
-  A -->|yes| B{Market open on dash clock?}
-  B -->|no| Z2[SESSION CONCLUDED score 0]
-  B -->|yes| C{0-DTE / expiry?}
-  C -->|no| Z3[INACTIVE NON-EXPIRY score 10–32]
-  C -->|yes| D{Near book expired flag?}
-  D -->|yes| Z4[INACTIVE score 12 no wall]
-  D -->|no| E{IST before 13:00?}
-  E -->|yes| F[Morning: COILING if testing else INACTIVE]
-  E -->|no| G[Afternoon blast window formula]
+  A -->|yes| B{Expiry day and IST ≥ 15:30?}
+  B -->|yes| Z0[SESSION CONCLUDED score 0]
+  B -->|no| C{Market open on dash clock?}
+  C -->|no| Z2[SESSION CONCLUDED score 0]
+  C -->|yes| D{0-DTE / expiry?}
+  D -->|no| Z3[INACTIVE NON-EXPIRY score 10–32]
+  D -->|yes| E{Near book expired flag?}
+  E -->|yes| Z4[INACTIVE score 12 no wall]
+  E -->|no| F{IST before 13:00?}
+  F -->|yes| G[Morning: COILING if testing else INACTIVE]
+  F -->|no| H[Afternoon blast window formula]
 ```
 
 | Gate | Rule in code | Outcome |
@@ -79,11 +81,13 @@ flowchart TD
 | Non-expiry | `dte_now >= 0.6` (else first listed expiry date, else `is_expiry_day`) | capped ~10–32, never ACTIVE |
 | Near book dust | levels `flags` contain `"near book expired"` | `score=12`, `primary_strike=None` |
 | Morning 0-DTE | expiry and `ist_min < 13:00` | testing wall → COILING @ 38; else INACTIVE @ 24 |
-| Afternoon window | `13:00 ≤ ist < FNO_CLOSE_MIN` (15:40) | full ignition + proximity + regime formula |
+| Afternoon window | `13:00 ≤ ist < blast_close_min` (**15:30** on expiry day; cockpit F&O close otherwise) | full ignition + proximity + regime formula |
+| Expiry cease | expiry day and `ist ≥ 15:30` | `SESSION CONCLUDED`, score 0, ladder off |
 
-**Clock:** `fetched_at` → IST (naive treated as UTC+5:30). Blast window is **13:00
-through F&O close**, not the research afternoon cut `BLAST_AFT_CUT` (default
-`13:45`) used by offline studies.
+**Clock:** `fetched_at` → IST (naive treated as UTC+5:30). On expiry day the
+blast window is **13:00–15:30** (`EXPIRING_INDEX_CEASE_MIN`). Non-expiry F&O
+still uses `FNO_CLOSE_MIN`. The research afternoon cut `BLAST_AFT_CUT` (default
+`13:45`) is unchanged.
 
 **Expiry:** `dte_now < 0.6` preferred. Fallback: first `expiries[]` date equals
 IST calendar day, then `data.session_flags.is_expiry_day(symbol, date)`.
@@ -312,7 +316,7 @@ scope** of current production behavior.
 
 ## 7. How to hand-check a live afternoon print
 
-1. Confirm expiry (`dte_now < 0.6`) and IST in `[13:00, 15:40)`.
+1. Confirm expiry (`dte_now < 0.6`) and IST in `[13:00, 15:30)` on expiry day.
 2. Note call/put walls and whether spot is testing or through (±5 / ±0.6·step).
 3. Confirm primary strike = nearer / tested wall; side = call or put.
 4. From the strike-OI tape, compute 3–10 min cover fraction (not day ΔOI).
@@ -324,7 +328,7 @@ If the card says ACTIVE with no covering tape, that is a bug relative to §2.4
 rows and may **upgrade** an incomplete same-minute COILING print when a complete
 card arrives.
 
-**Late sticky spot (final 20 minutes before F&O close):** if spot has not moved
+**Late sticky spot (final 20 minutes before the blast close):** if spot has not moved
 for ≥ 60s, primary strike freezes and ACTIVE demotes to COILING (score ≤ 58).
 Applies to Nifty, Bank Nifty, and Sensex.
 
@@ -350,3 +354,4 @@ Applies to Nifty, Bank Nifty, and Sensex.
 
 Code / research notes (repo paths, not in-app guides): `app/gammablast.py`,
 `tests/test_gammablast.py`, `docs/gamma-blast-score.md`, `app/blast_risk.py`.
+Final-window planning record: `docs/gamma-blast-final-window-plan.md`.

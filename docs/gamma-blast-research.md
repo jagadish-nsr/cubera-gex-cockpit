@@ -7,6 +7,11 @@ auto-execution.** The production book is `short_call_short_put`. Both legs are s
 negative. The balance is call-gamma magnitude minus put-gamma magnitude.
 Who hedges is unmeasured. Do not read POSITIVE as a pin or NEGATIVE as a chase.
 
+The July 2026 studies in this file are a prior, including the morning-coil null.
+They are not a verdict on a later four-condition afternoon checklist, and they
+predate the 7 Dec 2026 CAS / 15:30 expiry-cease change. The open measurement
+plan is `docs/gamma-blast-final-window-plan.md`.
+
 ---
 
 ## 1. What a "gamma blast" is
