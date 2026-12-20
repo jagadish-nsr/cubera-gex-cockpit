@@ -351,6 +351,7 @@
                 <div class="session-desk-sub" style="margin-bottom:6px">By parity, call − put locates spot against the strike.</div>
                 <div id="${id("expiry-prem")}" class="session-desk-sub">Waiting for paired premiums.</div>
                 <div id="${id("expiry-anchors")}" class="session-desk-sub" style="margin-top:6px"></div>
+                <div id="${id("expiry-final-window")}" class="session-desk-sub" style="margin-top:6px"></div>
               </div>
             </div>
           </div>
@@ -1756,6 +1757,14 @@
     if (el(sym, "expiry-anchors")) {
       const a = gb.anchors || {};
       el(sym, "expiry-anchors").textContent = a.hhmm ? `Freeze stamp ${a.hhmm}` : (gb.anchor_line || "");
+    }
+    if (el(sym, "expiry-final-window")) {
+      const syn = gb.synthetic != null ? Number(gb.synthetic).toFixed(1) : "—";
+      const gap = gb.spot_synth_gap != null ? Number(gb.spot_synth_gap).toFixed(1) : "—";
+      const box = gb.box_pts != null ? `${Number(gb.box_pts).toFixed(0)} pts` : (gb.box_note || "box blank");
+      const fut = gb.fut_close_5m != null ? Number(gb.fut_close_5m).toFixed(1) : "—";
+      el(sym, "expiry-final-window").textContent =
+        `Synthetic ${syn} · spot−synth ${gap} · ATM ${gb.synth_atm ?? "—"} · straddle ${gb.synth_straddle ?? "—"} · ${box} · fut ${fut} ${gb.fut_vs_box || ""} · cease ${gb.blast_close || "15:30"}. Location map, no combined verdict.`;
     }
     if (el(sym, "expiry-study")) {
       const action = typeof gb.study_action === "string" ? gb.study_action.trim() : "";

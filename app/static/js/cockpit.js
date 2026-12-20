@@ -2050,6 +2050,40 @@
     }
   }
 
+  function _fmtMaybe(v, digits) {
+    if (v == null || v === "" || !Number.isFinite(Number(v))) return "—";
+    return Number(v).toFixed(digits == null ? 1 : digits);
+  }
+
+  function _expiryFinalWindowHtml(gb, stamp) {
+    const g = gb || {};
+    const bits = [];
+    bits.push(`Synthetic ${_fmtMaybe(g.synthetic)} (K ${_fmtMaybe(g.synth_k, 0)} + C − P; ${g.df_note || "DF≈1 on expiry day"})`);
+    bits.push(`Spot − synthetic ${_fmtMaybe(g.spot_synth_gap)}`);
+    bits.push(`Synthetic ATM ${_fmtMaybe(g.synth_atm, 0)} · straddle ${_fmtMaybe(g.synth_straddle)} (${_fmtMaybe(g.synth_straddle_pct, 3)}% of synthetic)`);
+    if (g.box_pts != null) {
+      bits.push(`Afternoon box ${_fmtMaybe(g.box_pts)} pts (${_fmtMaybe(g.box_low)}–${_fmtMaybe(g.box_high)}, span ${_fmtMaybe(g.box_span_min, 0)} min)`);
+    } else {
+      bits.push(g.box_note || "Afternoon box blank");
+    }
+    bits.push(`Synthetic vs call-gamma wall ${_fmtMaybe(g.synth_minus_call_wall)} · put-gamma wall ${_fmtMaybe(g.synth_minus_put_wall)}`);
+    bits.push(`Synthetic vs max call OI ${_fmtMaybe(g.synth_minus_max_call_oi)} · max put OI ${_fmtMaybe(g.synth_minus_max_put_oi)} (OI strikes are a second map)`);
+    const decay = g.two_sided_decay === true || g.two_sided_decay === 1 || g.two_sided_decay === "1"
+      ? "both sides' OI fell — settlement-decay context, not ignition"
+      : (g.two_sided_decay === false || g.two_sided_decay === 0 || g.two_sided_decay === "0"
+        ? "two-sided OI fall not on"
+        : "two-sided OI tape unknown");
+    bits.push(`Cover call ${_fmtMaybe(g.cover_call, 3)} · put ${_fmtMaybe(g.cover_put, 3)} · ${decay}`);
+    bits.push(`Futures 5-min close ${_fmtMaybe(g.fut_close_5m)} · vs box ${g.fut_vs_box || "—"} · RVOL ${_fmtMaybe(g.fut_rvol, 2)}`);
+    if (g.fut_note) bits.push(String(g.fut_note));
+    if (g.oi_timestamp) bits.push(`OI stamp ${g.oi_timestamp}`);
+    bits.push(g.final_window_note || "Location map. No combined verdict.");
+    const body = bits.map((p) => String(p).replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ))).join("<br>");
+    return `${body}${stamp || ""}`;
+  }
+
   function renderGammaBlastDeskStrip(blast) {
     const el = document.getElementById("gamma-blast-desk-strip");
     if (!el) return;
@@ -2069,6 +2103,12 @@
     if (gb.pin_geometry === true || gb.pin_geometry === 1 || gb.pin_geometry === "1"
         || blastIsPin(gb)) {
       parts.push("Pin geometry: concentration map — not expansion");
+    }
+    if (gb.synthetic != null && Number.isFinite(Number(gb.synthetic))) {
+      parts.push(`Synthetic ${Number(gb.synthetic).toFixed(1)}`);
+    }
+    if (gb.blast_close) {
+      parts.push(`Expiring ladder cease ${gb.blast_close}`);
     }
     let html = parts.length ? `<span>${parts.map((p) => {
       // esc via text — parts are numeric/fixed strings
@@ -2196,6 +2236,31 @@
       study_rdelta: null,
       study_move3: null,
       study_action: "No entry yet. Trail 30. Flat 15:25. Nothing is staged.",
+      // Hand check: K 24500 + C 22 − P 44 = 24478. Spot 24524 − 24478 = +46.
+      blast_close: "15:30",
+      synthetic: 24478,
+      synth_k: 24500,
+      spot_synth_gap: 46,
+      synth_atm: 24500,
+      synth_straddle: 66,
+      synth_straddle_pct: 0.2696,
+      df_note: "DF≈1 on expiry day (discount ignored)",
+      box_pts: 80,
+      box_low: 24420,
+      box_high: 24500,
+      box_span_min: 95,
+      synth_minus_call_wall: -122,
+      synth_minus_put_wall: 78,
+      synth_minus_max_call_oi: -122,
+      synth_minus_max_put_oi: 78,
+      cover_call: 0.02,
+      cover_put: 0.01,
+      two_sided_decay: false,
+      fut_close_5m: 24470,
+      fut_vs_box: "inside",
+      fut_rvol: 0.9,
+      oi_timestamp: "PREVIEW sample",
+      final_window_note: "Location map. Four measurements, no combined verdict. OI is not flow. Walls are concentration.",
     };
   }
 
@@ -2525,6 +2590,14 @@
           ? "Cross read from premiums (fewer than two spot prints)."
           : "Cross read from spot minus parity strike.";
         anchors.innerHTML = `<table class="expiry-anchor-table"><thead><tr><th>Anchor</th><th>Strike</th><th>Call</th><th>Put</th><th>Call−Put</th></tr></thead><tbody>${body}</tbody></table><div class="session-desk-sub">${basis}</div>`;
+      }
+    }
+    const finalWin = document.getElementById("expiry-final-window");
+    if (finalWin) {
+      if (!expiry) {
+        finalWin.textContent = "";
+      } else {
+        finalWin.innerHTML = _expiryFinalWindowHtml(gb, stamp);
       }
     }
     // Own the crossover body so a later poll never reintroduces the legacy live-book block under a preview chart.
@@ -4369,81 +4442,267 @@
     return out;
   }
 
-  /** Compact one-line path: CW  24,550 → 24,600@13Dec  DOMINANT · next … */
-  function _wallSparkStripHtml(label, points, mig) {
-    const sideKey = String(label || "").toUpperCase() === "PW" ? "pw" : "cw";
-    const curState = (mig && mig.state) || "";
-    const curKey = _wallSparkStateKey(curState);
-    points = _wallSparkCollapsePoints(points);
+  function _wallSparkParseMs(ts) {
+    if (!ts) return NaN;
+    let raw = String(ts).trim();
+    if (/^\d{4}-\d{2}-\d{2} /.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+      raw = raw.replace(" ", "T") + "Z";
+    } else if (/^\d{4}-\d{2}-\d{2} /.test(raw)) {
+      raw = raw.replace(" ", "T");
+    } else if (/^\d{4}-\d{2}-\d{2}T/.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+      raw += "Z";
+    }
+    const ms = new Date(raw).getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  }
 
-    const trail = [];
-    if (!points.length) {
-      trail.push(`<span class="wall-strip-empty">—</span>`);
-    } else {
-      // Keep the strip short: oldest elided, last few edges + tip.
-      const maxShow = 4;
-      const shown = points.length > maxShow ? points.slice(-maxShow) : points;
-      if (points.length > maxShow) {
-        trail.push(`<span class="wall-strip-more" title="${points.length - maxShow} earlier">…</span>`);
-        trail.push(`<span class="wall-strip-arrow" aria-hidden="true">→</span>`);
+  function _wallSparkFormatTickParts(ms) {
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return { date: "", time: "" };
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(d);
+    const pick = (type) => {
+      const p = parts.find((x) => x.type === type);
+      return p ? p.value : "";
+    };
+    let hour = pick("hour");
+    if (hour === "24") hour = "00";
+    const month = (pick("month") || "").replace(/\./g, "");
+    return {
+      date: `${pick("day")}${month}`,
+      time: `${hour}:${pick("minute")}`,
+    };
+  }
+
+  function _wallStateColor(state) {
+    const key = _wallSparkStateKey(state);
+    if (key === "dominant") return "var(--go)";
+    if (key === "contested") return "var(--warn)";
+    if (key === "weakening") return "var(--stop)";
+    if (key === "migrating") return "var(--spark)";
+    return "var(--ink-faint)";
+  }
+
+  function _wallSummaryChipHtml(label, mig) {
+    if (!mig || !mig.wall) return "";
+    const sideKey = label === "PW" ? "pw" : "cw";
+    const k = Math.round(Number(mig.wall)).toLocaleString("en-IN");
+    const st = mig.state || "";
+    const stKey = _wallSparkStateKey(st);
+    const dom = mig.dominance != null ? ` ${Math.round(Number(mig.dominance) * 100)}%` : "";
+    const next = mig.challenger_strike
+      ? ` · next ${Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN")}`
+      : "";
+    return `<span class="wall-sum-item">`
+      + `<span class="wall-sum-side wall-sum-side-${sideKey}">${label}</span>`
+      + `<span class="wall-sum-k">${_wallSparkEsc(k)}</span>`
+      + (stKey ? `<span class="wall-sum-st wall-sum-st-${stKey}">${_wallSparkEsc(st)}${_wallSparkEsc(dom)}</span>` : "")
+      + (next ? `<span class="wall-sum-next">${_wallSparkEsc(next)}</span>` : "")
+      + `</span>`;
+  }
+
+  /** Step-line SVG chart: dynamic strike Y-axis, dynamic IST time X-axis, CW/PW + Spot. */
+  function _wallPathChartHtml(pack, spot, widthPx) {
+    const spark = (pack && pack.spark) || {};
+    const cwPts = _wallSparkCollapsePoints(spark.call || []);
+    const pwPts = _wallSparkCollapsePoints(spark.put || []);
+    const cwMig = (pack && pack.call) || null;
+    const pwMig = (pack && pack.put) || null;
+
+    const parseSeries = (pts, mig) => {
+      const out = [];
+      for (let i = 0; i < pts.length; i += 1) {
+        const p = pts[i];
+        const k = Number(p.strike);
+        const tStart = _wallSparkParseMs(p.migrated_at || p.since || p.ts);
+        const tEnd = _wallSparkParseMs(p.last_seen || p.ts || p.since);
+        if (!Number.isFinite(k) || k <= 0 || !Number.isFinite(tStart)) continue;
+        out.push({
+          strike: k,
+          tStart,
+          tEnd: Number.isFinite(tEnd) && tEnd >= tStart ? tEnd : tStart,
+          state: (i === pts.length - 1 && mig && mig.state) ? mig.state : (p.state || ""),
+          dom: (i === pts.length - 1 && mig && mig.dominance != null) ? mig.dominance : p.dom,
+          provisional: Boolean(p.provisional),
+          when: _wallSparkWhen(p.migrated_at || p.since || p.ts),
+        });
       }
-      shown.forEach((p, i) => {
-        const absIdx = points.length - shown.length + i;
-        const strike = Math.round(Number(p.strike));
-        const strikeTxt = Number.isFinite(strike) ? strike.toLocaleString("en-IN") : "—";
-        const when = _wallSparkWhen(p.migrated_at || p.since || p.ts);
-        const edgeState = (absIdx === points.length - 1 && curState) ? curState : (p.state || "");
-        const key = _wallSparkStateKey(edgeState) || curKey;
-        const isTip = absIdx === points.length - 1;
-        const tipBits = [
-          edgeState || null,
-          when ? `from ${when}` : null,
+      return out;
+    };
+
+    const cw = parseSeries(cwPts, cwMig);
+    const pw = parseSeries(pwPts, pwMig);
+    if (!cw.length && !pw.length) {
+      return `<div class="wall-path-empty">No migration history yet for this expiry.</div>`;
+    }
+
+    const allPts = cw.concat(pw);
+    const strikes = [];
+    const slotSet = new Set();
+    let tMax = -Infinity;
+    for (let i = 0; i < allPts.length; i += 1) {
+      const p = allPts[i];
+      slotSet.add(p.tStart);
+      if (p.tEnd > tMax) tMax = p.tEnd;
+      strikes.push(p.strike);
+    }
+    const spotNum = Number(spot);
+    const hasSpot = Number.isFinite(spotNum) && spotNum > 0;
+    if (hasSpot) strikes.push(spotNum);
+
+    const slots = Array.from(slotSet).sort((a, b) => a - b);
+    if (!slots.length) {
+      return `<div class="wall-path-empty">No timestamped wall history yet.</div>`;
+    }
+    // Add a trailing "latest" slot if last_seen is meaningfully past the last change.
+    const lastSlotMs = slots[slots.length - 1];
+    const hasTailSlot = Number.isFinite(tMax) && tMax > lastSlotMs + 60 * 1000;
+    const xTicks = hasTailSlot ? slots.concat([tMax]) : slots.slice();
+    const numSegs = Math.max(slots.length, 1);
+
+    // Every strike the walls have held this expiry gets its own Y label.
+    const wallStrikes = Array.from(new Set(allPts.map((p) => Math.round(p.strike))))
+      .sort((a, b) => a - b);
+
+    // Strike bounds: all wall strikes + spot, padded by half the tightest gap.
+    let kMin = Math.min(...strikes);
+    let kMax = Math.max(...strikes);
+    let minGap = Infinity;
+    for (let i = 1; i < wallStrikes.length; i += 1) {
+      minGap = Math.min(minGap, wallStrikes[i] - wallStrikes[i - 1]);
+    }
+    if (!Number.isFinite(minGap) || minGap <= 0) minGap = 50;
+    const padK = Math.max(minGap / 2, 25);
+    kMin -= padK;
+    kMax += padK;
+    if (kMax <= kMin) kMax = kMin + 100;
+
+    const padL = 54;
+    const padR = 78;
+    const padT = 12;
+    const padB = 32;
+    // Grow the plot so adjacent strikes sit ≥ 13px apart (capped); labels nudge if still tight.
+    const LABEL_GAP = 13;
+    const needPlotH = Math.ceil((LABEL_GAP * (kMax - kMin)) / minGap);
+    const plotH = Math.min(320, Math.max(116, needPlotH));
+    const H = padT + plotH + padB;
+
+    // Fixed width per change on the time axis; scrolls horizontally if many changes.
+    const SLOT_W = 68;
+    const containerW = Math.max(420, Math.round(Number(widthPx) || 760));
+    const neededW = padL + padR + numSegs * SLOT_W;
+    const W = Math.max(containerW, neededW);
+    const slotW = numSegs > 0 ? Math.max(SLOT_W, (W - padL - padR) / numSegs) : SLOT_W;
+    const plotEndX = padL + numSegs * slotW;
+
+    const slotIdxByMs = new Map();
+    for (let i = 0; i < slots.length; i += 1) {
+      slotIdxByMs.set(slots[i], i);
+    }
+    const xOfSlot = (idx) => padL + idx * slotW;
+    const yOf = (k) => padT + ((kMax - k) / (kMax - kMin)) * plotH;
+
+    // Y axis: one gridline + label per wall strike. Labels are de-collided top→bottom
+    // so every strike stays readable; a short leader marks the true level when nudged.
+    let gridSvg = "";
+    const yLabels = wallStrikes
+      .map((k) => ({ k, y: yOf(k) }))
+      .sort((a, b) => a.y - b.y);
+    let prevLy = -Infinity;
+    for (let i = 0; i < yLabels.length; i += 1) {
+      const lab = yLabels[i];
+      lab.ly = Math.max(lab.y, prevLy + 11);
+      prevLy = lab.ly;
+    }
+    const overflow = prevLy - (H - padB + 4);
+    if (overflow > 0) {
+      for (let i = yLabels.length - 1; i >= 0; i -= 1) {
+        const lab = yLabels[i];
+        const maxLy = i === yLabels.length - 1 ? H - padB + 4 : yLabels[i + 1].ly - 11;
+        lab.ly = Math.min(lab.ly, maxLy);
+      }
+    }
+    for (let i = 0; i < yLabels.length; i += 1) {
+      const { k, y, ly } = yLabels[i];
+      gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${plotEndX.toFixed(1)}" y2="${y.toFixed(1)}" class="wall-chart-grid" />`;
+      if (Math.abs(ly - y) > 1) {
+        gridSvg += `<line x1="${padL - 5}" y1="${ly.toFixed(1)}" x2="${padL}" y2="${y.toFixed(1)}" class="wall-chart-leader" />`;
+      }
+      gridSvg += `<text x="${padL - 7}" y="${(ly + 3).toFixed(1)}" text-anchor="end" class="wall-chart-axis">${k.toLocaleString("en-IN")}</text>`;
+    }
+
+    // Fixed-width X ticks with two-line IST labels (DDMMM / HH:MM)
+    for (let i = 0; i < xTicks.length; i += 1) {
+      const ms = xTicks[i];
+      const x = xOfSlot(i);
+      const { date, time } = _wallSparkFormatTickParts(ms);
+      gridSvg += `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${H - padB}" class="wall-chart-grid-v" />`;
+      gridSvg += `<text x="${x.toFixed(1)}" y="${H - padB + 12}" text-anchor="middle" class="wall-chart-axis">`
+        + `<tspan x="${x.toFixed(1)}" dy="0">${_wallSparkEsc(date)}</tspan>`
+        + `<tspan x="${x.toFixed(1)}" dy="11">${_wallSparkEsc(time)}</tspan>`
+        + `</text>`;
+    }
+
+    // Spot reference line
+    let spotSvg = "";
+    if (hasSpot && spotNum >= kMin && spotNum <= kMax) {
+      const ys = yOf(spotNum);
+      spotSvg += `<line x1="${padL}" y1="${ys.toFixed(1)}" x2="${plotEndX.toFixed(1)}" y2="${ys.toFixed(1)}" class="wall-chart-spot" />`;
+      spotSvg += `<text x="${(plotEndX + 6).toFixed(1)}" y="${(ys + 3).toFixed(1)}" class="wall-chart-spot-lbl">${Math.round(spotNum).toLocaleString("en-IN")}</text>`;
+    }
+
+    const renderSeries = (series, sideLabel, strokeColor) => {
+      if (!series.length) return "";
+      let d = "";
+      for (let i = 0; i < series.length; i += 1) {
+        const p = series[i];
+        const x1 = xOfSlot(slotIdxByMs.get(p.tStart) || 0);
+        const y = yOf(p.strike);
+        const x2 = i < series.length - 1
+          ? xOfSlot(slotIdxByMs.get(series[i + 1].tStart) || 0)
+          : plotEndX;
+        d += (i === 0 ? `M ${x1.toFixed(1)} ${y.toFixed(1)}` : ` V ${y.toFixed(1)}`);
+        d += ` H ${x2.toFixed(1)}`;
+      }
+      let out = `<path d="${d}" fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linejoin="round" opacity="0.9" />`;
+      for (let i = 0; i < series.length; i += 1) {
+        const p = series[i];
+        const isTip = i === series.length - 1;
+        const cx = isTip ? plotEndX : xOfSlot(slotIdxByMs.get(p.tStart) || 0);
+        const cy = yOf(p.strike);
+        const fill = p.provisional ? "var(--surface-1)" : _wallStateColor(p.state);
+        const r = isTip ? 4.5 : 3.2;
+        const tip = [
+          `${sideLabel} ${Math.round(p.strike).toLocaleString("en-IN")}`,
+          p.state || null,
+          p.when ? `from ${p.when}` : null,
+          p.dom != null ? `dom ${Math.round(Number(p.dom) * 100)}%` : null,
           p.provisional ? "provisional" : null,
-        ].filter(Boolean);
-        const cls = [
-          "wall-strip-edge",
-          key ? `wall-strip-edge-${key}` : "",
-          isTip ? "wall-strip-edge-tip" : "",
-          p.provisional ? "wall-strip-edge-prov" : "",
-        ].filter(Boolean).join(" ");
-        const title = tipBits.length ? ` title="${_wallSparkEsc(tipBits.join(" · "))}"` : "";
-        // Show time only on non-tip migrates to keep the tip readable.
-        const whenBit = (!isTip && when)
-          ? `<span class="wall-strip-when">@${_wallSparkEsc(when)}</span>`
-          : "";
-        trail.push(
-          `<span class="${cls}"${title}>`
-          + `<i class="wall-strip-dot" aria-hidden="true"></i>`
-          + `<span class="wall-strip-k">${_wallSparkEsc(strikeTxt)}</span>`
-          + whenBit
-          + `</span>`,
-        );
-        if (i < shown.length - 1) {
-          trail.push(`<span class="wall-strip-arrow" aria-hidden="true">→</span>`);
-        }
-      });
-    }
+        ].filter(Boolean).join(" · ");
+        out += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${fill}" stroke="${strokeColor}" stroke-width="${isTip ? 1.8 : 1.2}"${p.provisional ? ' stroke-dasharray="2 1.5"' : ""}>`
+          + `<title>${_wallSparkEsc(tip)}</title></circle>`;
+      }
+      const last = series[series.length - 1];
+      const ly = yOf(last.strike);
+      out += `<text x="${(plotEndX + 6).toFixed(1)}" y="${(ly + 3).toFixed(1)}" class="wall-chart-tag" fill="${strokeColor}">${sideLabel} ${Math.round(last.strike).toLocaleString("en-IN")}</text>`;
+      return out;
+    };
 
-    const meta = [];
-    if (curKey) {
-      meta.push(`<span class="wall-strip-st wall-strip-st-${curKey}">${_wallSparkEsc(curState)}</span>`);
-    }
-    if (mig && mig.dominance != null) {
-      meta.push(`<span class="wall-strip-meta">dom ${Math.round(Number(mig.dominance) * 100)}%</span>`);
-    } else if (points.length && points[points.length - 1].dom != null) {
-      meta.push(`<span class="wall-strip-meta">dom ${Math.round(Number(points[points.length - 1].dom) * 100)}%</span>`);
-    }
-    if (mig && mig.challenger_strike) {
-      meta.push(`<span class="wall-strip-meta">next ${
-        _wallSparkEsc(Math.round(Number(mig.challenger_strike)).toLocaleString("en-IN"))
-      }</span>`);
-    }
+    const cwSvg = renderSeries(cw, "CW", "var(--stop)");
+    const pwSvg = renderSeries(pw, "PW", "var(--go)");
 
-    return `<div class="wall-strip" aria-label="${_wallSparkEsc(label)} wall path">`
-      + `<span class="wall-strip-side wall-strip-side-${sideKey}">${_wallSparkEsc(label)}</span>`
-      + `<span class="wall-strip-path">${trail.join("")}</span>`
-      + (meta.length ? `<span class="wall-strip-tail">${meta.join("")}</span>` : "")
-      + `</div>`;
+    return `<svg class="wall-path-svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Call and Put wall strike path over time">`
+      + gridSvg
+      + spotSvg
+      + pwSvg
+      + cwSvg
+      + `</svg>`;
   }
 
   function _paintWallKpiStateClass(subId, migration) {
@@ -4457,7 +4716,7 @@
     if (key) el.classList.add(`wall-kpi-${key}`);
   }
 
-  function paintWallExpirySpark(pack) {
+  function paintWallExpirySpark(pack, spot) {
     const root = document.getElementById("wall-expiry-spark");
     if (!root) return;
     if (!pack || (!pack.active_expiry && !(pack.spark && (pack.spark.call || []).length))) {
@@ -4466,7 +4725,22 @@
     }
     root.style.display = "";
     const expEl = document.getElementById("wall-expiry-label");
-    if (expEl) expEl.textContent = pack.active_expiry || "active expiry";
+    if (expEl) {
+      const raw = String(pack.active_expiry || "");
+      const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (m) {
+        const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        const mon = months[Number(m[2]) - 1] || m[2];
+        expEl.textContent = `${m[3]} ${mon} ${m[1]}`;
+        expEl.title = `Expiry date ${raw}`;
+      } else {
+        expEl.textContent = raw || "—";
+      }
+    }
+    const sumEl = document.getElementById("wall-expiry-summary");
+    if (sumEl) {
+      sumEl.innerHTML = _wallSummaryChipHtml("CW", pack.call) + _wallSummaryChipHtml("PW", pack.put);
+    }
     const priorEl = document.getElementById("wall-expiry-prior");
     if (priorEl) {
       const pr = pack.prior_carry;
@@ -4480,11 +4754,8 @@
         priorEl.textContent = "";
       }
     }
-    const cwEl = document.getElementById("wall-expiry-cw-spark");
-    const pwEl = document.getElementById("wall-expiry-pw-spark");
-    const spark = pack.spark || {};
-    if (cwEl) cwEl.innerHTML = _wallSparkStripHtml("CW", spark.call || [], pack.call);
-    if (pwEl) pwEl.innerHTML = _wallSparkStripHtml("PW", spark.put || [], pack.put);
+    const chartEl = document.getElementById("wall-expiry-chart");
+    if (chartEl) chartEl.innerHTML = _wallPathChartHtml(pack, spot, chartEl.clientWidth);
     _paintWallKpiStateClass("kpi-call-wall-sub", pack.call);
     _paintWallKpiStateClass("kpi-put-wall-sub", pack.put);
   }
@@ -8139,7 +8410,7 @@
       syncCockpitPreBellCard(data.is_pre_bell_ephemeral);
       paintStrikeKpi("kpi-call-wall", data.kpis.call_wall, "kpi-call-wall-sub");
       paintStrikeKpi("kpi-put-wall", data.kpis.put_wall, "kpi-put-wall-sub");
-      paintWallExpirySpark(data.wall_expiry);
+      paintWallExpirySpark(data.wall_expiry, data.spot);
 
       // Walls / flip / max-pain remain in kpis payload + structural map; KPI DOM cards removed.
       if (data.kpis.gamma_flip) {

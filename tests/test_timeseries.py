@@ -465,7 +465,7 @@ def test_once_fire_drops_the_lock_before_oi_backfill(monkeypatch):
     monkeypatch.setattr("app.obs.shutdown", lambda **k: None)
     monkeypatch.setattr(log_ts, "_note_capture", lambda *a, **k: None)
     monkeypatch.setattr(log_ts, "_in_session", lambda ist: True)
-    monkeypatch.setattr(log_ts, "_in_blast_window", lambda ist: False)
+    monkeypatch.setattr(log_ts, "_in_blast_window", lambda ist, **k: False)
     monkeypatch.setattr(
         log_ts, "_ist_now",
         lambda: datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc),
@@ -590,7 +590,7 @@ def test_once_runs_followup_after_blast_and_shuts_down(monkeypatch, tmp_path):
 
     monkeypatch.setattr(lt, "capture_once", fake_capture)
     monkeypatch.setattr(lt, "_note_capture", lambda *a, **k: None)
-    monkeypatch.setattr(lt, "_in_blast_window", lambda ist: True)
+    monkeypatch.setattr(lt, "_in_blast_window", lambda ist, **k: True)
     monkeypatch.setattr(lt, "_blast_already_running", lambda: False)
     monkeypatch.setattr(lt, "_capture_other_blasts", lambda sym: (True, set()))
     monkeypatch.setattr(lt, "_is_expiry_day", lambda d: True)

@@ -8,7 +8,7 @@
   <meta name="description"
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.79">
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=5.82">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -553,16 +553,16 @@
             </div>
           </div>
 
-          <!-- Compact expiry wall path (concentration map; prior expiry = context only) -->
+          <!-- Compact expiry wall path chart (concentration map; prior expiry = context only) -->
           <div id="wall-expiry-spark" class="wall-path-card ladder-card" style="display:none"
                aria-label="Expiry wall migration path"
                title="State colors: dominant / contested / weakening / migrating · OI lags · not a defend claim">
             <div class="wall-path-head">
-              <div class="wall-path-title">Wall path · <span id="wall-expiry-label">—</span></div>
+              <div class="wall-path-title">Wall path · Expiry <span id="wall-expiry-label">—</span></div>
+              <div id="wall-expiry-summary" class="wall-path-summary"></div>
               <div id="wall-expiry-prior" class="wall-path-prior"></div>
             </div>
-            <div id="wall-expiry-cw-spark" class="wall-spark-line"></div>
-            <div id="wall-expiry-pw-spark" class="wall-spark-line"></div>
+            <div id="wall-expiry-chart" class="wall-path-chart"></div>
           </div>
 
           <!-- Session Desk Ask + session commentary (50:50) -->
@@ -1269,6 +1269,7 @@
                   <div id="expiry-chart-sub" class="session-desk-sub" style="margin-bottom:8px">Horizontal axis: time IST. Vertical axis: premium, points. By parity, call − put locates spot against the strike.</div>
                   <div id="expiry-prem-chart" class="exp-chart"></div>
                   <div id="expiry-anchors" style="font-size:0.8rem;margin-top:10px"></div>
+                  <div id="expiry-final-window" class="session-desk-sub" style="margin-top:8px"></div>
                   <div id="crossover-watch-body" style="font-size:0.78rem;color:var(--ink-mute);margin-top:6px">Waiting for paired premiums.</div>
                 </div>
               </div>
@@ -3725,7 +3726,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=7.16"></script>
+  <script src="/static/js/cockpit.js?v=7.21"></script>
 </body>
 
 </html>

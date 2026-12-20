@@ -8,6 +8,8 @@ live weekly venues AND the weekend-theta profile of expiry day shift mid-sample:
                 FinNifty and Midcap weeklies were discontinued (monthly-only afterwards).
   • 2025-09-01  NSE moved the **Nifty** weekly expiry from **Thursday → Tuesday** (BSE Sensex
                 stays Thursday) — a different weekend-decay profile going into expiry.
+  • 2026-12-07  CAS 2.0: expiring index derivatives cease at 15:30 on expiry day.
+                Do not pool these days with the prior 15:40-close Sep25+ sample.
 
 The dates are the effective boundaries; era membership is by calendar date (robust to the
 weekday shift, so studies that flag expiry via dte≤1.5 just tag each day's era). Verified
@@ -22,12 +24,14 @@ from datetime import date, datetime
 # Effective structural-break dates (inclusive lower bound of the new era).
 SEBI_SINGLE_WEEKLY = date(2024, 11, 20)      # BankNifty/FinNifty/Midcap weeklies discontinued
 NIFTY_WEEKLY_TO_TUESDAY = date(2025, 9, 1)   # Nifty weekly Thursday -> Tuesday
+CAS2_EXPIRY_CEASE = date(2026, 12, 7)        # expiring index F&O cease 15:30
 
-ERAS = ("pre-Nov24", "Nov24-Aug25", "Sep25+")   # chronological
+ERAS = ("pre-Nov24", "Nov24-Aug25", "Sep25+", "Dec26+")   # chronological
 ERA_LABELS = {
     "pre-Nov24":   "pre-20Nov24 · multi-weekly, Nifty Thu",
     "Nov24-Aug25": "20Nov24-Aug25 · single-weekly, Nifty Thu",
-    "Sep25+":      "1Sep25-> · single-weekly, Nifty Tue",
+    "Sep25+":      "1Sep25-6Dec26 · single-weekly, Nifty Tue, F&O 15:40",
+    "Dec26+":      "7Dec26-> · CAS 2.0, expiring index cease 15:30",
 }
 
 
@@ -46,7 +50,9 @@ def expiry_era(d) -> str:
         return "pre-Nov24"
     if dd < NIFTY_WEEKLY_TO_TUESDAY:
         return "Nov24-Aug25"
-    return "Sep25+"
+    if dd < CAS2_EXPIRY_CEASE:
+        return "Sep25+"
+    return "Dec26+"
 
 
 def era_order(keys=None) -> list[str]:

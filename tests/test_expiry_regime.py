@@ -15,6 +15,10 @@ def test_era_boundaries_are_half_open():
     # 1 Sep 2025 starts the Tuesday-weekly era
     assert expiry_era("2025-09-01") == "Sep25+"
     assert expiry_era("2026-07-15") == "Sep25+"
+    assert expiry_era("2026-12-06") == "Sep25+"
+    # 7 Dec 2026 starts CAS 2.0 / 15:30 expiry cease
+    assert expiry_era("2026-12-07") == "Dec26+"
+    assert expiry_era("2026-12-17") == "Dec26+"
 
 
 def test_accepts_date_and_datetime():
@@ -25,3 +29,4 @@ def test_accepts_date_and_datetime():
 def test_era_order_is_chronological_and_filters():
     assert era_order() == list(ERAS)
     assert era_order({"Sep25+", "pre-Nov24"}) == ["pre-Nov24", "Sep25+"]
+    assert era_order()[-1] == "Dec26+"

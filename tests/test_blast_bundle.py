@@ -46,13 +46,16 @@ def test_ist_now_carries_ist_not_utc(monkeypatch):
 
 
 def test_in_blast_window_bounds():
-    # 13:00 through the F&O close. 15:39 is still open; 15:40 is the close.
+    # Default (non-expiry afternoon uses) still follows the cockpit F&O close.
     assert not lt._in_blast_window(_ist(12, 59))
     assert lt._in_blast_window(_ist(13, 0))
     assert lt._in_blast_window(_ist(14, 15))
     assert lt._in_blast_window(_ist(15, 30))
     assert lt._in_blast_window(_ist(15, 39))
     assert not lt._in_blast_window(_ist(15, 40))
+    # Expiry capture ends when the expiring ladder ceases.
+    assert lt._in_blast_window(_ist(15, 29), is_expiry=True)
+    assert not lt._in_blast_window(_ist(15, 30), is_expiry=True)
 
 
 def test_next_blast_minute_keeps_a_late_pull():

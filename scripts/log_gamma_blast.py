@@ -1,4 +1,4 @@
-"""Gamma-blast 1-min capture — EXPIRY DAY only, 13:00 through the F&O close.
+"""Gamma-blast 1-min capture — EXPIRY DAY only, 13:00 until the expiring ladder ceases.
 
 Captures per-strike OI/ΔOI + nearest-expiry premiums + gamma exposure every
 minute through the blast window, into data/journal/gamma_blast/<SYMBOL>/YYYY-MM-DD.csv
@@ -54,7 +54,7 @@ def _in_window(ist: datetime) -> bool:
             return False
     m = ist.hour * 60 + ist.minute
     import config
-    close_min = int(getattr(config, "FNO_CLOSE_MIN", 15 * 60 + 40))
+    close_min = int(config.blast_close_min(is_expiry=True))
     return _WIN_START_IST[0] * 60 + _WIN_START_IST[1] <= m < close_min
 
 

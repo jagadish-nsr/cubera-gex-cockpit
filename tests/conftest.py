@@ -25,6 +25,26 @@ def disable_live_llm(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def guard_live_blast_journals(tmp_path, monkeypatch):
+    """No unit test may write the live blast score, OI tape, or expiry-desk books.
+
+    Headless blast capture now journals those three stores. A 2026-06-30 fixture
+    print landed in data/journal during this suite before the guard existed.
+    Tests that need their own directory still monkeypatch afterwards.
+    """
+    import app.expiry_desk as ed
+    import app.gammablast as gb
+
+    monkeypatch.setattr(gb, "BLAST_SCORE_DIR", tmp_path / "blast_score_guard")
+    monkeypatch.setattr(gb, "OI_TAPE_DIR", tmp_path / "blast_oi_tape_guard")
+    monkeypatch.setattr(ed, "_ROOT", tmp_path / "expiry_desk_guard")
+    gb._score_written.clear()
+    gb.reset_strike_oi_history()
+    ed.reset_expiry_desk()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def guard_live_dhan_http(monkeypatch):
     """No unit test may call the Dhan API. Under pytest the cross-process rate gate is off,
     so a live call here spends prod ingest's /optionchain quota unseen. Tests that need a
