@@ -660,7 +660,11 @@ class LiveSentinelManager:
 
         instrument_id = f"{symbol}-FUT"
         self._instrument_symbol[instrument_id] = symbol
-        self._last_tick_time[instrument_id] = time.time()
+        # OI-only packets (Dhan code 5) carry no trade; do not refresh the
+        # trade tick clock or quiet thin futures look "1s fresh" to the watchdog.
+        is_oi_only = bool(pkt.get("oi_only")) or pkt.get("code") == 5
+        if not is_oi_only:
+            self._last_tick_time[instrument_id] = time.time()
         self._ensure_silence_watchdog()
 
         agg = self._aggregators.get(instrument_id)

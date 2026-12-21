@@ -1009,7 +1009,12 @@ def test_silence_watchdog_schedules_resync_on_stale_ticks(monkeypatch):
 
 
 def test_silence_watchdog_ignores_historical_hole_when_tip_fresh(monkeypatch):
-    """11 Nov / 4 Dec Sensex: mid-window hole + fresh ticks must not spam resync."""
+    """Sensex, 4 Dec: a 2-minute mid-window hole + fresh ticks must not spam resync.
+
+    The tip-owned floor is 3 minutes (see _INTERNAL_GAP_WHILE_TIP_OWNED_MINUTES),
+    so this asserts the 2-minute thrash case. The 3-minute heal is covered by
+    the tests below.
+    """
     import time as _time
     from types import SimpleNamespace
     from sentinel.feed.live import LiveSentinelManager
@@ -1030,10 +1035,11 @@ def test_silence_watchdog_ignores_historical_hole_when_tip_fresh(monkeypatch):
         lambda *a, **k: [SimpleNamespace(start_ts=datetime.now(timezone.utc))],
     )
     monkeypatch.setattr("sentinel.feed.live.trailing_1m_gap_minutes", lambda *a, **k: 0)
-    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 5)
+    monkeypatch.setattr("sentinel.feed.live.largest_1m_gap_minutes", lambda *a, **k: 2)
     mgr._poll_silent_instruments()
     # Other watch-list symbols may still heal (no live tip). Sensex tip must not.
     assert ("SENSEX-FUT", "SENSEX") not in called
+
 
 
 def test_silence_watchdog_heals_stuck_internal_hole_even_with_live_tip(monkeypatch):
@@ -1380,3 +1386,28 @@ def test_on_tick_resync_logs_trailing_gap_and_uses_stuck_threshold(monkeypatch):
     assert called[0][0] == "SENSEX-FUT"
     assert called[0][2].get("trailing_gap_min") == _GAP_RESYNC_STUCK_MINUTES
     assert called[0][2].get("last_tick_seen") is True
+
+
+def test_oi_only_packet_does_not_refresh_last_tick_time(monkeypatch):
+    """21-Dec: Dhan code-5 OI-only packets must not refresh _last_tick_time."""
+    from sentinel.feed import live
+    from sentinel.feed.live import LiveSentinelManager
+
+    mgr = LiveSentinelManager()
+    monkeypatch.setattr("sentinel.storage.db.sentinel_writes_allowed", lambda: True)
+    monkeypatch.setattr(mgr, "_ensure_silence_watchdog", lambda: None)
+    monkeypatch.setattr(mgr, "_schedule_session_sync", lambda *_a, **_k: None)
+    monkeypatch.setattr(mgr, "_ensure_live_fut_aggregator", lambda *_a, **_k: None)
+
+    # Code-5 OI-only packet should not set _last_tick_time.
+    mgr.on_tick({"ltp": 83500.0, "oi": 12000, "code": 5, "oi_only": True}, "SENSEX")
+    assert "SENSEX-FUT" not in mgr._last_tick_time
+
+    # Code-5 without explicit oi_only flag also must not set _last_tick_time.
+    mgr.on_tick({"ltp": 83500.0, "oi": 12050, "code": 5}, "SENSEX")
+    assert "SENSEX-FUT" not in mgr._last_tick_time
+
+    # Normal Full trade packet (code 8) DOES set _last_tick_time.
+    mgr.on_tick({"ltp": 83510.0, "ltq": 20, "volume": 1000, "code": 8}, "SENSEX")
+    assert mgr._last_tick_time.get("SENSEX-FUT", 0.0) > 0.0
+

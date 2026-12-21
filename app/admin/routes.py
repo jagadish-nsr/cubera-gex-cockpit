@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -18,6 +20,49 @@ from app.admin.obs_snapshot import build_ops_payload
 from app.admin.task_runner import AdminRequestError, cancel, handle, task_view
 
 ROOT = Path(__file__).resolve().parents[2]
+
+_CHECKLIST_TTL_S = 5.0
+_CHECKLIST_LOCK = threading.Lock()
+_CHECKLIST_CACHE: tuple[float, dict] | None = None
+_CHECKLIST_INFLIGHT: threading.Event | None = None
+
+
+def _reset_session_checklist_cache() -> None:
+    """Test helper: clear the short-lived session-checklist response cache."""
+    global _CHECKLIST_CACHE, _CHECKLIST_INFLIGHT
+    with _CHECKLIST_LOCK:
+        _CHECKLIST_CACHE = None
+        _CHECKLIST_INFLIGHT = None
+
+
+def _get_cached_session_checklist(version: Optional[str]) -> dict:
+    """5s TTL + single-flight around build_session_checklist (3 live Dhan calls)."""
+    global _CHECKLIST_CACHE, _CHECKLIST_INFLIGHT
+    from app.session_checklist import build_session_checklist
+
+    while True:
+        now = time.monotonic()
+        with _CHECKLIST_LOCK:
+            if _CHECKLIST_CACHE is not None and (now - _CHECKLIST_CACHE[0]) < _CHECKLIST_TTL_S:
+                return _CHECKLIST_CACHE[1]
+            inflight = _CHECKLIST_INFLIGHT
+            if inflight is None:
+                inflight = threading.Event()
+                _CHECKLIST_INFLIGHT = inflight
+                leader = True
+            else:
+                leader = False
+        if leader:
+            try:
+                res = build_session_checklist(version=version)
+                with _CHECKLIST_LOCK:
+                    _CHECKLIST_CACHE = (time.monotonic(), res)
+                return res
+            finally:
+                with _CHECKLIST_LOCK:
+                    _CHECKLIST_INFLIGHT = None
+                inflight.set()
+        inflight.wait(timeout=10.0)
 
 
 class AlertAck(BaseModel):
@@ -106,8 +151,7 @@ def register_admin_routes(app: FastAPI) -> None:
             from web_server import APP_VERSION
         except Exception:
             APP_VERSION = None
-        from app.session_checklist import build_session_checklist
-        return build_session_checklist(version=APP_VERSION)
+        return _get_cached_session_checklist(version=APP_VERSION)
 
     @app.get("/api/admin/session-smoke")
     def admin_session_smoke():

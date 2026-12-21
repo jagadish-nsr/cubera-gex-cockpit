@@ -1783,3 +1783,36 @@ def test_market_intel_polls_share_one_build(monkeypatch):
     assert calls["n"] == 2
     assert again["verdict"] == "NEUTRAL"
     web_server._reset_market_intel_cache()
+
+
+def test_session_checklist_polls_share_one_build(monkeypatch):
+    """21-Dec: concurrent /api/admin/session-checklist polls share one build inside TTL."""
+    import concurrent.futures
+    import time
+    from app.admin import routes as admin_routes
+    import app.session_checklist as sc
+
+    calls = {"n": 0}
+
+    def _build(version=None):
+        calls["n"] += 1
+        time.sleep(0.05)
+        return {"ok": True, "version": version, "checks": []}
+
+    admin_routes._reset_session_checklist_cache()
+    monkeypatch.setattr(admin_routes, "_CHECKLIST_TTL_S", 5.0)
+    monkeypatch.setattr(sc, "build_session_checklist", _build)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(admin_routes._get_cached_session_checklist, "v-test") for _ in range(3)]
+        results = [f.result() for f in futs]
+
+    assert calls["n"] == 1
+    assert [r["ok"] for r in results] == [True, True, True]
+
+    monkeypatch.setattr(admin_routes, "_CHECKLIST_TTL_S", 0.0)
+    again = admin_routes._get_cached_session_checklist("v-test")
+    assert calls["n"] == 2
+    assert again["ok"] is True
+    admin_routes._reset_session_checklist_cache()
+
