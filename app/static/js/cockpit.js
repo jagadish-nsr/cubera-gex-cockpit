@@ -15303,6 +15303,9 @@
     if (symSelect) {
       symSelect.addEventListener("change", async (e) => {
         state.symbol = (e.target.value || "NIFTY").toUpperCase();
+        if (window.WorkflowTab && typeof window.WorkflowTab.setSymbol === "function") {
+          window.WorkflowTab.setSymbol(state.symbol);
+        }
         cockpitChartState.symbol = state.symbol;
         cockpitChartState.currentBar = null;
         state.lastCockpitDash = null;

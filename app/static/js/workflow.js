@@ -587,9 +587,7 @@
       <div class="wf-card">
         <div class="wf-topbar">
           <div class="wf-sym-group">
-            ${["NIFTY", "BANKNIFTY", "SENSEX"].map((s) => `
-              <button class="wf-btn wf-sym-btn ${st.symbol === s ? "active" : ""}" data-sym="${s}">${s}</button>
-            `).join("")}
+            <span class="wf-badge info wf-mono" style="font-size:12px"><strong>${esc(d.symbol)}</strong> · ${esc(d.label || d.symbol)}</span>
             <span class="wf-badge">Lot ${d.lot_size} · ${d.has_weekly ? "Weekly" : "Monthly"}</span>
             <span class="wf-badge info wf-mono">${esc(d.sign_model)}</span>
             <span class="wf-badge warn">No Auto-Exec</span>
@@ -643,9 +641,6 @@
         </aside>
       </div>`;
 
-    root.querySelectorAll(".wf-sym-btn").forEach((b) => {
-      b.onclick = () => { st.symbol = b.dataset.sym; st.sizing = null; connectSSE(); loadAll(); };
-    });
     root.querySelectorAll(".wf-sub-btn").forEach((b) => {
       b.onclick = () => { st.subview = b.dataset.sub; render(); };
     });
@@ -660,9 +655,17 @@
     renderNotifications();
   }
 
+  function _syncSymbolFromSidebar() {
+    const sel = document.getElementById("index-select");
+    const v = sel && sel.value ? sel.value.toUpperCase().trim() : "";
+    if (v && ["NIFTY", "BANKNIFTY", "SENSEX"].includes(v)) st.symbol = v;
+  }
+
   window.WorkflowTab = {
     activate() {
       st.active = true;
+      _syncSymbolFromSidebar();
+      st.sizing = null;
       loadAll();
       connectSSE();
       if (!st.pollTimer) st.pollTimer = setInterval(() => { if (st.active) loadAll(true); }, 15000);
@@ -671,6 +674,16 @@
       st.active = false;
       disconnectSSE();
       if (st.pollTimer) { clearInterval(st.pollTimer); st.pollTimer = null; }
+    },
+    setSymbol(sym) {
+      const next = String(sym || "").toUpperCase().replace("-FUT", "").trim();
+      if (!["NIFTY", "BANKNIFTY", "SENSEX"].includes(next) || next === st.symbol) return;
+      st.symbol = next;
+      st.sizing = null;
+      if (st.active) {
+        connectSSE();
+        loadAll();
+      }
     },
   };
 
