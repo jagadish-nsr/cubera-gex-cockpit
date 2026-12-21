@@ -208,7 +208,7 @@ class IntradayWorkflowEngine:
             )
 
         if phase in (SessionPhase.PRE_MARKET, SessionPhase.PRE_OPEN_AUCTION) or not state.pre_market_completed:
-            self._flight_plans.run_pre_market(snapshot, state, self.config, spec, self.log)
+            self._flight_plans.run_pre_market(snapshot, state, self.config, spec, self.log, store=self.store)
 
         if phase == SessionPhase.PRE_OPEN_AUCTION and not state.pre_open_logged:
             state.pre_open_logged = True
@@ -226,10 +226,14 @@ class IntradayWorkflowEngine:
 
         self._regime.evaluate(snapshot, state, phase, self.config, spec, self.log)
 
-        futures_healthy = (
-            snapshot.has_valid_futures
-            and snapshot.futures_feed_age_sec <= self.config.futures_stale_limit_sec
+        fut_limit = self.config.futures_stale_limit_for(snapshot.symbol)
+        # Two-tier freshness: prefer depth WS heartbeat if available, else trade print age vs quiet-tape limit
+        eff_age = (
+            snapshot.futures_depth_age_sec
+            if snapshot.futures_depth_age_sec is not None
+            else snapshot.futures_feed_age_sec
         )
+        futures_healthy = snapshot.has_valid_futures and eff_age <= fut_limit
         if not futures_healthy and phase in (
             SessionPhase.OPEN_AND_IB,
             SessionPhase.ACTIVE_AUCTION,
@@ -237,20 +241,36 @@ class IntradayWorkflowEngine:
         ):
             state.last_gate1_state = "FUT_STALE"
             state.last_gate3_state = "HALTED"
+            # Edge-triggered: emit ONCE per outage (never spam every 60s!)
+            if not state.futures_was_stale:
+                state.futures_was_stale = True
+                self.log.emit(
+                    timestamp=ist_ts,
+                    symbol=snapshot.symbol,
+                    phase=phase,
+                    severity=Severity.CRITICAL,
+                    category=Category.HEALTH,
+                    title="Futures Feed Missing/Stale — Order Flow & VWAP Halted",
+                    message=(
+                        f"has_futures={snapshot.has_valid_futures}, age={eff_age:.1f}s "
+                        f"(limit {fut_limit:.1f}s). Spot is NOT substituted."
+                    ),
+                    dedupe_key="futures_feed_stale",
+                    cooldown_seconds=300,
+                    kb_source="jJDaP7A3dbg",
+                )
+        elif futures_healthy and state.futures_was_stale:
+            state.futures_was_stale = False
             self.log.emit(
                 timestamp=ist_ts,
                 symbol=snapshot.symbol,
                 phase=phase,
-                severity=Severity.CRITICAL,
+                severity=Severity.INFO,
                 category=Category.HEALTH,
-                title="Futures Feed Missing/Stale — Order Flow & VWAP Halted",
-                message=(
-                    f"has_futures={snapshot.has_valid_futures}, age={snapshot.futures_feed_age_sec:.1f}s "
-                    f"(limit {self.config.futures_stale_limit_sec:.1f}s). Spot is NOT substituted."
-                ),
-                dedupe_key="futures_feed_stale",
+                title="Futures Feed Recovered — Order Flow & VWAP Resumed",
+                message=f"Futures heartbeat age={eff_age:.1f}s (≤ {fut_limit:.1f}s).",
+                dedupe_key="futures_feed_recovered",
                 cooldown_seconds=60,
-                kb_source="jJDaP7A3dbg",
             )
 
         if futures_healthy and phase in (
@@ -261,7 +281,7 @@ class IntradayWorkflowEngine:
             self._ib_day.evaluate(snapshot, state, phase, self.config, spec, self.log)
             self._vwap.evaluate(snapshot, state, phase, self.log)
             self._order_flow.evaluate(snapshot, state, phase, self.config, spec, self.log)
-            self._flight_plans.update_plan_statuses(snapshot, state, spec, phase, self.log)
+            self._flight_plans.update_plan_statuses(snapshot, state, spec, phase, self.log, store=self.store)
             self._exit_monitor.evaluate(snapshot, state, phase, self.config, self.log, store=self.store)
             self._check_index_divergence(snapshot, ist_ts, phase)
 
@@ -273,7 +293,37 @@ class IntradayWorkflowEngine:
             self._run_afternoon_and_eod(snapshot, state, ist_ts, phase)
 
         self._mc_monitor.evaluate(snapshot, state, phase, self.config, self.log)
-        return self.log.list_since(start_seq, symbol=snapshot.symbol)
+        emitted = self.log.list_since(start_seq, symbol=snapshot.symbol)
+
+        # Automated signal outcome tracker (mirrors sentinel.db signal_outcomes)
+        if self.store is not None and snapshot.has_valid_futures:
+            s_date = ist_ts.date().isoformat()
+            fut_px = float(snapshot.futures_price)  # type: ignore[arg-type]
+            for ev in emitted:
+                if ev.severity == Severity.SIGNAL and ev.category == Category.SETUP:
+                    dir_hint = str((ev.evidence or {}).get("direction") or "")
+                    if not dir_hint:
+                        t_u = ev.title.upper()
+                        dir_hint = "SHORT" if ("STALL" in t_u or "DROP TRAP" in t_u or "BREAKDOWN" in t_u or "BEAR" in t_u) else "LONG"
+                    try:
+                        self.store.record_signal_entry(
+                            event_id=ev.event_id,
+                            symbol=ev.symbol.value,
+                            session_date=s_date,
+                            signal_ts=ev.timestamp.isoformat(),
+                            dedupe_key=ev.dedupe_key,
+                            title=ev.title,
+                            direction=dir_hint,
+                            entry_price=float((ev.evidence or {}).get("entry_price") or fut_px),
+                        )
+                    except Exception:
+                        pass
+            try:
+                self.store.update_signal_outcomes(snapshot.symbol.value, s_date, ist_ts, fut_px)
+            except Exception:
+                pass
+
+        return emitted
 
     def _check_index_divergence(self, snapshot: MarketSnapshot, ist_ts: datetime, phase: SessionPhase) -> None:
         if len(self._latest_snapshots) < 2:

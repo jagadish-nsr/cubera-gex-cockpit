@@ -12930,9 +12930,12 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
                 except Exception:
                     pass
 
-        _wf_thread = _wf_threading.Thread(target=_workflow_bg_loop, name="workflow_bg", daemon=True)
-        _wf_thread.start()
-        log.info("Mounted Workflow Engine router at /api/workflow/* (bg tick 60s)")
+        if not any(t.name == "workflow_bg" and t.is_alive() for t in _wf_threading.enumerate()):
+            _wf_thread = _wf_threading.Thread(target=_workflow_bg_loop, name="workflow_bg", daemon=True)
+            _wf_thread.start()
+            log.info("Mounted Workflow Engine router at /api/workflow/* (bg tick 60s)")
+        else:
+            log.info("Mounted Workflow Engine router at /api/workflow/* (bg tick already active)")
     except Exception as _wf_exc:
         log.warning("Workflow Engine router failed to mount: %s", _wf_exc)
 

@@ -81,6 +81,10 @@ class SymbolSessionState:
     trades_triggered_today: int = 0
     flip_side: Optional[str] = None  # "ABOVE" | "BELOW"
     bridge_fill_bars: int = 0
+    futures_was_stale: bool = False
+    last_conflict_active: bool = False
+    last_emitted_day_type: Optional[str] = None
+    ib15_fuel_logged: bool = False
     last_oi_cvd_quadrant: Optional[str] = None
     last_cvd_divergence: Optional[str] = None
     mc_drift_active: bool = False
@@ -235,8 +239,9 @@ class RegimeMonitor:
         state.expected_daily_move = em
         state.iv_unit = iv_unit
 
-        # Book / Flip or GEX / DEX conflict de-size alert (CLAUDE.md rule)
-        if opts.book_flip_conflict or opts.gex_dex_conflict:
+        # Book / Flip or GEX / DEX conflict — alert ONCE on transition (avoid 10m static spam)
+        conflict_now = bool(opts.book_flip_conflict or opts.gex_dex_conflict)
+        if conflict_now and not state.last_conflict_active:
             log.emit(
                 timestamp=ts,
                 symbol=snapshot.symbol,
@@ -249,10 +254,11 @@ class RegimeMonitor:
                     f"gex_dex={opts.gex_dex_conflict}). Positioning map disagrees; reduce size."
                 ),
                 dedupe_key="book_dex_conflict",
-                cooldown_seconds=600,
+                cooldown_seconds=1800,
                 evidence={"book_flip_conflict": opts.book_flip_conflict, "gex_dex_conflict": opts.gex_dex_conflict},
                 kb_source="gtDzB3R_un8",
             )
+        state.last_conflict_active = conflict_now
 
         # 0DTE vs All-Expiries divergence (only when weekly/0DTE exists)
         if (spec.has_weekly or opts.is_expiry_day) and opts.gex_0dte is not None and opts.net_gex != 0:
@@ -351,6 +357,7 @@ class FlightPlanEngine:
         config: EngineConfig,
         spec: IndexSpec,
         log: NotificationLog,
+        store: Any = None,
     ) -> None:
         if state.pre_market_completed:
             return
@@ -440,6 +447,13 @@ class FlightPlanEngine:
                     )
                 )
             state.flight_plans = plans
+            if store is not None:
+                s_date = ts.date().isoformat()
+                for p in plans:
+                    try:
+                        store.upsert_flight_plan(snapshot.symbol, s_date, p)
+                    except Exception:
+                        pass
 
         state.pre_market_completed = True
 
@@ -450,15 +464,18 @@ class FlightPlanEngine:
         spec: IndexSpec,
         phase: SessionPhase,
         log: NotificationLog,
+        store: Any = None,
     ) -> None:
         """Advance Flight Plan FSM: ARMED -> VALIDATED -> TRIGGERED / INVALIDATED."""
         if not snapshot.has_valid_futures or not state.flight_plans:
             return
         fut_px = float(snapshot.futures_price)  # type: ignore[arg-type]
         ts = to_ist_naive(snapshot.timestamp)
+        s_date = ts.date().isoformat()
         for p in state.flight_plans:
             if p.status in ("TRIGGERED", "INVALIDATED", "EXPIRED"):
                 continue
+            prev_status = p.status
             near_trigger = abs(fut_px - p.trigger_price) <= spec.level_proximity_pts
             is_bull = p.direction == "BULLISH"
             # Invalidate on decisive move far past trigger without reclaim
@@ -505,6 +522,11 @@ class FlightPlanEngine:
                     dedupe_key=f"fp_trg_{p.plan_id}", cooldown_seconds=3600,
                     flight_plan_ref=p.plan_id,
                 )
+            if store is not None and p.status != prev_status:
+                try:
+                    store.upsert_flight_plan(snapshot.symbol, s_date, p)
+                except Exception:
+                    pass
 
 
 class IBAndDayTypeMonitor:
@@ -523,7 +545,7 @@ class IBAndDayTypeMonitor:
         ts = to_ist_naive(snapshot.timestamp)
         hhmm = (ts.hour, ts.minute)
 
-        if prof.ib15_high is not None and prof.ib15_low is not None and hhmm >= (9, 30):
+        if not state.ib15_fuel_logged and prof.ib15_high is not None and prof.ib15_low is not None and hhmm >= (9, 30):
             ib15_w = prof.ib15_high - prof.ib15_low
             if snapshot.empirical_median_range_pts is not None and snapshot.empirical_median_range_pts > 0:
                 ref = snapshot.empirical_median_range_pts
@@ -533,6 +555,7 @@ class IBAndDayTypeMonitor:
                 ref_src = "config fallback"
             ratio = (ib15_w / ref) if ref > 0 else 0.0
             if ratio >= config.ib_fuel_warn_ratio:
+                state.ib15_fuel_logged = True
                 log.emit(
                     timestamp=ts,
                     symbol=snapshot.symbol,
@@ -540,14 +563,15 @@ class IBAndDayTypeMonitor:
                     severity=Severity.ACTIONABLE,
                     category=Category.LEVEL,
                     title=f"IB15 Fuel Check: Wide ({ratio:.0%} of {ref_src})",
-                    message=f"IB15 width={ib15_w:.1f} pts vs {ref:.1f} ({ref_src}) — much fuel already spent; prefer failed-break watch.",
+                    message=f"IB15 width={ib15_w:.1f} pts vs {ref:.1f} ({ref_src}) — check CVD/acceptance before assuming fade.",
                     dedupe_key="ib15_wide_fuel",
-                    cooldown_seconds=7200,
+                    cooldown_seconds=28800,
                     evidence={"ib15_width": round(ib15_w, 2), "ref_range": round(ref, 2), "ref_source": ref_src},
                     kb_source="2xHSakFev-M",
                 )
 
-        if prof.day_type and hhmm >= (10, 15):
+        if prof.day_type and hhmm >= (10, 15) and prof.day_type != state.last_emitted_day_type:
+            state.last_emitted_day_type = prof.day_type
             log.emit(
                 timestamp=ts,
                 symbol=snapshot.symbol,
@@ -557,7 +581,7 @@ class IBAndDayTypeMonitor:
                 title=f"Day Type Working Hypothesis -> {prof.day_type}",
                 message=f"60m IB: {prof.ib60_low}-{prof.ib60_high} | Tails H/L: {prof.has_tail_high}/{prof.has_tail_low}.",
                 dedupe_key=f"day_type_{prof.day_type}",
-                cooldown_seconds=3600,
+                cooldown_seconds=28800,
                 kb_source="xA7lpZDprQs",
             )
 
@@ -783,29 +807,30 @@ class OrderFlowAndWallEngine:
                 kb_source="zyESydYaySE",
             )
 
-        # Unfinished Auction magnet warning (ratio <= 3.0)
-        if fp.top_ratio is not None and 0 < fp.top_ratio <= config.footprint_ratio_unfinished:
+        # Unfinished Auction magnet warning (ratio <= 3.0) — location-gated to avoid mid-range noise
+        if lvl_name and fp.top_ratio is not None and 0 < fp.top_ratio <= config.footprint_ratio_unfinished:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.INFO, category=Category.PITFALL,
-                title=f"Unfinished Auction High (ratio={fp.top_ratio:.2f})",
+                title=f"Unfinished Auction High @ {lvl_name} (ratio={fp.top_ratio:.2f})",
                 message="Both sides active at bar high — magnet/revisit watch, not an entry trigger.",
-                dedupe_key="unfinished_high", cooldown_seconds=600,
+                dedupe_key="unfinished_high", cooldown_seconds=900,
                 kb_source="VH1jUV33G2c",
             )
-        if fp.bottom_ratio is not None and 0 < fp.bottom_ratio <= config.footprint_ratio_unfinished:
+        if lvl_name and fp.bottom_ratio is not None and 0 < fp.bottom_ratio <= config.footprint_ratio_unfinished:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.INFO, category=Category.PITFALL,
-                title=f"Unfinished Auction Low (ratio={fp.bottom_ratio:.2f})",
+                title=f"Unfinished Auction Low @ {lvl_name} (ratio={fp.bottom_ratio:.2f})",
                 message="Both sides active at bar low — magnet/revisit watch, not an entry trigger.",
-                dedupe_key="unfinished_low", cooldown_seconds=600,
+                dedupe_key="unfinished_low", cooldown_seconds=900,
                 kb_source="VH1jUV33G2c",
             )
 
-        # Candle POC Drop Trap (hzrMggHLaOM): bar closes below prior bar's candle_poc under top sponge
+        # Candle POC Drop Trap (hzrMggHLaOM): strictly location-gated at resistance/VWAP (not mid-trend!)
         if (
-            prev_fp is not None
+            lvl_name in ("PD_VAH", "CALL_WALL", "IB60_H", "ONH", "VWAP")
+            and prev_fp is not None
             and (prev_fp.heavy_ask_at_high or (prev_fp.top_ratio is not None and prev_fp.top_ratio >= config.footprint_ratio_exhaustion))
             and fp.close < prev_fp.candle_poc
             and fp.bar_delta < 0
@@ -813,28 +838,30 @@ class OrderFlowAndWallEngine:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.SIGNAL, category=Category.SETUP,
-                title="Candle POC Drop Trap (Trapped Top Buyers)",
+                title=f"Candle POC Drop Trap @ {lvl_name} (Trapped Top Buyers)",
                 message=f"Closed {fp.close:.1f} below prior bar candle POC {prev_fp.candle_poc:.1f} beneath top sponge.",
-                dedupe_key="candle_poc_drop_trap", cooldown_seconds=300,
+                dedupe_key="candle_poc_drop_trap", cooldown_seconds=600,
+                evidence={"direction": "SHORT", "entry_price": fp.close, "level": lvl_name, "candle_poc": prev_fp.candle_poc},
                 kb_source="hzrMggHLaOM",
             )
 
-        # Double-Distribution Single-Print Bridge Fill Alert (xA7lpZDprQs)
-        for lo_z, hi_z in snapshot.profile.single_print_zones:
-            if lo_z <= fp.close <= hi_z:
-                state.bridge_fill_bars += 1
-                if state.bridge_fill_bars >= 2:
-                    log.emit(
-                        timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                        severity=Severity.WARNING, category=Category.LEVEL,
-                        title="Double-Dist Single-Print Bridge Filling",
-                        message=f"Price spent {state.bridge_fill_bars} closed 5m bars inside bridge [{lo_z:.1f}-{hi_z:.1f}]. Conviction lost.",
-                        dedupe_key="dd_bridge_fill", cooldown_seconds=900,
-                        kb_source="xA7lpZDprQs",
-                    )
-                break
-        else:
-            state.bridge_fill_bars = 0
+        # Double-Distribution Single-Print Bridge Fill Alert (ONLY after 10:15 IB lock & DD day type!)
+        if hhmm >= (10, 15) and snapshot.profile.day_type == "DOUBLE_DISTRIBUTION":
+            for lo_z, hi_z in snapshot.profile.single_print_zones:
+                if lo_z <= fp.close <= hi_z:
+                    state.bridge_fill_bars += 1
+                    if state.bridge_fill_bars >= 2:
+                        log.emit(
+                            timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                            severity=Severity.WARNING, category=Category.LEVEL,
+                            title="Double-Dist Single-Print Bridge Filling",
+                            message=f"Price spent {state.bridge_fill_bars} closed 5m bars inside bridge [{lo_z:.1f}-{hi_z:.1f}]. Conviction lost.",
+                            dedupe_key="dd_bridge_fill", cooldown_seconds=1800,
+                            kb_source="xA7lpZDprQs",
+                        )
+                    break
+            else:
+                state.bridge_fill_bars = 0
 
         # Liquidity Sweep 3-Check Evaluator (3Vxgq_wnH8E) — 6 x 5m = 30m reclaim hold
         self._update_sweeps(snapshot, state, fp, config, spec, phase, ts, log)
@@ -1060,14 +1087,26 @@ class OrderFlowAndWallEngine:
         broke_dn = fp.close < prof.ib15_low and prev_b.close < prof.ib15_low and fp.close < fl.vwap
         if not (broke_up or broke_dn):
             return
-        # Block breakouts on Call-Heavy + Charm Suppress (sell-drag)
-        if "Call-Heavy × Charm Suppress" in state.charm_quadrant:
+        # Directional weather filter:
+        #   * Call-Heavy + Charm Suppress (sell-drag) opposes UP breaks ONLY (assists DOWN breaks!)
+        #   * Put-Heavy + Charm Support (buy-drift) opposes DOWN breaks ONLY (assists UP breaks!)
+        if broke_up and "Call-Heavy × Charm Suppress" in state.charm_quadrant:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.WARNING, category=Category.PITFALL,
-                title="Breakout Filtered (Call-Heavy + Suppressive Charm)",
-                message="IB15 break blocked by weather matrix — watch for fade trap back inside.",
-                dedupe_key="bo_blocked_charm", cooldown_seconds=900,
+                title="UP Breakout Filtered (Call-Heavy + Suppressive Sell-Drag Charm)",
+                message="Upside IB15 break faces sell-drag weather — watch for fade trap back inside.",
+                dedupe_key="bo_blocked_charm_up", cooldown_seconds=1800,
+                kb_source="2xHSakFev-M",
+            )
+            return
+        if broke_dn and "Put-Heavy × Charm Support" in state.charm_quadrant:
+            log.emit(
+                timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                severity=Severity.WARNING, category=Category.PITFALL,
+                title="DOWN Breakout Filtered (Put-Heavy + Supportive Buy-Drift Charm)",
+                message="Downside IB15 break faces buy-drift weather — watch for snap-back inside.",
+                dedupe_key="bo_blocked_charm_dn", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )
             return

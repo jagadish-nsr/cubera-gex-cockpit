@@ -334,4 +334,14 @@ def create_workflow_router(
         target = _resolve_safe_replay_db(req.db_path)
         return replay_session(target, sym.value, req.session_date, max_bars=req.max_bars)
 
+    @router.get("/outcomes")
+    def get_outcomes(
+        symbol: Optional[str] = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=500),
+    ):
+        sym = _parse_symbol(symbol, required=False)
+        if engine.store is None:
+            return {"count": 0, "summary": {}, "outcomes": []}
+        return engine.store.load_signal_outcomes(sym.value if sym else None, limit=limit)
+
     return router

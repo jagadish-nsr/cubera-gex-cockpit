@@ -20,10 +20,12 @@ class SyntheticWallTracker:
         self,
         wall_min_qty: float = 5000.0,
         iceberg_ratio: float = 3.0,
+        iceberg_min_qty: float = 1000.0,
         thin_slice_threshold: int = 500,
     ) -> None:
         self.wall_min_qty = float(wall_min_qty)
         self.iceberg_ratio = float(iceberg_ratio)
+        self.iceberg_min_qty = float(iceberg_min_qty)
         self.thin_slice_threshold = int(thin_slice_threshold)
         self._prev_depth: Dict[Tuple[IndexSymbol, str, float], float] = {}
 
@@ -39,19 +41,24 @@ class SyntheticWallTracker:
         pull_near_ticks: int = 5,
         depth_tier: DepthTier = DepthTier.MBP_20,
         slice_count: int = 1000,
+        min_iceberg_qty: Optional[float] = None,
+        min_wall_qty: Optional[float] = None,
     ) -> Optional[HeatmapWallEvent]:
         side_u = side.upper()
         key = (symbol, side_u, round(float(price), 2))
         prev_qty = self._prev_depth.get(key, float(visible_qty))
         self._prev_depth[key] = float(visible_qty)
 
+        eff_wall_min = self.wall_min_qty if min_wall_qty is None else float(min_wall_qty)
+        eff_ice_min = self.iceberg_min_qty if min_iceberg_qty is None else float(min_iceberg_qty)
+
         low_conf = depth_tier in (DepthTier.MBP_5, DepthTier.THIN, DepthTier.UNAVAILABLE) or (
             slice_count < self.thin_slice_threshold
         )
 
-        # Pulled wall: >=70% disappeared while <25% traded near price
+        # Pulled wall: >=70% disappeared while <25% traded near price (size >= eff_wall_min)
         if (
-            prev_qty >= self.wall_min_qty
+            prev_qty >= eff_wall_min
             and visible_qty <= 0.30 * prev_qty
             and traded_qty_at_price < 0.25 * prev_qty
             and ticks_away <= pull_near_ticks
@@ -67,9 +74,10 @@ class SyntheticWallTracker:
                 low_confidence=low_conf,
             )
 
-        # Synthetic iceberg: heavy traded volume >= k * visible while resting qty holds/reloads
+        # Synthetic iceberg: heavy traded qty >= k*visible AND >= eff_ice_min while resting holds
         if (
             visible_qty > 0
+            and traded_qty_at_price >= eff_ice_min
             and traded_qty_at_price >= self.iceberg_ratio * visible_qty
             and visible_qty >= 0.75 * prev_qty
         ):

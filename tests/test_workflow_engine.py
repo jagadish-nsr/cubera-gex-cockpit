@@ -411,7 +411,7 @@ def test_bucket2_detectors_and_real_historical_loader():
         symbol=IndexSymbol.NIFTY, timestamp=ts0, spot_price=24500.0, futures_price=24510.0,
         futures_feed_age_sec=0.5,
         options=OptionsContext(net_gex=-5e9, gamma_flip=24505.0, atm_iv=14.0),
-        profile=ProfileLevels(pd_vah=24520.0, pd_val=24450.0, single_print_zones=[(24490.0, 24510.0)]),
+        profile=ProfileLevels(pd_vah=24520.0, pd_val=24450.0, day_type="DOUBLE_DISTRIBUTION", single_print_zones=[(24490.0, 24510.0)]),
         flow=FlowState(price_swing_trend="LH", cvd_swing_trend="HH", vwap=24512.0),
         latest_footprint=fp1,
     ))
@@ -421,11 +421,12 @@ def test_bucket2_detectors_and_real_historical_loader():
         total_volume=5000, bid_volume=3500, ask_volume=1500, bar_delta=-2000,
         candle_poc=24500, top_ratio=2.0, is_closed=True,
     )
+    # Day 1 fix: candle_poc_drop_trap is strictly location-gated (test at PD_VAH)
     ev2 = eng.process_snapshot(MarketSnapshot(
-        symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=24485.0, futures_price=24495.0,
+        symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=24485.0, futures_price=24515.0,
         futures_feed_age_sec=0.5,
         options=OptionsContext(net_gex=-5e9, gamma_flip=24505.0, atm_iv=14.0),
-        profile=ProfileLevels(pd_vah=24520.0, pd_val=24450.0, single_print_zones=[(24490.0, 24510.0)]),
+        profile=ProfileLevels(pd_vah=24520.0, pd_val=24450.0, day_type="DOUBLE_DISTRIBUTION", single_print_zones=[(24490.0, 24510.0)]),
         flow=FlowState(price_swing_trend="LH", cvd_swing_trend="HH", vwap=24512.0),
         latest_footprint=fp2,
     ))
@@ -444,3 +445,78 @@ def test_bucket2_detectors_and_real_historical_loader():
         empirical_median_range_pts=294.4,
     ))
     assert any("empirical median" in e.title for e in ev_ib)
+
+
+def test_day1_p0_hygiene_fixes_and_outcomes(tmp_path: Path):
+    # 1. Edge-triggered futures stale alert + quiet-tape limit (no 60s flood)
+    store = WorkflowStore(db_path=tmp_path / "wf_p0.db")
+    eng = IntradayWorkflowEngine(store=store)
+    s_stale_1 = MarketSnapshot(
+        symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 0),
+        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=12.0,  # OK for SENSEX (60s)!
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    )
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng.process_snapshot(s_stale_1))
+
+    s_stale_2 = MarketSnapshot(
+        symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 1),
+        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=90.0,  # STALE (>60s)
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    )
+    ev_out = eng.process_snapshot(s_stale_2)
+    assert sum(1 for e in ev_out if e.dedupe_key == "futures_feed_stale") == 1
+    # Still stale next minute -> NO duplicate alert!
+    s_stale_3 = MarketSnapshot(
+        symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 2),
+        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=150.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    )
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng.process_snapshot(s_stale_3))
+    # Recovery emits INFO once
+    ev_rec = eng.process_snapshot(s_stale_1.__class__(
+        symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 3),
+        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=2.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert any(e.dedupe_key == "futures_feed_recovered" for e in ev_rec)
+
+    # 2. SyntheticWallTracker rejects 1-lot fake icebergs below min_iceberg_qty
+    tr = SyntheticWallTracker(wall_min_qty=5000.0, iceberg_ratio=3.0, iceberg_min_qty=1000.0)
+    assert tr.evaluate_depth_level(
+        symbol=IndexSymbol.BANKNIFTY, price=63300.0, side="ASK",
+        visible_qty=30.0, traded_qty_at_price=120.0, ticks_away=1,
+    ) is None
+    assert tr.evaluate_depth_level(
+        symbol=IndexSymbol.BANKNIFTY, price=63300.0, side="ASK",
+        visible_qty=300.0, traded_qty_at_price=1500.0, ticks_away=1,
+    ).status == "ICEBERG"
+
+    # 3. Directional bo_blocked_charm: Call-Heavy + Charm Suppress (portfolio charm > 0) MUST allow DOWN breakouts!
+    eng2 = IntradayWorkflowEngine(store=store)
+    prev_b = _c("2026-12-22T09:40:00", 24520, 24525, 24480, 24490)
+    fp_dn = FootprintBar(
+        timestamp=datetime(2026, 12, 22, 9, 45), open=24490, high=24492, low=24450, close=24460,
+        total_volume=6000, bid_volume=4500, ask_volume=1500, bar_delta=-3000, candle_poc=24470, is_closed=True,
+    )
+    ev_bo = eng2.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 9, 45),
+        spot_price=24460.0, futures_price=24460.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, charm_net=1e8, atm_iv=14.0),  # Call-Heavy + Charm Suppress
+        profile=ProfileLevels(pd_vah=24600.0, pd_val=24450.0, ib15_high=24600.0, ib15_low=24500.0),
+        flow=FlowState(vwap=24520.0, relative_volume=1.5),
+        latest_footprint=fp_dn,
+        recent_5m_bars=[prev_b, _c("2026-12-22T09:45:00", 24490, 24492, 24450, 24460)],
+    ))
+    assert not any(e.dedupe_key in ("bo_blocked_charm", "bo_blocked_charm_up") for e in ev_bo)
+    assert any(e.dedupe_key == "ib15_bo_DOWN" for e in ev_bo)
+
+    # 4. Auto-seeded Flight Plans persisted & signal outcome tracked
+    assert len(store.load_flight_plans(IndexSymbol.NIFTY, "2026-12-22")) >= 1
+    store.record_signal_entry(
+        event_id="ev1", symbol="NIFTY", session_date="2026-12-22",
+        signal_ts="2026-12-22T10:00:00", dedupe_key="candle_poc_drop_trap",
+        title="Test Short", direction="SHORT", entry_price=24500.0,
+    )
+    store.update_signal_outcomes("NIFTY", "2026-12-22", datetime(2026, 12, 22, 10, 16), 24470.0)
+    out = store.load_signal_outcomes("NIFTY")
+    assert out["summary"]["15m"]["n"] == 1 and out["summary"]["15m"]["avg_pts"] == 30.0

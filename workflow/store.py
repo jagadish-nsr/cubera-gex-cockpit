@@ -103,6 +103,27 @@ class WorkflowStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS workflow_signal_outcomes (
+                        event_id TEXT PRIMARY KEY,
+                        symbol TEXT NOT NULL,
+                        session_date TEXT NOT NULL,
+                        signal_ts TEXT NOT NULL,
+                        dedupe_key TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        direction TEXT NOT NULL,
+                        entry_price REAL NOT NULL,
+                        ret_5m REAL,
+                        ret_15m REAL,
+                        ret_30m REAL,
+                        ret_eod REAL,
+                        mfe_pts REAL,
+                        mae_pts REAL,
+                        updated_ts TEXT NOT NULL
+                    )
+                    """
+                )
                 conn.commit()
             self._schema_ready = True
 
@@ -368,3 +389,95 @@ class WorkflowStore:
             return json.loads(row["state_json"])
         except Exception:
             return None
+
+    def record_signal_entry(
+        self,
+        *,
+        event_id: str,
+        symbol: str,
+        session_date: str,
+        signal_ts: str,
+        dedupe_key: str,
+        title: str,
+        direction: str,
+        entry_price: float,
+    ) -> None:
+        self.ensure_schema()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workflow_signal_outcomes
+                (event_id, symbol, session_date, signal_ts, dedupe_key, title, direction, entry_price, mfe_pts, mae_pts, updated_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?)
+                """,
+                (event_id, symbol.upper(), session_date, signal_ts, dedupe_key, title, direction.upper(), float(entry_price), now),
+            )
+            conn.commit()
+
+    def update_signal_outcomes(self, symbol: str, session_date: str, curr_ts: datetime, curr_price: float) -> None:
+        """Update +5m / +15m / +30m / EOD / MFE / MAE for open signals on the same session."""
+        self.ensure_schema()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_id, signal_ts, direction, entry_price, ret_5m, ret_15m, ret_30m, mfe_pts, mae_pts
+                FROM workflow_signal_outcomes
+                WHERE symbol = ? AND session_date = ?
+                """,
+                (symbol.upper(), session_date),
+            ).fetchall()
+            for r in rows:
+                try:
+                    sig_dt = datetime.fromisoformat(str(r["signal_ts"]))
+                    elapsed_s = (curr_ts.replace(tzinfo=None) - sig_dt.replace(tzinfo=None)).total_seconds()
+                except Exception:
+                    continue
+                if elapsed_s < 0:
+                    continue
+                sign = 1.0 if str(r["direction"]).upper() == "LONG" else -1.0
+                pnl_pts = round(sign * (float(curr_price) - float(r["entry_price"])), 2)
+                mfe = max(float(r["mfe_pts"] or 0.0), pnl_pts)
+                mae = min(float(r["mae_pts"] or 0.0), pnl_pts)
+                ret5 = r["ret_5m"] if r["ret_5m"] is not None else (pnl_pts if elapsed_s >= 300 else None)
+                ret15 = r["ret_15m"] if r["ret_15m"] is not None else (pnl_pts if elapsed_s >= 900 else None)
+                ret30 = r["ret_30m"] if r["ret_30m"] is not None else (pnl_pts if elapsed_s >= 1800 else None)
+                conn.execute(
+                    """
+                    UPDATE workflow_signal_outcomes
+                    SET ret_5m = ?, ret_15m = ?, ret_30m = ?, ret_eod = ?, mfe_pts = ?, mae_pts = ?, updated_ts = ?
+                    WHERE event_id = ?
+                    """,
+                    (ret5, ret15, ret30, pnl_pts, mfe, mae, now, r["event_id"]),
+                )
+            conn.commit()
+
+    def load_signal_outcomes(self, symbol: Optional[str] = None, limit: int = 200) -> Dict[str, Any]:
+        self.ensure_schema()
+        safe_limit = max(1, min(int(limit), 500))
+        with self._lock, self._conn() as conn:
+            if symbol:
+                rows = conn.execute(
+                    "SELECT * FROM workflow_signal_outcomes WHERE symbol = ? ORDER BY signal_ts DESC LIMIT ?",
+                    (symbol.upper(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM workflow_signal_outcomes ORDER BY signal_ts DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+        items = [dict(r) for r in rows]
+
+        def _stats(col: str) -> Dict[str, Any]:
+            vals = [float(x[col]) for x in items if x.get(col) is not None]
+            if not vals:
+                return {"n": 0, "win_rate": None, "avg_pts": None}
+            wins = sum(1 for v in vals if v > 0)
+            return {"n": len(vals), "win_rate": round(wins / len(vals), 3), "avg_pts": round(sum(vals) / len(vals), 2)}
+
+        return {
+            "count": len(items),
+            "summary": {"5m": _stats("ret_5m"), "15m": _stats("ret_15m"), "30m": _stats("ret_30m"), "eod": _stats("ret_eod")},
+            "outcomes": items,
+        }

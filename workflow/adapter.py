@@ -470,9 +470,12 @@ class CockpitWorkflowAdapter:
             log.debug("historical_loader skipped for %s: %s", key, exc)
             m_bars, w_bars, d_bars = [], [], []
 
-        # 5. 30-min TPO & IB on Futures bars + PD levels + naked POCs
+        # 5. 30-min TPO & IB on Futures bars + PD levels + developing VPOC + naked POCs
+        dev_vpoc: Optional[float] = None
+        if len(recent_5m) >= 5:
+            _, dev_vpoc, _ = compute_prior_day_vp_from_bars(recent_5m, bin_pts_fp)
         em = (spot_px * (opts.atm_iv / 100.0) / 16.0) if (opts.atm_iv and opts.atm_iv > 0) else None
-        profile = ProfileLevels(pd_vah=pd_vah, pd_poc=pd_poc, pd_val=pd_val, naked_pocs=naked_pocs)
+        profile = ProfileLevels(pd_vah=pd_vah, pd_poc=pd_poc, pd_val=pd_val, vpoc=dev_vpoc, naked_pocs=naked_pocs)
         if recent_5m:
             tpo_sum = analyze_tpo_30m(
                 recent_5m,
@@ -483,10 +486,11 @@ class CockpitWorkflowAdapter:
             )
             profile = merge_tpo_into_profile(profile, tpo_sum)
 
-        # 5. Live DOM synthetic wall events + REAL slice_count & depth tier (NSE 20L vs BSE 5L)
+        # 6. Live DOM synthetic wall events + REAL depth age + REAL slice_count + min_qty floors
         depth_tier = DepthTier.MBP_20 if spec.exchange.upper() == "NSE" else DepthTier.MBP_5
         heatmap_events: List[HeatmapWallEvent] = []
         slice_cnt = 0
+        fut_depth_age: Optional[float] = None
         try:
             from app import orderbook_tape
             fut_key = orderbook_tape.fut_instrument_key(key)
@@ -498,6 +502,8 @@ class CockpitWorkflowAdapter:
                 slice_cnt = int(row[0]) if row else 0
             tip = orderbook_tape.latest_orderbook_tip(key, "FUT")
             if isinstance(tip, dict):
+                if tip.get("age_s") is not None:
+                    fut_depth_age = float(tip["age_s"])
                 lvls = int(tip.get("depth_levels") or 0)
                 if lvls >= 15:
                     depth_tier = DepthTier.MBP_20
@@ -505,7 +511,6 @@ class CockpitWorkflowAdapter:
                     depth_tier = DepthTier.MBP_5
                 if slice_cnt < 500:
                     depth_tier = DepthTier.THIN if spec.exchange.upper() == "BSE" else depth_tier
-                # Sum per-price traded qty from tip prints for real iceberg detection
                 traded_by_px: Dict[float, float] = {}
                 for pr in (tip.get("prints") or []):
                     p_px = _safe_float(pr.get("px"))
@@ -514,6 +519,9 @@ class CockpitWorkflowAdapter:
                         rp = round(p_px, 2)
                         traded_by_px[rp] = traded_by_px.get(rp, 0.0) + p_q
 
+                # Enforce real institutional minimum size floors (never alert on 1-lot orders!)
+                min_ice_qty = max(float(spec.lot_size * 15), float(spec.iceberg_min_qty) * 0.25)
+                min_wall_qty = max(float(spec.lot_size * 20), float(spec.stoprun_min_qty) * 0.5)
                 ref_px = fut_px or _safe_float(tip.get("ltp"))
                 if ref_px and ref_px > 0 and tip.get("is_live"):
                     for side_name, rows_key in (("BID", "bids"), ("ASK", "asks")):
@@ -532,15 +540,23 @@ class CockpitWorkflowAdapter:
                                 ticks_away=ticks_away,
                                 depth_tier=depth_tier,
                                 slice_count=slice_cnt,
+                                min_iceberg_qty=min_ice_qty,
+                                min_wall_qty=min_wall_qty,
                             )
                             if ev is not None:
                                 heatmap_events.append(ev)
         except Exception as exc:
             log.debug("orderbook_tape wall check skipped for %s: %s", key, exc)
 
-        # 6. Flow state (VWAP/TWAP/±2σ, RelVol, CVD swings, Intraday OI delta, NIFTY-scoped breadth)
+        # 7. Flow state (VWAP/TWAP/±2σ, RelVol, CVD swings, Intraday OI delta, NIFTY-scoped breadth)
         oi_delta = _read_intraday_futures_oi_delta(key, s_date)
         if oi_delta is None:
+            if sent_oi_delta is None:
+                try:
+                    from .historical_loader import load_sentinel_5m_bars_for_day
+                    _, _, sent_oi_delta = load_sentinel_5m_bars_for_day(key, s_date)
+                except Exception:
+                    pass
             oi_delta = sent_oi_delta
         breadth = _read_heavyweights_breadth(key)
         flow = compute_flow_state_from_bars(
@@ -550,13 +566,13 @@ class CockpitWorkflowAdapter:
             breadth_ratio=breadth,
         )
 
-        # Authentic completed MTF OHLCV bars from synced dhan_futures parquets + sentinel.db
         return MarketSnapshot(
             symbol=sym,
             timestamp=now_ist,
             spot_price=spot_px,
             futures_price=fut_px,
             futures_feed_age_sec=round(fut_age, 2),
+            futures_depth_age_sec=round(fut_depth_age, 2) if fut_depth_age is not None else None,
             depth_tier=depth_tier,
             depth_slice_count=slice_cnt,
             options=opts,

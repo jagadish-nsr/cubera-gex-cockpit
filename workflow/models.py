@@ -151,7 +151,8 @@ class EngineConfig:
     low_iv_rank_threshold: float = 25.0
     program_vol_mult: float = 1.8
     program_breadth_extreme: float = 0.80
-    futures_stale_limit_sec: float = 5.0
+    futures_stale_limit_sec: float = 20.0       # NSE quiet-tape tolerance (was 5.0 -> false halts)
+    sensex_futures_stale_limit_sec: float = 60.0 # BSE thinner futures print cadence
     options_stale_limit_sec: float = 180.0
     monte_carlo_dd_cone_r: float = 8.0
     lunch_start_hhmm: Tuple[int, int] = (12, 0)
@@ -160,6 +161,10 @@ class EngineConfig:
 
     def spec_for(self, symbol: IndexSymbol | str) -> IndexSpec:
         return get_index_spec(symbol)
+
+    def futures_stale_limit_for(self, symbol: IndexSymbol | str) -> float:
+        key = config.index_key(symbol.value if isinstance(symbol, IndexSymbol) else str(symbol))
+        return self.sensex_futures_stale_limit_sec if key == "SENSEX" else self.futures_stale_limit_sec
 
 
 @dataclass(frozen=True)
@@ -383,6 +388,7 @@ class MarketSnapshot:
     flow: FlowState
     futures_price: Optional[float] = None
     futures_feed_age_sec: float = 0.0
+    futures_depth_age_sec: Optional[float] = None
     depth_tier: DepthTier = DepthTier.MBP_20
     depth_slice_count: int = 0
     latest_footprint: Optional[FootprintBar] = None
