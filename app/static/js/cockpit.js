@@ -15227,6 +15227,11 @@
           }
         }, 80);
       }
+
+      if (window.WorkflowTab) {
+        if (targetId === "tab-workflow") window.WorkflowTab.activate();
+        else window.WorkflowTab.deactivate();
+      }
     };
 
     const tvCard = document.getElementById("cockpit-tv-card");

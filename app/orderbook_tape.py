@@ -142,6 +142,13 @@ def last_trade_ltp(instrument_key: str) -> float | None:
         return float(rec[0]) if rec else None
 
 
+def last_trade_ltp_with_ts(instrument_key: str) -> tuple[float, int] | None:
+    """Return ``(ltp, epoch_s)`` for the latest real trade LTP, or None."""
+    with _MEM_LOCK:
+        rec = _LAST_TRADE_LTP.get(instrument_key)
+        return (float(rec[0]), int(rec[1])) if rec else None
+
+
 def register_atm_pair(
     symbol: str,
     strike: float,

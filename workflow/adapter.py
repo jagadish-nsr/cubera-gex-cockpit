@@ -1,0 +1,588 @@
+"""Read-only adapter bridging existing Cubera GEX Cockpit feeds into IntradayWorkflowEngine.
+
+Reuses (zero duplicate WebSockets or option-chain pollers):
+  * ``app.live_fetcher.latest_any_window`` -> dict ``{"data": DashboardData, "fetched": ...}``
+    where ``DashboardData.view`` is ``RegimeView``, ``DashboardData.fetched_at`` is ``datetime``,
+    and ``DashboardData.contracts`` is a long-format DataFrame (``strike,type,oi,iv,T,expiry``).
+  * ``app.spot_ticker`` / ``app.orderbook_tape.last_trade_ltp_with_ts`` (real futures age!).
+  * ``app.footprint`` (closed 5m Futures Bid×Ask bars + cells_json in orderflow_tape.db).
+  * ``app.futures_buildup`` (intraday Futures OI delta CSVs).
+  * ``data.heavyweights`` (cached Nifty-50 heavyweights breadth ratio; scoped to NIFTY).
+  * ``data.expiry`` (``next_weekly_expiry(date, exchange)`` / ``next_monthly_expiry(date, exchange)``).
+  * ``gex.bs`` (signed ``bs_vanna`` / ``bs_charm`` with fractional intraday T to 15:30 IST).
+  * ``analytics.volume_profile`` (prior-day PD VAH/POC/VAL strictly < today).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import math
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import config
+
+from .engine import IntradayWorkflowEngine
+from .footprint_metrics import (
+    compute_flow_state_from_bars,
+    compute_prior_day_vp_from_bars,
+    enrich_footprint_bar,
+)
+from .models import (
+    Candle,
+    DepthTier,
+    FootprintBar,
+    HeatmapWallEvent,
+    IndexSymbol,
+    MarketSnapshot,
+    NotificationEvent,
+    OptionsContext,
+    ProfileLevels,
+)
+from .notifications import to_ist_naive
+from .synthetic_wall import SyntheticWallTracker
+from .tpo30_and_ib import analyze_tpo_30m, merge_tpo_into_profile
+
+log = logging.getLogger(__name__)
+IST = timezone(timedelta(hours=5, minutes=30))
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    try:
+        if val is None or val == "":
+            return None
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _norm_iv_decimal(iv_raw: Optional[float]) -> Optional[float]:
+    """Normalize IV to decimal (e.g. 0.145). Treats values > 1.5 as percent (14.5 -> 0.145)."""
+    if iv_raw is None or iv_raw <= 0:
+        return None
+    return iv_raw / 100.0 if iv_raw > 1.5 else iv_raw
+
+
+def _compute_signed_bs_greeks(
+    contracts: Any,
+    spot: float,
+    lot_size: int,
+    now_ist: datetime,
+) -> Dict[str, Optional[float]]:
+    """Compute signed portfolio Vanna & Charm from long-format ``DashboardData.contracts``.
+
+    Convention: ``short_call_short_put`` (both legs written -> ``-oi * greek``).
+      * ``charm_net < 0`` => dealer delta falls with time => buy-to-rehedge (supportive drift).
+      * ``charm_net > 0`` => dealer delta rises with time => sell-to-rehedge (suppressive drag).
+    """
+    out: Dict[str, Optional[float]] = {"vanna": None, "charm": None, "dte_days": None, "atm_iv_pct": None}
+    if contracts is None or spot <= 0:
+        return out
+    try:
+        import numpy as np
+        from gex.bs import bs_charm, bs_vanna
+
+        rows = (
+            contracts.to_dict("records")
+            if hasattr(contracts, "to_dict") and hasattr(contracts, "columns")
+            else list(contracts)
+        )
+        if not rows:
+            return out
+        r_rate = float(getattr(config, "WORKFLOW_INR_RISK_FREE_RATE", 0.068))
+        vanna_sum = 0.0
+        charm_sum = 0.0
+        min_dte_days: Optional[float] = None
+        atm_dist = float("inf")
+        atm_iv_dec: Optional[float] = None
+        saw_any = False
+
+        for row in rows:
+            k = _safe_float(row.get("strike"))
+            iv = _norm_iv_decimal(_safe_float(row.get("iv") or row.get("implied_volatility")))
+            if not k or not iv:
+                continue
+
+            # Resolve fractional T to 15:30 IST expiry close (fallback to row["T"] if present)
+            t_years: Optional[float] = None
+            exp = row.get("expiry")
+            if exp is not None and str(exp).strip():
+                try:
+                    exp_date = datetime.fromisoformat(str(exp)[:10]).date()
+                    close_dt = datetime(exp_date.year, exp_date.month, exp_date.day, 15, 30, tzinfo=IST)
+                    secs = max(60.0, (close_dt - now_ist.astimezone(IST)).total_seconds())
+                    t_years = secs / (365.0 * 86400.0)
+                    dte_d = secs / 86400.0
+                    min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
+                except Exception:
+                    t_years = None
+            if not t_years or t_years <= 0:
+                t_col = _safe_float(row.get("T"))
+                if t_col and t_col > 0:
+                    t_years = t_col
+                    dte_d = t_col * 365.0
+                    min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
+                else:
+                    continue
+
+            d = abs(k - spot)
+            if d < atm_dist:
+                atm_dist = d
+                atm_iv_dec = iv
+
+            # Support both long-format (type='C'/'P', oi=...) and wide-format (call_oi, put_oi)
+            opt_t = str(row.get("type") or "").upper().strip()
+            if opt_t in ("C", "CE", "CALL"):
+                oi = _safe_float(row.get("oi")) or 0.0
+                if oi > 0:
+                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=0.0))
+                    c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="C"))
+                    vanna_sum += (-oi) * v * lot_size
+                    charm_sum += (-oi) * c * lot_size
+                    saw_any = True
+            elif opt_t in ("P", "PE", "PUT"):
+                oi = _safe_float(row.get("oi")) or 0.0
+                if oi > 0:
+                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=0.0))
+                    c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="P"))
+                    vanna_sum += (-oi) * v * lot_size
+                    charm_sum += (-oi) * c * lot_size
+                    saw_any = True
+            else:
+                coi = _safe_float(row.get("call_oi")) or 0.0
+                poi = _safe_float(row.get("put_oi")) or 0.0
+                if coi > 0 or poi > 0:
+                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=0.0))
+                    cc = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="C"))
+                    cp = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="P"))
+                    vanna_sum += (-coi - poi) * v * lot_size
+                    charm_sum += (-coi * cc - poi * cp) * lot_size
+                    saw_any = True
+
+        if saw_any and np.isfinite(vanna_sum):
+            out["vanna"] = round(vanna_sum, 2)
+        if saw_any and np.isfinite(charm_sum):
+            out["charm"] = round(charm_sum, 2)
+        out["dte_days"] = round(min_dte_days, 4) if min_dte_days is not None else None
+        out["atm_iv_pct"] = round(atm_iv_dec * 100.0, 2) if atm_iv_dec is not None else None
+    except Exception as exc:
+        log.debug("signed BS greeks skipped: %s", exc)
+    return out
+
+
+def _read_heavyweights_breadth(symbol_key: str) -> float:
+    """Compute breadth ratio (-1.0..+1.0) from Nifty-50 heavyweights (scoped to NIFTY only)."""
+    if symbol_key != "NIFTY":
+        return 0.0
+    cache_path = ROOT / "data" / ".cache" / "last_heavyweight_snap.json"
+    if not cache_path.exists():
+        return 0.0
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        rows = data.get("rows") if isinstance(data, dict) else data
+        if not isinstance(rows, list) or not rows:
+            return 0.0
+        adv = dec = tot = 0
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            pct = _safe_float(r.get("pct"))
+            if pct is None:
+                continue
+            tot += 1
+            if pct > 0:
+                adv += 1
+            elif pct < 0:
+                dec += 1
+        return round((adv - dec) / tot, 3) if tot > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _read_intraday_futures_oi_delta(symbol_key: str, session_date: str) -> Optional[float]:
+    try:
+        from app.futures_buildup import futures_intraday_dir_for
+        for src in ("dhan", "nse"):
+            p = futures_intraday_dir_for(src) / symbol_key / f"{session_date}.csv"
+            if not p.exists():
+                continue
+            with p.open("r", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            ois = [_safe_float(r.get("agg_oi") or r.get("oi")) for r in rows]
+            ois = [v for v in ois if v is not None]
+            if len(ois) >= 2:
+                return round(ois[-1] - ois[0], 2)
+    except Exception:
+        pass
+    return None
+
+
+def _age_seconds_from_fetched(val: Any, now_dt: datetime) -> float:
+    """Compute non-negative age in seconds from datetime, ISO string, or epoch."""
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return max(0.0, (now_dt.astimezone(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        return max(0.0, now_dt.timestamp() - float(val))
+    if isinstance(val, str):
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0.0, (now_dt.astimezone(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+        except Exception:
+            pass
+    return 999.0
+
+
+class CockpitWorkflowAdapter:
+    """Builds enriched ``MarketSnapshot`` objects directly from live cockpit caches/stores."""
+
+    def __init__(self, engine: IntradayWorkflowEngine) -> None:
+        self.engine = engine
+        self.wall_tracker = SyntheticWallTracker()
+        self._daily_hist_cache: Dict[Tuple[str, str], Tuple[List[Candle], List[Candle], List[Candle], Optional[float]]] = {}
+
+    def build_snapshot_from_cockpit(self, symbol: IndexSymbol | str) -> Optional[MarketSnapshot]:
+        key = config.index_key(symbol.value if isinstance(symbol, IndexSymbol) else str(symbol))
+        sym = IndexSymbol(key)
+        spec = self.engine.config.spec_for(sym)
+        now_ist = datetime.now(IST)
+        now_ep = time.time()
+        s_date = now_ist.date().isoformat()
+
+        # 1. Spot & Futures prices + REAL age from orderbook_tape.last_trade_ltp_with_ts
+        spot_px: Optional[float] = None
+        fut_px: Optional[float] = None
+        fut_age = 999.0
+        try:
+            from app import spot_ticker
+            q = spot_ticker.latest_quote(key)
+            if isinstance(q, dict):
+                spot_px = _safe_float(q.get("spot") or q.get("ltp") or q.get("price"))
+        except Exception:
+            pass
+        try:
+            from app import orderbook_tape
+            fut_key = orderbook_tape.fut_instrument_key(key)
+            ltp_pair = orderbook_tape.last_trade_ltp_with_ts(fut_key)
+            if ltp_pair is not None:
+                fut_px = _safe_float(ltp_pair[0])
+                fut_age = max(0.0, now_ep - float(ltp_pair[1]))
+        except Exception:
+            pass
+
+        # 2. Options Context from live_fetcher.latest_any_window (dict: {"data": DashboardData, "fetched": ...})
+        opts = OptionsContext(is_stale=True, age_seconds=999.0)
+        try:
+            from app import live_fetcher
+            rec = live_fetcher.latest_any_window(key)
+            dash = rec.get("data") if isinstance(rec, dict) else rec
+            if dash is not None:
+                fetched_val = getattr(dash, "fetched_at", None) or (rec.get("fetched") if isinstance(rec, dict) else None)
+                age_s = _age_seconds_from_fetched(fetched_val, now_ist)
+                rv = getattr(dash, "view", None)
+                lv = getattr(dash, "levels", None)
+                if spot_px is None:
+                    spot_px = _safe_float(getattr(rv, "spot", None) or getattr(lv, "spot", None))
+                net_gex = _safe_float(getattr(rv, "total_net_gex", None) or getattr(lv, "total_net_gex", None))
+                gk = _compute_signed_bs_greeks(
+                    getattr(dash, "contracts", None),
+                    spot_px or 0.0,
+                    spec.lot_size,
+                    now_ist,
+                )
+                atm_iv_raw = _safe_float(getattr(dash, "atm_iv", None))
+                atm_iv_pct = (_norm_iv_decimal(atm_iv_raw) * 100.0) if _norm_iv_decimal(atm_iv_raw) else gk["atm_iv_pct"]
+                is_exp = False
+                try:
+                    from data.expiry import next_monthly_expiry, next_weekly_expiry
+                    # Signature is (ref: date, exchange: str = "NSE")
+                    nx = (
+                        next_weekly_expiry(now_ist.date(), spec.exchange)
+                        if spec.has_weekly
+                        else next_monthly_expiry(now_ist.date(), spec.exchange)
+                    )
+                    is_exp = (nx == now_ist.date())
+                except Exception as exc:
+                    log.debug("expiry check failed for %s: %s", key, exc)
+
+                opts = OptionsContext(
+                    net_gex=net_gex,
+                    net_dex=_safe_float(getattr(rv, "total_net_dex", None)),
+                    gamma_flip=_safe_float(getattr(rv, "flip", None)),
+                    call_wall=_safe_float(getattr(rv, "call_wall", None)),
+                    put_wall=_safe_float(getattr(rv, "put_wall", None)),
+                    magnet=_safe_float(getattr(rv, "magnet", None)),
+                    charm_net=gk["charm"],
+                    vanna_net=gk["vanna"],
+                    atm_iv=round(atm_iv_pct, 2) if atm_iv_pct is not None else None,
+                    dte_days=gk["dte_days"],
+                    is_expiry_day=is_exp,
+                    book_flip_conflict=bool(getattr(rv, "conflict", False)),
+                    gex_dex_conflict=bool(getattr(rv, "dex_conflict", False)),
+                    is_stale=(net_gex is None or age_s > self.engine.config.options_stale_limit_sec),
+                    age_seconds=round(age_s, 1),
+                    oi_timestamp=(fetched_val.isoformat() if isinstance(fetched_val, datetime) else str(fetched_val) if fetched_val else None),
+                )
+        except Exception as exc:
+            log.debug("live_fetcher read skipped for %s: %s", key, exc)
+
+        if spot_px is None or spot_px <= 0:
+            return None
+
+        # 3. Closed 5m Futures Footprint bars + cells_json + prior-day VP (filter <= 15:30 cash close)
+        recent_5m: List[Candle] = []
+        cvd_series: List[float] = []
+        latest_fp: Optional[FootprintBar] = None
+        pd_vah: Optional[float] = None
+        pd_poc: Optional[float] = None
+        pd_val: Optional[float] = None
+        bin_pts_fp = 5.0 if key == "NIFTY" else 20.0
+        try:
+            from app import footprint, orderbook_tape
+            footprint.ensure_schema()
+            fut_key = orderbook_tape.fut_instrument_key(key)
+            bin_pts_fp = footprint.default_bin_pts(key, "FUT")
+            with sqlite3.connect(str(footprint._DB_PATH), timeout=5) as conn:
+                conn.row_factory = sqlite3.Row
+                prev_row = conn.execute(
+                    """
+                    SELECT session_date FROM footprint_bars_5m
+                    WHERE instrument_key = ? AND session_date < ? AND bin_pts = ?
+                    GROUP BY session_date ORDER BY session_date DESC LIMIT 1
+                    """,
+                    (fut_key, s_date, bin_pts_fp),
+                ).fetchone()
+                if prev_row:
+                    p_rows = conn.execute(
+                        """
+                        SELECT bar_ts, open, high, low, close, tot_vol
+                        FROM footprint_bars_5m
+                        WHERE instrument_key = ? AND session_date = ? AND bin_pts = ?
+                        ORDER BY bar_ts ASC
+                        """,
+                        (fut_key, str(prev_row["session_date"]), bin_pts_fp),
+                    ).fetchall()
+                    pd_bars = [
+                        Candle(
+                            timestamp=datetime.fromtimestamp(int(pr["bar_ts"]), IST),
+                            open=float(pr["open"]),
+                            high=float(pr["high"]),
+                            low=float(pr["low"]),
+                            close=float(pr["close"]),
+                            volume=float(pr["tot_vol"]),
+                            is_closed=True,
+                        )
+                        for pr in p_rows
+                    ]
+                    pd_vah, pd_poc, pd_val = compute_prior_day_vp_from_bars(pd_bars, bin_pts_fp)
+
+                rows = conn.execute(
+                    """
+                    SELECT bar_ts, open, high, low, close, bar_poc, delta, tot_vol, cvd, cells_json
+                    FROM footprint_bars_5m
+                    WHERE instrument_key = ? AND session_date = ? AND bin_pts = ?
+                    ORDER BY bar_ts ASC
+                    """,
+                    (fut_key, s_date, bin_pts_fp),
+                ).fetchall()
+            closed_rows = [r for r in rows if (int(r["bar_ts"]) + 300) <= int(now_ep)]
+            for r in closed_rows[-80:]:
+                bts = datetime.fromtimestamp(int(r["bar_ts"]), IST)
+                recent_5m.append(
+                    Candle(
+                        timestamp=bts,
+                        open=float(r["open"]),
+                        high=float(r["high"]),
+                        low=float(r["low"]),
+                        close=float(r["close"]),
+                        volume=float(r["tot_vol"]),
+                        is_closed=True,
+                    )
+                )
+                cvd_series.append(float(r["cvd"]))
+            if closed_rows:
+                last_r = closed_rows[-1]
+                latest_fp = enrich_footprint_bar(
+                    timestamp=to_ist_naive(datetime.fromtimestamp(int(last_r["bar_ts"]), IST)),
+                    open_px=float(last_r["open"]),
+                    high_px=float(last_r["high"]),
+                    low_px=float(last_r["low"]),
+                    close_px=float(last_r["close"]),
+                    total_volume=float(last_r["tot_vol"]),
+                    bar_delta=float(last_r["delta"]),
+                    candle_poc=float(last_r["bar_poc"]),
+                    cells_raw=last_r["cells_json"],
+                    bin_pts=bin_pts_fp,
+                    lot_size=spec.lot_size,
+                    is_closed=True,
+                )
+        except Exception as exc:
+            log.debug("footprint read skipped for %s: %s", key, exc)
+
+        # 4. Real synced sentinel.db fallback for 5m bars / PD VP / naked POCs / OI delta
+        naked_pocs: List[float] = []
+        sent_oi_delta: Optional[float] = None
+        emp_med_range: Optional[float] = None
+        try:
+            from .historical_loader import (
+                load_prior_session_context_from_sentinel,
+                load_real_daily_bars,
+                load_sentinel_5m_bars_for_day,
+                resample_completed_mtf,
+            )
+            if not recent_5m:
+                s_bars, s_cvd, sent_oi_delta = load_sentinel_5m_bars_for_day(key, s_date)
+                if s_bars:
+                    recent_5m = s_bars[-80:]
+                    cvd_series = s_cvd[-80:]
+            if pd_vah is None or pd_poc is None or pd_val is None:
+                pctx = load_prior_session_context_from_sentinel(key, s_date, bin_pts_fp)
+                pd_vah = pd_vah if pd_vah is not None else pctx.get("pd_vah")  # type: ignore[assignment]
+                pd_poc = pd_poc if pd_poc is not None else pctx.get("pd_poc")  # type: ignore[assignment]
+                pd_val = pd_val if pd_val is not None else pctx.get("pd_val")  # type: ignore[assignment]
+                naked_pocs = list(pctx.get("naked_pocs") or [])  # type: ignore[arg-type]
+            cache_key = (key, s_date)
+            cached = self._daily_hist_cache.get(cache_key)
+            if cached is None:
+                raw_daily = load_real_daily_bars(key)
+                m_bars, w_bars, d_bars = resample_completed_mtf(raw_daily, s_date)
+                spans = sorted(b.high - b.low for b in d_bars if b.high > b.low)
+                if len(spans) >= 5:
+                    mid = len(spans) // 2
+                    emp_med_range = round(
+                        spans[mid] if len(spans) % 2 == 1 else 0.5 * (spans[mid - 1] + spans[mid]),
+                        2,
+                    )
+                self._daily_hist_cache = {k: v for k, v in self._daily_hist_cache.items() if k[1] == s_date}
+                self._daily_hist_cache[cache_key] = (m_bars, w_bars, d_bars, emp_med_range)
+            else:
+                m_bars, w_bars, d_bars, emp_med_range = cached
+        except Exception as exc:
+            log.debug("historical_loader skipped for %s: %s", key, exc)
+            m_bars, w_bars, d_bars = [], [], []
+
+        # 5. 30-min TPO & IB on Futures bars + PD levels + naked POCs
+        em = (spot_px * (opts.atm_iv / 100.0) / 16.0) if (opts.atm_iv and opts.atm_iv > 0) else None
+        profile = ProfileLevels(pd_vah=pd_vah, pd_poc=pd_poc, pd_val=pd_val, naked_pocs=naked_pocs)
+        if recent_5m:
+            tpo_sum = analyze_tpo_30m(
+                recent_5m,
+                bin_pts=bin_pts_fp,
+                expected_daily_move=em,
+                prior_vah=pd_vah,
+                prior_val=pd_val,
+            )
+            profile = merge_tpo_into_profile(profile, tpo_sum)
+
+        # 5. Live DOM synthetic wall events + REAL slice_count & depth tier (NSE 20L vs BSE 5L)
+        depth_tier = DepthTier.MBP_20 if spec.exchange.upper() == "NSE" else DepthTier.MBP_5
+        heatmap_events: List[HeatmapWallEvent] = []
+        slice_cnt = 0
+        try:
+            from app import orderbook_tape
+            fut_key = orderbook_tape.fut_instrument_key(key)
+            with sqlite3.connect(str(orderbook_tape._DB_PATH), timeout=3) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM orderbook_depth_slices WHERE instrument_key = ? AND session_date = ?",
+                    (fut_key, s_date),
+                ).fetchone()
+                slice_cnt = int(row[0]) if row else 0
+            tip = orderbook_tape.latest_orderbook_tip(key, "FUT")
+            if isinstance(tip, dict):
+                lvls = int(tip.get("depth_levels") or 0)
+                if lvls >= 15:
+                    depth_tier = DepthTier.MBP_20
+                elif lvls > 0:
+                    depth_tier = DepthTier.MBP_5
+                if slice_cnt < 500:
+                    depth_tier = DepthTier.THIN if spec.exchange.upper() == "BSE" else depth_tier
+                # Sum per-price traded qty from tip prints for real iceberg detection
+                traded_by_px: Dict[float, float] = {}
+                for pr in (tip.get("prints") or []):
+                    p_px = _safe_float(pr.get("px"))
+                    p_q = _safe_float(pr.get("qty")) or 0.0
+                    if p_px is not None:
+                        rp = round(p_px, 2)
+                        traded_by_px[rp] = traded_by_px.get(rp, 0.0) + p_q
+
+                ref_px = fut_px or _safe_float(tip.get("ltp"))
+                if ref_px and ref_px > 0 and tip.get("is_live"):
+                    for side_name, rows_key in (("BID", "bids"), ("ASK", "asks")):
+                        for lvl in (tip.get(rows_key) or []):
+                            px = _safe_float(lvl.get("px"))
+                            qty = _safe_float(lvl.get("qty")) or 0.0
+                            if px is None:
+                                continue
+                            ticks_away = int(round(abs(px - ref_px) / max(0.05, spec.tick_size)))
+                            ev = self.wall_tracker.evaluate_depth_level(
+                                symbol=sym,
+                                price=px,
+                                side=side_name,
+                                visible_qty=qty,
+                                traded_qty_at_price=traded_by_px.get(round(px, 2), 0.0),
+                                ticks_away=ticks_away,
+                                depth_tier=depth_tier,
+                                slice_count=slice_cnt,
+                            )
+                            if ev is not None:
+                                heatmap_events.append(ev)
+        except Exception as exc:
+            log.debug("orderbook_tape wall check skipped for %s: %s", key, exc)
+
+        # 6. Flow state (VWAP/TWAP/±2σ, RelVol, CVD swings, Intraday OI delta, NIFTY-scoped breadth)
+        oi_delta = _read_intraday_futures_oi_delta(key, s_date)
+        if oi_delta is None:
+            oi_delta = sent_oi_delta
+        breadth = _read_heavyweights_breadth(key)
+        flow = compute_flow_state_from_bars(
+            recent_5m,
+            cvd_series,
+            futures_oi_change=oi_delta,
+            breadth_ratio=breadth,
+        )
+
+        # Authentic completed MTF OHLCV bars from synced dhan_futures parquets + sentinel.db
+        return MarketSnapshot(
+            symbol=sym,
+            timestamp=now_ist,
+            spot_price=spot_px,
+            futures_price=fut_px,
+            futures_feed_age_sec=round(fut_age, 2),
+            depth_tier=depth_tier,
+            depth_slice_count=slice_cnt,
+            options=opts,
+            profile=profile,
+            flow=flow,
+            latest_footprint=latest_fp,
+            recent_5m_bars=recent_5m,
+            monthly_bars=m_bars,
+            weekly_bars=w_bars,
+            daily_bars=d_bars,
+            heatmap_events=heatmap_events,
+            active_trades=(
+                self.engine.store.load_open_trades(sym)
+                if self.engine.store is not None
+                else []
+            ),
+            closed_trade_r_results=(
+                self.engine.store.load_closed_r_results(sym)
+                if self.engine.store is not None
+                else []
+            ),
+            empirical_median_range_pts=emp_med_range,
+        )
+
+    def refresh_symbol(self, symbol: IndexSymbol | str) -> List[NotificationEvent]:
+        snap = self.build_snapshot_from_cockpit(symbol)
+        if snap is None:
+            return []
+        return self.engine.process_snapshot(snap)

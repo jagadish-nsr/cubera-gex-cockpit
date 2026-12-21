@@ -12903,6 +12903,41 @@ async def lite_app():
 
 
 # --------------------------------------------------------------------------
+# Workflow Engine Router (isolated decision-support tab, /api/workflow/*)
+# --------------------------------------------------------------------------
+if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
+    try:
+        from workflow import CockpitWorkflowAdapter as _WFAdapter, IntradayWorkflowEngine as _WFEngine, WorkflowStore as _WFStore
+        from workflow.router import create_workflow_router as _create_workflow_router
+        import threading as _wf_threading, time as _wf_time
+
+        _wf_store = _WFStore()
+        _wf_engine = _WFEngine(store=_wf_store)
+        _wf_adapter = _WFAdapter(_wf_engine)
+        app.include_router(_create_workflow_router(engine=_wf_engine, adapter=_wf_adapter))
+
+        def _workflow_bg_loop() -> None:
+            while True:
+                _wf_time.sleep(60)
+                try:
+                    if not config.is_spot_ingest_open():
+                        continue
+                    for _sym in config.INDICES.keys():
+                        try:
+                            _wf_adapter.refresh_symbol(_sym)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+        _wf_thread = _wf_threading.Thread(target=_workflow_bg_loop, name="workflow_bg", daemon=True)
+        _wf_thread.start()
+        log.info("Mounted Workflow Engine router at /api/workflow/* (bg tick 60s)")
+    except Exception as _wf_exc:
+        log.warning("Workflow Engine router failed to mount: %s", _wf_exc)
+
+
+# --------------------------------------------------------------------------
 # Main Entry Point
 # --------------------------------------------------------------------------
 def main():

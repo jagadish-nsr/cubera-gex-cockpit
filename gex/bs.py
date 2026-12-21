@@ -70,6 +70,49 @@ def bs_delta(S, K, T, sigma, r=0.0, q=0.0, option_type="C"):
     return np.where(valid, delta, 0.0)
 
 
+def bs_vanna(S, K, T, sigma, r=0.0, q=0.0):
+    """Per-1-share Black-Scholes Vanna: d(delta)/d(sigma) = -e^(-q*T) * N'(d1) * d2 / sigma.
+
+    Identical for calls and puts. Degenerate inputs (T<=0, sigma<=0, S<=0, K<=0)
+    yield 0.0 (matching bs_gamma / bs_delta fail-soft semantics).
+    """
+    d1, Ts, _, sig, q_arr, valid = _bs_d1(S, K, T, sigma, r, q)
+    sqrtT = np.sqrt(Ts)
+    d2 = d1 - sig * sqrtT
+    vanna = -np.exp(-q_arr * Ts) * norm.pdf(d1) * (d2 / sig)
+    return np.where(valid, vanna, 0.0)
+
+
+def bs_charm(S, K, T, sigma, r=0.0, q=0.0, option_type="C"):
+    """Per-1-share Black-Scholes Charm (delta change as calendar time passes, T -> T - dt).
+
+    Defined as ``charm = -d(delta)/dT`` (per year). When ``r = q = 0``, simplifies to
+    ``+N'(d1) * d2 / (2 * T)`` (identical for calls and puts):
+      * OTM call (d2 < 0) loses delta as time passes -> negative charm.
+      * ITM call (d2 > 0) gains delta toward 1.0 -> positive charm.
+      * OTM put  (d2 > 0) moves from negative toward 0.0 -> positive charm.
+
+    NOTE: This is pure option sensitivity. Always apply sign convention explicitly at the
+    portfolio/exposure aggregation layer (``short_call_short_put``).
+    """
+    d1, Ts, _, sig, q_arr, valid = _bs_d1(S, K, T, sigma, r, q)
+    r_arr = np.asarray(r, dtype=float)
+    sqrtT = np.sqrt(Ts)
+    d2 = d1 - sig * sqrtT
+    disc_q = np.exp(-q_arr * Ts)
+    common = -disc_q * norm.pdf(d1) * (2.0 * (r_arr - q_arr) * Ts - d2 * sig * sqrtT) / (2.0 * Ts * sig * sqrtT)
+    call_charm = q_arr * disc_q * norm.cdf(d1) + common
+    put_charm = -q_arr * disc_q * norm.cdf(-d1) + common
+
+    typ = np.asarray(option_type)
+    if typ.dtype.kind in ("U", "S", "O"):
+        is_call = np.char.upper(np.asarray(typ, dtype=str)) == "C"
+    else:
+        is_call = np.asarray(typ) == "C"
+    charm = np.where(is_call, call_charm, put_charm)
+    return np.where(valid, charm, 0.0)
+
+
 def bs_call_price(S, K, T, sigma, r=0.0, q=0.0):
     """Black-Scholes call price (used to back out IV when a vendor omits it)."""
     S = np.asarray(S, dtype=float)
