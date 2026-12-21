@@ -416,22 +416,32 @@ class WorkflowStore:
             conn.commit()
 
     def update_signal_outcomes(self, symbol: str, session_date: str, curr_ts: datetime, curr_price: float) -> None:
-        """Update +5m / +15m / +30m / EOD / MFE / MAE for open signals on the same session."""
+        """Update +5m / +15m / +30m / EOD / MFE / MAE for open signals on the same session.
+
+        Applies upper tolerance bands so stalled restarts never poison +5m/+15m/+30m horizons,
+        skips rows from other dates, and avoids unnecessary SQLite writes when unchanged.
+        """
         self.ensure_schema()
+        curr_naive = curr_ts.replace(tzinfo=None)
+        if curr_naive.date().isoformat() != session_date:
+            return
         now = datetime.now(timezone.utc).isoformat()
         with self._lock, self._conn() as conn:
             rows = conn.execute(
                 """
-                SELECT event_id, signal_ts, direction, entry_price, ret_5m, ret_15m, ret_30m, mfe_pts, mae_pts
+                SELECT event_id, signal_ts, direction, entry_price, ret_5m, ret_15m, ret_30m, ret_eod, mfe_pts, mae_pts
                 FROM workflow_signal_outcomes
                 WHERE symbol = ? AND session_date = ?
                 """,
                 (symbol.upper(), session_date),
             ).fetchall()
+            if not rows:
+                return
+            changed = False
             for r in rows:
                 try:
-                    sig_dt = datetime.fromisoformat(str(r["signal_ts"]))
-                    elapsed_s = (curr_ts.replace(tzinfo=None) - sig_dt.replace(tzinfo=None)).total_seconds()
+                    sig_dt = datetime.fromisoformat(str(r["signal_ts"])).replace(tzinfo=None)
+                    elapsed_s = (curr_naive - sig_dt).total_seconds()
                 except Exception:
                     continue
                 if elapsed_s < 0:
@@ -440,9 +450,19 @@ class WorkflowStore:
                 pnl_pts = round(sign * (float(curr_price) - float(r["entry_price"])), 2)
                 mfe = max(float(r["mfe_pts"] or 0.0), pnl_pts)
                 mae = min(float(r["mae_pts"] or 0.0), pnl_pts)
-                ret5 = r["ret_5m"] if r["ret_5m"] is not None else (pnl_pts if elapsed_s >= 300 else None)
-                ret15 = r["ret_15m"] if r["ret_15m"] is not None else (pnl_pts if elapsed_s >= 900 else None)
-                ret30 = r["ret_30m"] if r["ret_30m"] is not None else (pnl_pts if elapsed_s >= 1800 else None)
+                # Bounded horizon sampling: avoid permanently storing a +12m sample as ret_5m
+                ret5 = r["ret_5m"] if r["ret_5m"] is not None else (pnl_pts if 300 <= elapsed_s <= 600 else None)
+                ret15 = r["ret_15m"] if r["ret_15m"] is not None else (pnl_pts if 900 <= elapsed_s <= 1260 else None)
+                ret30 = r["ret_30m"] if r["ret_30m"] is not None else (pnl_pts if 1800 <= elapsed_s <= 2280 else None)
+                if (
+                    ret5 == r["ret_5m"]
+                    and ret15 == r["ret_15m"]
+                    and ret30 == r["ret_30m"]
+                    and pnl_pts == r["ret_eod"]
+                    and mfe == float(r["mfe_pts"] or 0.0)
+                    and mae == float(r["mae_pts"] or 0.0)
+                ):
+                    continue
                 conn.execute(
                     """
                     UPDATE workflow_signal_outcomes
@@ -451,7 +471,9 @@ class WorkflowStore:
                     """,
                     (ret5, ret15, ret30, pnl_pts, mfe, mae, now, r["event_id"]),
                 )
-            conn.commit()
+                changed = True
+            if changed:
+                conn.commit()
 
     def load_signal_outcomes(self, symbol: Optional[str] = None, limit: int = 200) -> Dict[str, Any]:
         self.ensure_schema()

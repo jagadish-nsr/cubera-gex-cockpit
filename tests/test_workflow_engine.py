@@ -520,3 +520,259 @@ def test_day1_p0_hygiene_fixes_and_outcomes(tmp_path: Path):
     store.update_signal_outcomes("NIFTY", "2026-12-22", datetime(2026, 12, 22, 10, 16), 24470.0)
     out = store.load_signal_outcomes("NIFTY")
     assert out["summary"]["15m"]["n"] == 1 and out["summary"]["15m"]["avg_pts"] == 30.0
+
+
+def test_review2_signal_directions_ltp_guard_eod_outcomes_and_dd_zone(tmp_path: Path):
+    from datetime import date
+    from workflow.models import FlightPlan
+
+    # 1. Frozen-LTP blind spot: fresh depth heartbeat MUST NOT mask frozen LTP (>3x quiet-tape limit)
+    store = WorkflowStore(db_path=tmp_path / "wf_r2.db")
+    eng = IntradayWorkflowEngine(store=store)
+    snap_frozen = MarketSnapshot(
+        symbol=IndexSymbol.NIFTY,
+        timestamp=datetime(2026, 12, 22, 10, 10),
+        spot_price=24500.0,
+        futures_price=24510.0,
+        futures_feed_age_sec=120.0,   # frozen > max(3*20, 60) = 60s
+        futures_depth_age_sec=1.0,    # depth WS still heartbeating!
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+        profile=ProfileLevels(),
+        flow=FlowState(),
+    )
+    ev_frozen = eng.process_snapshot(snap_frozen)
+    assert any(e.dedupe_key == "futures_feed_stale" for e in ev_frozen)
+    assert eng.get_state(IndexSymbol.NIFTY).last_gate3_state == "HALTED"
+
+    # Recovery without a new closed 5m footprint bar MUST unstick last_gate3_state
+    snap_recovered = MarketSnapshot(
+        symbol=IndexSymbol.NIFTY,
+        timestamp=datetime(2026, 12, 22, 10, 11),
+        spot_price=24500.0,
+        futures_price=24512.0,
+        futures_feed_age_sec=1.5,
+        futures_depth_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+        profile=ProfileLevels(),
+        flow=FlowState(),
+    )
+    ev_rec = eng.process_snapshot(snap_recovered)
+    assert any(e.dedupe_key == "futures_feed_recovered" for e in ev_rec)
+    assert eng.get_state(IndexSymbol.NIFTY).last_gate3_state == "WATCHING"
+
+    # 2. Explicit evidence["direction"] on sweep_confirm_* (HIGH -> SHORT, LOW -> LONG) and bearish fp_trg_* (SHORT)
+    eng_dir = IntradayWorkflowEngine(store=store)
+    st_dir = eng_dir.get_state(IndexSymbol.NIFTY)
+    st_dir.session_date = date(2026, 12, 22)
+    st_dir.pre_market_completed = True
+    st_dir.flight_plans = [
+        FlightPlan(
+            plan_id="FP_SHORT_T",
+            direction="BEARISH",
+            trigger_level_name="PD_VAH",
+            trigger_price=24600.0,
+            required_confirmation="THE_STALL",
+            target_price=24500.0,
+            invalidation="Close above 24650",
+            status="VALIDATED",
+        )
+    ]
+    # Drive 6 consecutive 5m bars confirming HIGH sweep @ PD_VAH and LOW sweep @ PD_VAL; trigger THE_STALL on bar 1
+    confirmed_events = []
+    for i in range(6):
+        ts_b = datetime(2026, 12, 22, 10, 15 + 5 * i)
+        if i == 0:
+            fp_b = FootprintBar(
+                timestamp=ts_b, open=24595.0, high=24610.0, low=24585.0, close=24590.0,
+                total_volume=6000.0, bid_volume=4200.0, ask_volume=1800.0, bar_delta=-2400.0,
+                candle_poc=24600.0, top_ratio=20.0, stacked_sell_imbalances=4,
+                shrinking_asks_to_top=True, heavy_ask_at_high=True, is_closed=True,
+            )
+        else:
+            fp_b = FootprintBar(
+                timestamp=ts_b, open=24590.0, high=24595.0, low=24580.0, close=24588.0,
+                total_volume=3000.0, bid_volume=1500.0, ask_volume=1500.0, bar_delta=-100.0,
+                candle_poc=24588.0, is_closed=True,
+            )
+        ev_i = eng_dir.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY, timestamp=ts_b, spot_price=24588.0, futures_price=24590.0,
+            futures_feed_age_sec=1.0,
+            options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+            profile=ProfileLevels(pd_vah=24600.0, pd_val=24450.0),
+            flow=FlowState(relative_volume=1.5),
+            latest_footprint=fp_b,
+        ))
+        confirmed_events.extend(ev_i)
+
+    fp_trg_ev = [e for e in confirmed_events if e.dedupe_key == "fp_trg_FP_SHORT_T"]
+    assert fp_trg_ev and fp_trg_ev[0].evidence["direction"] == "SHORT"
+    sw_hi_ev = [e for e in confirmed_events if e.dedupe_key == "sweep_confirm_PD_VAH"]
+    assert sw_hi_ev and sw_hi_ev[0].evidence["direction"] == "SHORT"
+
+    # Verify LOW sweep -> LONG
+    eng_low = IntradayWorkflowEngine(store=store)
+    low_events = []
+    for i in range(6):
+        ts_b = datetime(2026, 12, 22, 11, 0 + 5 * i)
+        if i == 0:
+            fp_l = FootprintBar(
+                timestamp=ts_b, open=24455.0, high=24465.0, low=24440.0, close=24460.0,
+                total_volume=5000.0, bid_volume=1500.0, ask_volume=3500.0, bar_delta=2000.0,
+                candle_poc=24450.0, is_closed=True,
+            )
+        else:
+            fp_l = FootprintBar(
+                timestamp=ts_b, open=24460.0, high=24468.0, low=24455.0, close=24462.0,
+                total_volume=3000.0, bid_volume=1400.0, ask_volume=1600.0, bar_delta=100.0,
+                candle_poc=24462.0, is_closed=True,
+            )
+        low_events.extend(eng_low.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY, timestamp=ts_b, spot_price=24462.0, futures_price=24462.0,
+            futures_feed_age_sec=1.0,
+            options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+            profile=ProfileLevels(pd_vah=24600.0, pd_val=24450.0),
+            flow=FlowState(relative_volume=1.3),
+            latest_footprint=fp_l,
+        )))
+    sw_lo_ev = [e for e in low_events if e.dedupe_key == "sweep_confirm_PD_VAL"]
+    assert sw_lo_ev and sw_lo_ev[0].evidence["direction"] == "LONG"
+
+    # Verify stored outcomes recorded SHORT (not inverted LONG) for fp_trg & sweep_confirm_PD_VAH
+    recorded = {r["dedupe_key"]: r["direction"] for r in store.load_signal_outcomes("NIFTY")["outcomes"]}
+    assert recorded["fp_trg_FP_SHORT_T"] == "SHORT"
+    assert recorded["sweep_confirm_PD_VAH"] == "SHORT"
+    assert recorded["sweep_confirm_PD_VAL"] == "LONG"
+
+    # 3. EOD EXPIRED persistence for BOTH ARMED and VALIDATED flight plans + POST_MARKET freezes ret_eod
+    store_eod = WorkflowStore(db_path=tmp_path / "wf_eod.db")
+    eng_eod = IntradayWorkflowEngine(store=store_eod)
+    st_eod = eng_eod.get_state(IndexSymbol.NIFTY)
+    st_eod.session_date = date(2026, 12, 22)
+    st_eod.pre_market_completed = True
+    st_eod.flight_plans = [
+        FlightPlan("FP_ARM", "BULLISH", "PD_VAL", 24450.0, "THE_CATCH", 24600.0, "Close below 24400", status="ARMED"),
+        FlightPlan("FP_VAL", "BEARISH", "PD_VAH", 24600.0, "THE_STALL", 24450.0, "Close above 24650", status="VALIDATED"),
+    ]
+    store_eod.record_signal_entry(
+        event_id="eod_sig", symbol="NIFTY", session_date="2026-12-22",
+        signal_ts="2026-12-22T14:00:00", dedupe_key="catch_PD_VAL",
+        title="Test Long", direction="LONG", entry_price=24500.0,
+    )
+    # 15:35 IST = CLOSING_SESSION -> expires ARMED & VALIDATED in DB and updates ret_eod to +50
+    eng_eod.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 15, 35),
+        spot_price=24550.0, futures_price=24550.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    persisted_plans = {p.plan_id: p.status for p in store_eod.load_flight_plans(IndexSymbol.NIFTY, "2026-12-22")}
+    assert persisted_plans["FP_ARM"] == "EXPIRED"
+    assert persisted_plans["FP_VAL"] == "EXPIRED"
+    # 16:00 IST = POST_MARKET -> MUST NOT overwrite ret_eod (+50) with +200
+    eng_eod.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 16, 0),
+        spot_price=24700.0, futures_price=24700.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    eod_row = store_eod.load_signal_outcomes("NIFTY")["outcomes"][0]
+    assert eod_row["ret_eod"] == 50.0
+
+    # 4. update_signal_outcomes: cross-date rejected, late >600s leaves ret_5m=None, no-op skips UPDATE
+    store_out = WorkflowStore(db_path=tmp_path / "wf_out.db")
+    store_out.record_signal_entry(
+        event_id="sig_b", symbol="NIFTY", session_date="2026-12-22",
+        signal_ts="2026-12-22T10:00:00", dedupe_key="stall_PD_VAH",
+        title="Test Short", direction="SHORT", entry_price=24500.0,
+    )
+    # Cross-date ignored
+    store_out.update_signal_outcomes("NIFTY", "2026-12-22", datetime(2026, 12, 23, 10, 5), 24000.0)
+    r0 = store_out.load_signal_outcomes("NIFTY")["outcomes"][0]
+    assert r0["ret_5m"] is None and r0["ret_eod"] is None
+    # Late +12m (720s > 600s) MUST leave ret_5m=None while still updating ret_eod/mfe
+    store_out.update_signal_outcomes("NIFTY", "2026-12-22", datetime(2026, 12, 22, 10, 12), 24480.0)
+    r1 = store_out.load_signal_outcomes("NIFTY")["outcomes"][0]
+    assert r1["ret_5m"] is None and r1["ret_eod"] == 20.0
+    # Unchanged price/horizons skips WAL write (updated_at unchanged)
+    with store_out._conn() as conn:
+        ts_before = conn.execute("SELECT updated_ts FROM workflow_signal_outcomes WHERE event_id = 'sig_b'").fetchone()[0]
+    store_out.update_signal_outcomes("NIFTY", "2026-12-22", datetime(2026, 12, 22, 10, 13), 24480.0)
+    with store_out._conn() as conn:
+        ts_after = conn.execute("SELECT updated_ts FROM workflow_signal_outcomes WHERE event_id = 'sig_b'").fetchone()[0]
+    assert ts_after == ts_before
+
+    # 5. Put-Heavy x Charm Support (net_gex < 0, charm_net < 0) blocks DOWN breaks & allows UP breaks
+    eng_put = IntradayWorkflowEngine(store=store_out)
+    prev_up = _c("2026-12-22T09:40:00", 24595, 24615, 24590, 24610)
+    fp_up = FootprintBar(
+        timestamp=datetime(2026, 12, 22, 9, 45), open=24590, high=24630, low=24588, close=24620,
+        total_volume=6000, bid_volume=1500, ask_volume=4500, bar_delta=3000, candle_poc=24610, is_closed=True,
+    )
+    ev_up = eng_put.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 9, 45),
+        spot_price=24620.0, futures_price=24620.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, charm_net=-1e8, atm_iv=14.0),  # Put-Heavy + Charm Support
+        profile=ProfileLevels(pd_vah=24650.0, pd_val=24450.0, ib15_high=24600.0, ib15_low=24500.0),
+        flow=FlowState(vwap=24560.0, relative_volume=1.5),
+        latest_footprint=fp_up,
+        recent_5m_bars=[prev_up, _c("2026-12-22T09:45:00", 24590, 24630, 24588, 24620)],
+    ))
+    assert not any(e.dedupe_key in ("bo_blocked_charm_up", "bo_blocked_charm_dn") for e in ev_up)
+    assert any(e.dedupe_key == "ib15_bo_UP" for e in ev_up)
+
+    eng_put_dn = IntradayWorkflowEngine(store=store_out)
+    prev_dn = _c("2026-12-22T09:40:00", 24520, 24525, 24480, 24490)
+    fp_dn = FootprintBar(
+        timestamp=datetime(2026, 12, 22, 9, 45), open=24490, high=24492, low=24450, close=24460,
+        total_volume=6000, bid_volume=4500, ask_volume=1500, bar_delta=-3000, candle_poc=24470, is_closed=True,
+    )
+    ev_dn_blk = eng_put_dn.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 9, 45),
+        spot_price=24460.0, futures_price=24460.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, charm_net=-1e8, atm_iv=14.0),  # Put-Heavy + Charm Support blocks DOWN
+        profile=ProfileLevels(pd_vah=24650.0, pd_val=24450.0, ib15_high=24600.0, ib15_low=24500.0),
+        flow=FlowState(vwap=24520.0, relative_volume=1.5),
+        latest_footprint=fp_dn,
+        recent_5m_bars=[prev_dn, _c("2026-12-22T09:45:00", 24490, 24492, 24450, 24460)],
+    ))
+    assert any(e.dedupe_key == "bo_blocked_charm_dn" for e in ev_dn_blk)
+
+    # Call-Heavy + Charm Suppress (net_gex > 0, charm_net > 0) blocks UP breaks
+    eng_call_up = IntradayWorkflowEngine(store=store_out)
+    ev_up_blk = eng_call_up.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 9, 45),
+        spot_price=24620.0, futures_price=24620.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, charm_net=1e8, atm_iv=14.0),
+        profile=ProfileLevels(pd_vah=24650.0, pd_val=24450.0, ib15_high=24600.0, ib15_low=24500.0),
+        flow=FlowState(vwap=24560.0, relative_volume=1.5),
+        latest_footprint=fp_up,
+        recent_5m_bars=[prev_up, _c("2026-12-22T09:45:00", 24590, 24630, 24588, 24620)],
+    ))
+    assert any(e.dedupe_key == "bo_blocked_charm_up" for e in ev_up_blk)
+
+    # 6. dd_bridge_fill resets when jumping between zones or leaving DOUBLE_DISTRIBUTION
+    eng_dd = IntradayWorkflowEngine(store=store_out)
+    zones = [(24490.0, 24510.0), (24560.0, 24580.0)]
+    def _dd_bar(minute: int, close_px: float, day_type: str = "DOUBLE_DISTRIBUTION"):
+        ts_d = datetime(2026, 12, 22, 10, minute)
+        return eng_dd.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY, timestamp=ts_d, spot_price=close_px, futures_price=close_px,
+            futures_feed_age_sec=1.0,
+            options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+            profile=ProfileLevels(day_type=day_type, single_print_zones=zones),
+            flow=FlowState(),
+            latest_footprint=FootprintBar(
+                timestamp=ts_d, open=close_px, high=close_px + 5, low=close_px - 5, close=close_px,
+                total_volume=3000, bid_volume=1500, ask_volume=1500, bar_delta=0, candle_poc=close_px, is_closed=True,
+            ),
+        ))
+
+    ev_z1 = _dd_bar(20, 24500.0)  # Zone A -> bar 1
+    assert not any(e.dedupe_key == "dd_bridge_fill" for e in ev_z1)
+    ev_z2 = _dd_bar(25, 24570.0)  # Jumped to Zone B -> MUST reset to bar 1 (no alert!)
+    assert not any(e.dedupe_key == "dd_bridge_fill" for e in ev_z2)
+    assert eng_dd.get_state(IndexSymbol.NIFTY).bridge_fill_bars == 1
+    assert eng_dd.get_state(IndexSymbol.NIFTY).bridge_fill_zone == (24560.0, 24580.0)
+    ev_z2b = _dd_bar(30, 24572.0)  # Zone B bar 2 -> NOW alerts!
+    assert any(e.dedupe_key == "dd_bridge_fill" for e in ev_z2b)
+    _dd_bar(35, 24572.0, day_type="NORMAL")  # Left DD -> resets counters
+    assert eng_dd.get_state(IndexSymbol.NIFTY).bridge_fill_bars == 0
+    assert eng_dd.get_state(IndexSymbol.NIFTY).bridge_fill_zone is None

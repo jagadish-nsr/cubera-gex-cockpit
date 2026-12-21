@@ -81,6 +81,7 @@ class SymbolSessionState:
     trades_triggered_today: int = 0
     flip_side: Optional[str] = None  # "ABOVE" | "BELOW"
     bridge_fill_bars: int = 0
+    bridge_fill_zone: Optional[Tuple[float, float]] = None
     futures_was_stale: bool = False
     last_conflict_active: bool = False
     last_emitted_day_type: Optional[str] = None
@@ -520,6 +521,7 @@ class FlightPlanEngine:
                     title=f"Flight Plan {p.plan_id} -> TRIGGERED (Human Confirms)",
                     message=f"{p.trigger_level_name} confirmed via {state.last_gate3_state}. Target: {p.target_price}.",
                     dedupe_key=f"fp_trg_{p.plan_id}", cooldown_seconds=3600,
+                    evidence={"direction": "LONG" if is_bull else "SHORT", "entry_price": fut_px, "plan_id": p.plan_id},
                     flight_plan_ref=p.plan_id,
                 )
             if store is not None and p.status != prev_status:
@@ -847,21 +849,33 @@ class OrderFlowAndWallEngine:
 
         # Double-Distribution Single-Print Bridge Fill Alert (ONLY after 10:15 IB lock & DD day type!)
         if hhmm >= (10, 15) and snapshot.profile.day_type == "DOUBLE_DISTRIBUTION":
-            for lo_z, hi_z in snapshot.profile.single_print_zones:
-                if lo_z <= fp.close <= hi_z:
+            matched_zone = next(
+                ((lo_z, hi_z) for lo_z, hi_z in snapshot.profile.single_print_zones if lo_z <= fp.close <= hi_z),
+                None,
+            )
+            if matched_zone is not None:
+                if state.bridge_fill_zone == matched_zone:
                     state.bridge_fill_bars += 1
-                    if state.bridge_fill_bars >= 2:
-                        log.emit(
-                            timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                            severity=Severity.WARNING, category=Category.LEVEL,
-                            title="Double-Dist Single-Print Bridge Filling",
-                            message=f"Price spent {state.bridge_fill_bars} closed 5m bars inside bridge [{lo_z:.1f}-{hi_z:.1f}]. Conviction lost.",
-                            dedupe_key="dd_bridge_fill", cooldown_seconds=1800,
-                            kb_source="xA7lpZDprQs",
-                        )
-                    break
+                else:
+                    state.bridge_fill_zone = matched_zone
+                    state.bridge_fill_bars = 1
+                if state.bridge_fill_bars >= 2:
+                    lo_z, hi_z = matched_zone
+                    log.emit(
+                        timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                        severity=Severity.WARNING, category=Category.LEVEL,
+                        title="Double-Dist Single-Print Bridge Filling",
+                        message=f"Price spent {state.bridge_fill_bars} closed 5m bars inside bridge [{lo_z:.1f}-{hi_z:.1f}]. Conviction lost.",
+                        dedupe_key="dd_bridge_fill", cooldown_seconds=1800,
+                        evidence={"zone_low": lo_z, "zone_high": hi_z, "bars": state.bridge_fill_bars},
+                        kb_source="xA7lpZDprQs",
+                    )
             else:
+                state.bridge_fill_zone = None
                 state.bridge_fill_bars = 0
+        else:
+            state.bridge_fill_zone = None
+            state.bridge_fill_bars = 0
 
         # Liquidity Sweep 3-Check Evaluator (3Vxgq_wnH8E) — 6 x 5m = 30m reclaim hold
         self._update_sweeps(snapshot, state, fp, config, spec, phase, ts, log)
@@ -886,6 +900,7 @@ class OrderFlowAndWallEngine:
                 title="Zero-Gamma Flip Breakdown Momentum",
                 message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
                 dedupe_key="flip_momentum_down", cooldown_seconds=600,
+                evidence={"direction": "SHORT", "entry_price": fp.close, "flip": fl_fut},
                 kb_source="vT3javtAde8",
             )
 
@@ -896,6 +911,7 @@ class OrderFlowAndWallEngine:
             pat = self._classify_punch(p, fp)
             state.last_deep_trade_pattern = pat
             if pat:
+                punch_dir = "LONG" if pat.endswith("_BULL") else "SHORT"
                 log.emit(
                     timestamp=ts,
                     symbol=snapshot.symbol,
@@ -906,6 +922,7 @@ class OrderFlowAndWallEngine:
                     message=f"Confirmed on next closed 5m bar after {p.side} bubble in {p.zone} ({p.qty:,.0f}).",
                     dedupe_key=f"punch_{pat}",
                     cooldown_seconds=300,
+                    evidence={"direction": punch_dir, "entry_price": fp.close, "pattern": pat},
                     kb_source="GUVgptvqzsk",
                 )
 
@@ -972,7 +989,7 @@ class OrderFlowAndWallEngine:
                     ),
                     dedupe_key=f"catch_{lvl_name}",
                     cooldown_seconds=300,
-                    evidence={"level": lvl_name, "price": lvl_px, "bar_delta": fp.bar_delta, "bot_ratio": fp.bottom_ratio},
+                    evidence={"direction": "LONG", "entry_price": fp.close, "level": lvl_name, "price": lvl_px, "bar_delta": fp.bar_delta, "bot_ratio": fp.bottom_ratio},
                     kb_source="c93E8XrfQ4o",
                 )
             return
@@ -999,7 +1016,7 @@ class OrderFlowAndWallEngine:
                     ),
                     dedupe_key=f"stall_{lvl_name}",
                     cooldown_seconds=300,
-                    evidence={"level": lvl_name, "price": lvl_px, "bar_delta": fp.bar_delta, "top_ratio": fp.top_ratio},
+                    evidence={"direction": "SHORT", "entry_price": fp.close, "level": lvl_name, "price": lvl_px, "bar_delta": fp.bar_delta, "top_ratio": fp.top_ratio},
                     kb_source="VH1jUV33G2c",
                 )
             return
@@ -1053,12 +1070,14 @@ class OrderFlowAndWallEngine:
                 continue
             w.reclaimed_bars += 1
             if w.reclaimed_bars == config.sweep_reclaim_hold_bars:
+                sweep_dir = "LONG" if w.side == "LOW" else "SHORT"
                 log.emit(
                     timestamp=ts, symbol=snapshot.symbol, phase=phase,
                     severity=Severity.SIGNAL, category=Category.SETUP,
                     title=f"Liquidity Sweep 3/3 Confirmed @ {w.level_name}",
                     message=f"Location + Non-pulled + Reclaim held {w.reclaimed_bars}×5m (30 min).",
                     dedupe_key=f"sweep_confirm_{w.level_name}", cooldown_seconds=1800,
+                    evidence={"direction": sweep_dir, "entry_price": fp.close, "level": w.level_name, "sweep_side": w.side},
                     kb_source="3Vxgq_wnH8E",
                 )
             else:

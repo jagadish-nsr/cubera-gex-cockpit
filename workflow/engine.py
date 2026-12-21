@@ -227,13 +227,16 @@ class IntradayWorkflowEngine:
         self._regime.evaluate(snapshot, state, phase, self.config, spec, self.log)
 
         fut_limit = self.config.futures_stale_limit_for(snapshot.symbol)
-        # Two-tier freshness: prefer depth WS heartbeat if available, else trade print age vs quiet-tape limit
-        eff_age = (
-            snapshot.futures_depth_age_sec
-            if snapshot.futures_depth_age_sec is not None
-            else snapshot.futures_feed_age_sec
-        )
-        futures_healthy = snapshot.has_valid_futures and eff_age <= fut_limit
+        # Two-tier freshness: depth heartbeat must be fresh AND LTP must not be frozen (>3x quiet-tape limit)
+        ltp_hard_limit = max(3.0 * fut_limit, 60.0)
+        if snapshot.futures_depth_age_sec is not None:
+            depth_ok = snapshot.futures_depth_age_sec <= fut_limit
+            ltp_ok = snapshot.futures_feed_age_sec <= ltp_hard_limit
+            eff_age = max(snapshot.futures_depth_age_sec, snapshot.futures_feed_age_sec if not ltp_ok else 0.0)
+            futures_healthy = snapshot.has_valid_futures and depth_ok and ltp_ok
+        else:
+            eff_age = snapshot.futures_feed_age_sec
+            futures_healthy = snapshot.has_valid_futures and eff_age <= fut_limit
         if not futures_healthy and phase in (
             SessionPhase.OPEN_AND_IB,
             SessionPhase.ACTIVE_AUCTION,
@@ -252,8 +255,9 @@ class IntradayWorkflowEngine:
                     category=Category.HEALTH,
                     title="Futures Feed Missing/Stale — Order Flow & VWAP Halted",
                     message=(
-                        f"has_futures={snapshot.has_valid_futures}, age={eff_age:.1f}s "
-                        f"(limit {fut_limit:.1f}s). Spot is NOT substituted."
+                        f"has_futures={snapshot.has_valid_futures}, depth_age={snapshot.futures_depth_age_sec}, "
+                        f"ltp_age={snapshot.futures_feed_age_sec:.1f}s (limit {fut_limit:.1f}s / hard {ltp_hard_limit:.0f}s). "
+                        "Spot is NOT substituted."
                     ),
                     dedupe_key="futures_feed_stale",
                     cooldown_seconds=300,
@@ -261,6 +265,8 @@ class IntradayWorkflowEngine:
                 )
         elif futures_healthy and state.futures_was_stale:
             state.futures_was_stale = False
+            if state.last_gate3_state == "HALTED":
+                state.last_gate3_state = "WATCHING"
             self.log.emit(
                 timestamp=ist_ts,
                 symbol=snapshot.symbol,
@@ -319,7 +325,9 @@ class IntradayWorkflowEngine:
                     except Exception:
                         pass
             try:
-                self.store.update_signal_outcomes(snapshot.symbol.value, s_date, ist_ts, fut_px)
+                # Freeze ret_eod once POST_MARKET is reached (only update during active/closing session)
+                if phase != SessionPhase.POST_MARKET:
+                    self.store.update_signal_outcomes(snapshot.symbol.value, s_date, ist_ts, fut_px)
             except Exception:
                 pass
 
@@ -408,8 +416,13 @@ class IntradayWorkflowEngine:
             state.eod_magnets_logged = True
             prof = snapshot.profile
             for p in state.flight_plans:
-                if p.status == "ARMED":
+                if p.status in ("ARMED", "VALIDATED"):
                     p.status = "EXPIRED"
+                    if self.store is not None:
+                        try:
+                            self.store.upsert_flight_plan(snapshot.symbol, ist_ts.date().isoformat(), p)
+                        except Exception:
+                            pass
             self.log.emit(
                 timestamp=ist_ts,
                 symbol=snapshot.symbol,

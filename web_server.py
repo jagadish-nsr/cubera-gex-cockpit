@@ -12930,12 +12930,16 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
                 except Exception:
                     pass
 
-        if not any(t.name == "workflow_bg" and t.is_alive() for t in _wf_threading.enumerate()):
-            _wf_thread = _wf_threading.Thread(target=_workflow_bg_loop, name="workflow_bg", daemon=True)
-            _wf_thread.start()
-            log.info("Mounted Workflow Engine router at /api/workflow/* (bg tick 60s)")
-        else:
-            log.info("Mounted Workflow Engine router at /api/workflow/* (bg tick already active)")
+        @app.on_event("startup")
+        def _start_workflow_bg_once() -> None:
+            # Start ONLY inside uvicorn's active ASGI app startup (never in __main__ pre-import!)
+            if not getattr(app.state, "wf_bg_started", False):
+                app.state.wf_bg_started = True
+                _wf_thread = _wf_threading.Thread(target=_workflow_bg_loop, name="workflow_bg", daemon=True)
+                _wf_thread.start()
+                log.info("Started Workflow Engine background loop (60s) on active app instance")
+
+        log.info("Mounted Workflow Engine router at /api/workflow/*")
     except Exception as _wf_exc:
         log.warning("Workflow Engine router failed to mount: %s", _wf_exc)
 
