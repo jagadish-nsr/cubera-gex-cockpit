@@ -673,4 +673,14 @@
       if (st.pollTimer) { clearInterval(st.pollTimer); st.pollTimer = null; }
     },
   };
+
+  // Defensive bootstrap when page opens directly on #workflow
+  const _bootIfHash = () => {
+    const pane = document.getElementById("tab-workflow");
+    if ((window.location.hash === "#workflow" || window.location.hash === "#workflow-engine" || (pane && pane.classList.contains("active"))) && !st.active) {
+      window.WorkflowTab.activate();
+    }
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", _bootIfHash);
+  else setTimeout(_bootIfHash, 0);
 })();

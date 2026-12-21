@@ -15289,6 +15289,8 @@
         "commentary": "tab-commentary",
         "admin": "tab-admin",
         "admin-data": "tab-admin",
+        "workflow": "tab-workflow",
+        "workflow-engine": "tab-workflow",
       };
       const initialTab = tabMap[hash] || (document.getElementById(`tab-${hash}`) ? `tab-${hash}` : null);
       if (initialTab) {
