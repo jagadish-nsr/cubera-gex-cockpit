@@ -12902,6 +12902,18 @@ async def lite_app():
     return FileResponse(lite_file)
 
 
+@app.get("/workflow/guide")
+async def workflow_guide_page():
+    """Serve the standalone plain-English Workflow Engine Operator Guide."""
+    guide_file = STATIC_DIR / "workflow_guide.html"
+    if not guide_file.exists():
+        return JSONResponse(
+            status_code=404,
+            content={"error": "workflow_guide.html not found."},
+        )
+    return FileResponse(guide_file)
+
+
 # --------------------------------------------------------------------------
 # Workflow Engine Router (isolated decision-support tab, /api/workflow/*)
 # --------------------------------------------------------------------------

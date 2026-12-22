@@ -748,7 +748,18 @@
       };
     } else if (st.subview === "auction") mount.innerHTML = renderAuction(st.data);
     else if (st.subview === "orderflow") mount.innerHTML = renderOrderFlow(st.data);
-    else {
+    else if (st.subview === "guide") {
+      mount.innerHTML = `<div class="wf-card" style="padding:10px">
+        <div class="wf-topbar" style="margin-bottom:8px">
+          <div>
+            <div class="wf-title" style="margin:0">Complete Operator Guide</div>
+            <div class="wf-sub">Embedded standalone guide — searchable jargon dictionary, cards, daily routine &amp; checklist</div>
+          </div>
+          <a class="wf-btn active" href="/workflow/guide" target="_blank" rel="noopener">Open Full Page ↗</a>
+        </div>
+        <iframe class="wf-guide-frame" src="/workflow/guide?embed=1" title="Workflow Engine Operator Guide" loading="lazy"></iframe>
+      </div>`;
+    } else {
       mount.innerHTML = renderRisk(st.data);
       const tt = document.getElementById("wf-tr-toggle");
       const tf = document.getElementById("wf-tr-form");
@@ -870,7 +881,8 @@
               <button class="wf-mode-btn ${isSimple ? "active" : ""}" data-mode="simple">Simple</button>
               <button class="wf-mode-btn ${!isSimple ? "active" : ""}" data-mode="pro">Pro</button>
             </div>
-            <button id="wf-guide-btn" class="wf-btn" title="Open plain-English glossary & checklist">? Guide</button>
+            <button id="wf-guide-btn" class="wf-btn" title="Open quick plain-English glossary drawer">? Quick Guide</button>
+            <a class="wf-btn" href="/workflow/guide" target="_blank" rel="noopener" title="Open full standalone Operator Guide webpage">Full Guide ↗</a>
             <button id="wf-refresh-btn" class="wf-btn">Refresh</button>
           </div>
         </div>
@@ -894,6 +906,7 @@
               ["auction", isSimple ? "Key Price Levels" : "Auction & Levels"],
               ["orderflow", isSimple ? "Buyers vs Sellers" : "Order Flow & 3 Judges"],
               ["risk", isSimple ? "Trades, Sizing & Results" : "Exit Monitor & Risk"],
+              ["guide", "Guide & Glossary"],
             ].map(([id, lbl]) => `<button class="wf-btn wf-sub-btn ${st.subview === id ? "active" : ""}" data-sub="${id}">${esc(lbl)}</button>`).join("")}
           </div>
           <div id="wf-subview"></div>

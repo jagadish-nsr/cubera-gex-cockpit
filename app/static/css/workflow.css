@@ -402,3 +402,10 @@
 .wf-gloss-term { font-weight: 700; color: var(--ink); }
 .wf-gloss-plain { color: var(--spark); font-weight: 600; }
 .wf-gloss-note { font-size: 11.5px; color: var(--ink-mute); margin-top: 2px; }
+.wf-guide-frame {
+  width: 100%;
+  height: 760px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface-1);
+}
