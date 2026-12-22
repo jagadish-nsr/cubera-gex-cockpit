@@ -12902,6 +12902,14 @@ async def lite_app():
     return FileResponse(lite_file)
 
 
+@app.get("/workflow")
+@app.get("/workflow/")
+async def workflow_redirect():
+    """Redirect bare /workflow URLs to the cockpit Workflow Engine hash tab."""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url="/#workflow")
+
+
 @app.get("/workflow/guide")
 async def workflow_guide_page():
     """Serve the standalone plain-English Workflow Engine Operator Guide."""

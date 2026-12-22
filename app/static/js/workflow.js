@@ -856,6 +856,7 @@
   function render() {
     const root = document.getElementById("wf-root");
     if (!root || !st.data) return;
+    try {
     const d = st.data;
     const futCls = isFutStale(d) ? "err" : "ok";
     const depthCls = d.depth_tier === "20L_MBP" ? "info" : "warn";
@@ -969,6 +970,10 @@
 
     renderSubview();
     renderNotifications();
+    } catch (err) {
+      root.innerHTML = `<div class="wf-card wf-badge err" style="white-space:normal">Workflow UI render error: ${esc(err && err.message ? err.message : String(err))}</div>`;
+      console.error("[WorkflowTab] render error:", err);
+    }
   }
 
   function _syncSymbolFromSidebar() {
@@ -982,6 +987,10 @@
       st.active = true;
       _syncSymbolFromSidebar();
       st.sizing = null;
+      const root = document.getElementById("wf-root");
+      if (root && !st.data) {
+        root.innerHTML = `<div class="wf-card wf-sub">Loading Workflow Engine (${esc(st.symbol)})…</div>`;
+      }
       loadAll();
       connectSSE();
       if (!st.pollTimer) st.pollTimer = setInterval(() => { if (st.active) loadAll(true); }, 15000);
@@ -1011,10 +1020,12 @@
   // Defensive bootstrap when page opens directly on #workflow
   const _bootIfHash = () => {
     const pane = document.getElementById("tab-workflow");
-    if ((window.location.hash === "#workflow" || window.location.hash === "#workflow-engine" || (pane && pane.classList.contains("active"))) && !st.active) {
+    const h = window.location.hash || "";
+    if ((h === "#workflow" || h === "#workflow-engine" || h === "#tab-workflow" || (pane && pane.classList.contains("active"))) && !st.active) {
       window.WorkflowTab.activate();
     }
   };
+  window.addEventListener("hashchange", _bootIfHash);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", _bootIfHash);
   else setTimeout(_bootIfHash, 0);
 })();
