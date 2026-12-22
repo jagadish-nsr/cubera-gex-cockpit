@@ -217,17 +217,16 @@ class RegimeMonitor:
             state.scorecard_label = "DEGRADED"
             state.charm_quadrant = "DEGRADED"
             state.vanna_quadrant = "DEGRADED"
-            # Edge-triggered & market-hours only (never spam 00:00-09:00 or post-close!)
-            if (
-                phase in (
-                    SessionPhase.PRE_OPEN_AUCTION,
-                    SessionPhase.OPEN_AND_IB,
-                    SessionPhase.ACTIVE_AUCTION,
-                    SessionPhase.AFTERNOON_CHARM_AND_CLOSE,
-                    SessionPhase.CLOSING_SESSION,
-                )
-                and not state.options_was_stale
-            ):
+            # Edge-triggered & market-hours only (skip post-15:30 expiry CLOSING_SESSION & off-hours!)
+            active_opt_phases = (
+                SessionPhase.PRE_OPEN_AUCTION,
+                SessionPhase.OPEN_AND_IB,
+                SessionPhase.ACTIVE_AUCTION,
+                SessionPhase.AFTERNOON_CHARM_AND_CLOSE,
+            )
+            if not opts.is_expiry_day:
+                active_opt_phases = active_opt_phases + (SessionPhase.CLOSING_SESSION,)
+            if phase in active_opt_phases and not state.options_was_stale:
                 state.options_was_stale = True
                 log.emit(
                     timestamp=ts,
@@ -245,7 +244,19 @@ class RegimeMonitor:
                     kb_source="gtDzB3R_un8",
                 )
             return
-        state.options_was_stale = False
+        if state.options_was_stale:
+            state.options_was_stale = False
+            log.emit(
+                timestamp=ts,
+                symbol=snapshot.symbol,
+                phase=phase,
+                severity=Severity.INFO,
+                category=Category.HEALTH,
+                title="Options Context Recovered",
+                message=f"Options age={opts.age_seconds:.0f}s (≤ TTL {config.options_stale_limit_sec:.0f}s).",
+                dedupe_key="options_feed_recovered",
+                cooldown_seconds=0,
+            )
 
         score, label = self.compute_scorecard(snapshot, spec)
         state.scorecard_score = score
@@ -295,15 +306,14 @@ class RegimeMonitor:
                     kb_source="bPtuMpO7rDU",
                 )
 
-        # Gamma x Charm quadrant (under short_call_short_put, portfolio_charm < 0 implies
-        # dealer delta drops with time -> buy-to-rehedge = supportive flow; > 0 -> suppressive).
+        # Gamma x Charm quadrant (under short_call_short_put; hedging unmeasured & OI lags).
         g_lbl = "Call-Heavy" if opts.net_gex >= 0 else "Put-Heavy"
         if opts.charm_net is None or opts.charm_net == 0:
             c_lbl = "Charm Neutral"
         elif opts.charm_net < 0:
-            c_lbl = "Charm Support (buy-drift)"
+            c_lbl = "Charm Support (buy-drift; unmeasured)"
         else:
-            c_lbl = "Charm Suppress (sell-drag)"
+            c_lbl = "Charm Suppress (sell-drag; unmeasured)"
         state.charm_quadrant = f"{g_lbl} × {c_lbl}"
 
         # Vanna x IV 4 scenarios
@@ -573,17 +583,20 @@ class IBAndDayTypeMonitor:
             ratio = (ib15_w / ref) if ref > 0 else 0.0
             if ratio >= config.ib_fuel_warn_ratio:
                 state.ib15_fuel_logged = True
-                # Distinguish open-drive trend expansion (O≈H or O≈L + aligned CVD) from fade exhaustion
+                # Distinguish open-drive trend expansion ONLY during IB window with verified 09:15 bar & real CVD
                 drive_mode = "NEUTRAL"
                 bars = snapshot.recent_5m_bars
                 cvd = snapshot.flow.cvd_current
-                if bars and ib15_w > 0:
-                    day_open = bars[0].open
-                    open_pos = (day_open - prof.ib15_low) / ib15_w
-                    if open_pos >= 0.85 and (cvd is not None and cvd < 0):
-                        drive_mode = "OPEN_DRIVE_DOWN"
-                    elif open_pos <= 0.15 and (cvd is not None and cvd > 0):
-                        drive_mode = "OPEN_DRIVE_UP"
+                if bars and ib15_w > 0 and hhmm <= (10, 15) and cvd is not None:
+                    b0_ts = to_ist_naive(bars[0].timestamp)
+                    if (b0_ts.hour, b0_ts.minute) in ((9, 15), (9, 16), (9, 17), (9, 18), (9, 19), (9, 20)):
+                        day_open = bars[0].open
+                        open_pos = (day_open - prof.ib15_low) / ib15_w
+                        if 0.0 <= open_pos <= 1.0:
+                            if open_pos >= 0.85 and cvd < 0:
+                                drive_mode = "OPEN_DRIVE_DOWN"
+                            elif open_pos <= 0.15 and cvd > 0:
+                                drive_mode = "OPEN_DRIVE_UP"
                 is_drive = drive_mode != "NEUTRAL"
                 title = (
                     f"IB15 Wide ({ratio:.0%} of {ref_src}) — {drive_mode.replace('_', ' ')} Risk"
@@ -1237,6 +1250,14 @@ class TradeExitMonitor:
         opts = snapshot.options
         s_date = ts.date().isoformat()
 
+        verdict_rank = {
+            "HOLD": 0,
+            "SMOKE_BREAK_HOLD": 1,
+            "OPT_HEADWIND_CAUTION": 2,
+            "LOUD_ROOM_EXIT": 3,
+        }
+        agg_verdict = "HOLD"
+
         for trade in state.active_trades.values():
             is_long = trade.side.upper() == "LONG"
             aligned_delta = (fp.bar_delta > 0) if is_long else (fp.bar_delta < 0)
@@ -1317,11 +1338,15 @@ class TradeExitMonitor:
                     trade.last_exit_verdict = "HOLD"
                     state.last_exit_verdict = "HOLD"
 
+            if verdict_rank.get(trade.last_exit_verdict, 0) >= verdict_rank.get(agg_verdict, 0):
+                agg_verdict = trade.last_exit_verdict
             if store is not None:
                 try:
                     store.upsert_trade(trade, s_date, status="OPEN")
                 except Exception:
                     pass
+        if state.active_trades:
+            state.last_exit_verdict = agg_verdict
 
 
 class MonteCarloMonitor:

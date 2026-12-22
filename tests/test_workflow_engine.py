@@ -796,8 +796,8 @@ def test_stage5a_0dte_gex_offhours_options_stale_recovered_pair_and_open_drive(t
     ]
     gk = _compute_signed_bs_greeks(rows, spot, lot, now_ist)
     assert gk["gex_0dte"] is not None
-    # Hand-verify exact gex.core scaling: (call_oi - put_oi) * gamma * spot^2 * 0.01 * lot_size
-    t_yrs = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - now_ist).total_seconds() / (365.0 * 86400.0)
+    # Hand-verify exact gex.core scaling with 365.25 day count (matching gex.levels)
+    t_yrs = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - now_ist).total_seconds() / (365.25 * 86400.0)
     g = float(bs_gamma(spot, 25500.0, t_yrs, 0.15, r=0.068, q=0.0))
     expected_0dte = round((2000 - 1000) * g * (spot * spot * 0.01 * lot), 2)
     assert abs(gk["gex_0dte"] - expected_0dte) < 0.1
@@ -857,3 +857,120 @@ def test_stage5a_0dte_gex_offhours_options_stale_recovered_pair_and_open_drive(t
     ib_ev = [e for e in ev_od if e.dedupe_key == "ib15_wide_fuel"]
     assert ib_ev and ib_ev[0].evidence["drive_mode"] == "OPEN_DRIVE_DOWN"
     assert "OPEN DRIVE DOWN" in ib_ev[0].title
+
+
+def test_audit_critical_high_fixes(tmp_path: Path):
+    from datetime import timedelta, timezone
+    from workflow.adapter import _compute_signed_bs_greeks
+    from workflow.tpo30_and_ib import _is_final_period_ist, TPO30Summary, merge_tpo_into_profile
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+
+    # 1. Post-15:30 expiry-day: NO 60s blowup -> gex_0dte is None, ex-0DTE still computed cleanly
+    after_close = datetime(2026, 12, 22, 15, 35, tzinfo=ist)
+    rows_exp = [
+        {"strike": 25500.0, "type": "C", "oi": 5000, "iv": float("nan"), "implied_volatility": 15.0, "expiry": "2026-12-22"},
+        {"strike": 25500.0, "type": "C", "oi": 2000, "iv": 16.0, "expiry": "2026-12-29"},
+        {"strike": 25500.0, "type": "P", "oi": 1000, "iv": 16.0, "expiry": "2026-12-29"},
+    ]
+    gk_post = _compute_signed_bs_greeks(rows_exp, 25500.0, 65, after_close)
+    assert gk_post["gex_0dte"] is None
+    assert gk_post["gex_ex_0dte"] is not None and gk_post["gex_ex_0dte"] > 0
+
+    # 2. _is_final_period_ist keeps 14:45-14:59 eligible, excludes 15:00-15:30
+    assert _is_final_period_ist(datetime(2026, 12, 22, 14, 45)) is False
+    assert _is_final_period_ist(datetime(2026, 12, 22, 14, 59)) is False
+    assert _is_final_period_ist(datetime(2026, 12, 22, 15, 0)) is True
+    assert _is_final_period_ist(datetime(2026, 12, 22, 15, 25)) is True
+
+    # 3. merge_tpo_into_profile preserves two_period_accept_above/below
+    prof = merge_tpo_into_profile(
+        ProfileLevels(),
+        TPO30Summary(
+            poc=None, vah=None, val=None, ib15_high=None, ib15_low=None,
+            ib60_high=None, ib60_low=None, single_print_zones=[],
+            poor_highs=[], poor_lows=[], has_tail_high=False, has_tail_low=False,
+            day_type="NORMAL", period_count=4, two_period_accept_above=True, two_period_accept_below=False,
+        ),
+    )
+    assert prof.two_period_accept_above is True and prof.two_period_accept_below is False
+
+    # 4. ib15_wide_fuel rejects late bars[0] or missing cvd_current=None
+    store = WorkflowStore(db_path=tmp_path / "wf_aud.db")
+    eng_late = IntradayWorkflowEngine(store=store)
+    ev_late = eng_late.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 22, 11, 0),
+        spot_price=63400.0, futures_price=63400.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+        profile=ProfileLevels(ib15_high=64070.0, ib15_low=63400.0),
+        flow=FlowState(cvd_current=-15000.0),
+        recent_5m_bars=[_c("2026-12-22T10:00:00", 64065.0, 64070.0, 63700.0, 63750.0)],
+        empirical_median_range_pts=755.0,
+    ))
+    assert [e for e in ev_late if e.dedupe_key == "ib15_wide_fuel"][0].evidence["drive_mode"] == "NEUTRAL"
+
+    eng_nocvd = IntradayWorkflowEngine(store=store)
+    ev_nocvd = eng_nocvd.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 22, 9, 35),
+        spot_price=63400.0, futures_price=63400.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+        profile=ProfileLevels(ib15_high=64070.0, ib15_low=63400.0),
+        flow=FlowState(cvd_current=None),
+        recent_5m_bars=[_c("2026-12-22T09:15:00", 64065.0, 64070.0, 63700.0, 63750.0)],
+        empirical_median_range_pts=755.0,
+    ))
+    assert [e for e in ev_nocvd if e.dedupe_key == "ib15_wide_fuel"][0].evidence["drive_mode"] == "NEUTRAL"
+
+    # 5. Multi-trade highest-severity exit verdict preserved & entry_time reloaded from store
+    t1_entry = datetime(2026, 12, 22, 10, 0)
+    t1 = ActiveTrade("T1", IndexSymbol.NIFTY, "LONG", 25500.0, 25450.0, lots=1, entry_time=t1_entry, bars_stalled_with_heavy_flow=1, best_favorable_price=25520.0)
+    t2 = ActiveTrade("T2", IndexSymbol.NIFTY, "SHORT", 25500.0, 25550.0, lots=1, entry_time=t1_entry)
+    store.upsert_trade(t1, "2026-12-22", status="OPEN")
+    reloaded = store.load_open_trades(IndexSymbol.NIFTY)[0]
+    assert reloaded.entry_time == t1_entry
+
+    eng_ex = IntradayWorkflowEngine(store=store)
+    eng_ex.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 10, 20),
+        spot_price=25510.0, futures_price=25510.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0), profile=ProfileLevels(),
+        flow=FlowState(relative_volume=1.5),
+        latest_footprint=FootprintBar(
+            timestamp=datetime(2026, 12, 22, 10, 20), open=25505.0, high=25515.0, low=25500.0, close=25510.0,
+            total_volume=5000.0, bid_volume=1500.0, ask_volume=3500.0, bar_delta=2000.0, candle_poc=25510.0, is_closed=True,
+        ),
+        active_trades=[t1, t2],
+    ))
+    assert eng_ex.get_state(IndexSymbol.NIFTY).last_exit_verdict == "LOUD_ROOM_EXIT"
+
+    # 6. options_feed_stale silenced on expiry CLOSING_SESSION & emits options_feed_recovered on recovery
+    eng_opt = IntradayWorkflowEngine(store=store)
+    ev_close_exp = eng_opt.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 15, 33),
+        spot_price=25500.0, futures_price=25500.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=None, is_expiry_day=True, is_stale=True, age_seconds=400.0),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert not any(e.dedupe_key == "options_feed_stale" for e in ev_close_exp)
+    ev_o_bad = eng_opt.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 23, 10, 0),
+        spot_price=25500.0, futures_price=25500.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=None, is_stale=True, age_seconds=400.0),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    ev_o_ok = eng_opt.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 23, 10, 1),
+        spot_price=25500.0, futures_price=25500.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=14.0, is_stale=False, age_seconds=10.0),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert any(e.dedupe_key == "options_feed_stale" for e in ev_o_bad)
+    assert any(e.dedupe_key == "options_feed_recovered" for e in ev_o_ok)
+
+    # 7. SyntheticWallTracker.prune_symbol removes far price levels
+    tr = SyntheticWallTracker()
+    tr.evaluate_depth_level(symbol=IndexSymbol.NIFTY, price=25500.0, side="BID", visible_qty=1000.0, traded_qty_at_price=0.0, ticks_away=1)
+    tr.evaluate_depth_level(symbol=IndexSymbol.NIFTY, price=24000.0, side="BID", visible_qty=1000.0, traded_qty_at_price=0.0, ticks_away=100)
+    tr.prune_symbol(IndexSymbol.NIFTY, 25500.0, 500.0)
+    assert (IndexSymbol.NIFTY, "BID", 25500.0) in tr._prev_depth
+    assert (IndexSymbol.NIFTY, "BID", 24000.0) not in tr._prev_depth

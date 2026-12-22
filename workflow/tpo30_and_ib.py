@@ -50,9 +50,9 @@ def _period_index_ist(ts: datetime) -> int:
 
 
 def _is_final_period_ist(ts: datetime) -> bool:
-    """True for the final 15:00-15:30 IST cash bracket (bracket index >= 11)."""
-    pidx = _period_index_ist(ts)
-    return pidx >= 11
+    """True for the final 15:00-15:30 IST cash window (excludes 14:45-15:00 prints!)."""
+    ist = to_ist_naive(ts)
+    return (ist.hour, ist.minute) >= (15, 0)
 
 
 def bucket_to_30m_bars(bars: Sequence[Candle]) -> List[Candle]:
@@ -296,11 +296,15 @@ def classify_day_type(
         return "DOUBLE_DISTRIBUTION"
 
     if len(tpo_bars) >= 4:
-        post_ib = tpo_bars[2:]
-        if ext_up and all(post_ib[i].low >= post_ib[i - 1].low for i in range(1, len(post_ib))) and ib_ratio < 0.45:
-            return "TREND"
-        if ext_dn and all(post_ib[i].high <= post_ib[i - 1].high for i in range(1, len(post_ib))) and ib_ratio < 0.45:
-            return "TREND"
+        post_ib = [
+            b for b in tpo_bars
+            if (to_ist_naive(b.timestamp).hour, to_ist_naive(b.timestamp).minute) >= (10, 15)
+        ]
+        if len(post_ib) >= 2:
+            if ext_up and all(post_ib[i].low >= post_ib[i - 1].low for i in range(1, len(post_ib))) and ib_ratio < 0.45:
+                return "TREND"
+            if ext_dn and all(post_ib[i].high <= post_ib[i - 1].high for i in range(1, len(post_ib))) and ib_ratio < 0.45:
+                return "TREND"
 
     return "NORMAL_VARIATION"
 
@@ -335,4 +339,6 @@ def merge_tpo_into_profile(profile: ProfileLevels, summary: TPO30Summary) -> Pro
         ib60_low=summary.ib60_low if summary.ib60_low is not None else profile.ib60_low,
         archetype_poc=profile.archetype_poc,
         session_mode=profile.session_mode,
+        two_period_accept_above=summary.two_period_accept_above,
+        two_period_accept_below=summary.two_period_accept_below,
     )

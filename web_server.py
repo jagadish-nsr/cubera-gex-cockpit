@@ -12921,27 +12921,41 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
             _wf_ist = _wf_tz(_wf_td(hours=5, minutes=30))
             _wf_was_open = False
             _wf_final_done_date = None
+            _wf_last_warn = 0.0
+            _wf_boot_checked = False
             while True:
                 _wf_time.sleep(60)
                 try:
+                    _now_ist = _wf_dt.now(_wf_ist)
                     _is_open = bool(config.is_spot_ingest_open())
-                    _today = _wf_dt.now(_wf_ist).date()
+                    _today = _now_ist.date()
                     if not _is_open:
-                        # Run exactly ONE final tick after 15:40 close so POST_MARKET finalizes cleanly
-                        if _wf_was_open and _wf_final_done_date != _today:
+                        # Handle both normal 15:40 close AND post-15:40 restart EOD catch-up on trading days
+                        _past_close_today = (
+                            not _wf_boot_checked
+                            and _now_ist.weekday() < 5
+                            and (_now_ist.hour * 60 + _now_ist.minute) >= getattr(config, "FNO_CLOSE_MIN", 15 * 60 + 40)
+                        )
+                        _wf_boot_checked = True
+                        if (_wf_was_open or _past_close_today) and _wf_final_done_date != _today:
                             _wf_was_open = False
                             _wf_final_done_date = _today
                         else:
                             continue
                     else:
+                        _wf_boot_checked = True
                         _wf_was_open = True
                     for _sym in config.INDICES.keys():
                         try:
                             _wf_adapter.refresh_symbol(_sym)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                        except Exception as _sym_exc:
+                            if _wf_time.time() - _wf_last_warn >= 300.0:
+                                _wf_last_warn = _wf_time.time()
+                                log.warning("Workflow refresh failed for %s: %s", _sym, _sym_exc)
+                except Exception as _loop_exc:
+                    if _wf_time.time() - _wf_last_warn >= 300.0:
+                        _wf_last_warn = _wf_time.time()
+                        log.warning("Workflow bg loop error: %s", _loop_exc)
 
         @app.on_event("startup")
         def _start_workflow_bg_once() -> None:

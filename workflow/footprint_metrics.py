@@ -224,7 +224,7 @@ def compute_flow_state_from_bars(
         vwap_lower_1sd=vw["vwap_lower_1sd"],
         vwap_upper_2sd=vw["vwap_upper_2sd"],
         vwap_lower_2sd=vw["vwap_lower_2sd"],
-        cvd_current=float(cvd_series[-1]) if cvd_series else 0.0,
+        cvd_current=float(cvd_series[-1]) if cvd_series else None,
         cvd_swing_trend=swing_trend_pair(cvd_series),
         price_swing_trend=swing_trend_pair(closes),
         futures_oi_change=futures_oi_change,

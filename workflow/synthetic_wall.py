@@ -29,6 +29,17 @@ class SyntheticWallTracker:
         self.thin_slice_threshold = int(thin_slice_threshold)
         self._prev_depth: Dict[Tuple[IndexSymbol, str, float], float] = {}
 
+    def reset_symbol(self, symbol: IndexSymbol) -> None:
+        """Clear cached depth levels for ``symbol`` (e.g. on session rollover)."""
+        self._prev_depth = {k: v for k, v in self._prev_depth.items() if k[0] != symbol}
+
+    def prune_symbol(self, symbol: IndexSymbol, ref_price: float, max_dist: float) -> None:
+        """Drop stale price levels far from ``ref_price`` to bound memory."""
+        self._prev_depth = {
+            k: v for k, v in self._prev_depth.items()
+            if k[0] != symbol or abs(k[2] - ref_price) <= max_dist
+        }
+
     def evaluate_depth_level(
         self,
         *,

@@ -25,6 +25,8 @@
     es: null,
     sseStatus: "SSE Live",
     reqSeq: 0,
+    sizingSeq: 0,
+    postErr: null,
     seenSeqs: new Set(),
     pollTimer: null,
     sizing: null,
@@ -38,10 +40,23 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
-  const fmt = (n, d = 1) =>
-    n === null || n === undefined || Number.isNaN(Number(n))
-      ? "—"
-      : Number(n).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const fmt = (n, d = 1) => {
+    if (n === null || n === undefined || n === "") return "—";
+    const num = Number(n);
+    return Number.isFinite(num)
+      ? num.toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d })
+      : "—";
+  };
+
+  const isFutStale = (d) => {
+    if (!d || !d.has_valid_futures) return true;
+    const lim = Number(d.futures_stale_limit_sec) || (d.symbol === "SENSEX" ? 60 : 20);
+    const hard = Math.max(3 * lim, 60);
+    if (d.futures_depth_age_sec !== null && d.futures_depth_age_sec !== undefined) {
+      return Number(d.futures_depth_age_sec) > lim || Number(d.futures_feed_age_sec || 0) > hard;
+    }
+    return Number(d.futures_feed_age_sec || 0) > lim;
+  };
 
   const sevCls = (s) => {
     if (s === "CRITICAL") return "err";
@@ -63,6 +78,10 @@
           const idKey = item.event_id || `${item.seq}:${item.dedupe_key}`;
           if (st.seenSeqs.has(idKey)) return;
           st.seenSeqs.add(idKey);
+          if (st.seenSeqs.size > 500) {
+            const first = st.seenSeqs.values().next().value;
+            st.seenSeqs.delete(first);
+          }
           st.notifications.unshift(item);
           if (st.notifications.length > 200) st.notifications.length = 200;
           renderNotifications();
@@ -126,16 +145,23 @@
   }
 
   async function computeSizing() {
-    if (!st.data) return;
-    const entry = Number(st.data.futures_price || st.data.spot_price || 0);
-    if (!entry || entry <= 0) {
+    if (!st.data || !st.data.has_valid_futures) {
+      st.sizing = null;
+      st.postErr = !st.data || !st.data.has_valid_futures ? "Futures price unavailable — Spot is NOT substituted for sizing." : null;
+      renderSubview();
+      return;
+    }
+    const entry = Number(st.data.futures_price);
+    if (!Number.isFinite(entry) || entry <= 0) {
       st.sizing = null;
       renderSubview();
       return;
     }
+    const sSeq = ++st.sizingSeq;
+    const reqSym = st.symbol;
     const stop = Math.max(1, entry - Number(st.calc.stopPts || 20));
     const q = new URLSearchParams({
-      symbol: st.symbol,
+      symbol: reqSym,
       entry: String(entry),
       stop: String(stop),
       instrument: st.calc.instrument,
@@ -143,16 +169,20 @@
       max_dd: String(st.calc.maxDd),
     });
     const r = await fetch(`/api/workflow/sizing?${q.toString()}`);
+    if (sSeq !== st.sizingSeq || reqSym !== st.symbol) return;
     if (r.ok) {
+      st.postErr = null;
       st.sizing = await r.json();
-      renderSubview();
+    } else {
+      st.postErr = `Sizing error (HTTP ${r.status})`;
     }
+    renderSubview();
   }
 
   function renderGates(d) {
     const g = d.gates || {};
     const optStale = d.options && d.options.is_stale;
-    const futBad = !d.has_valid_futures || (d.futures_feed_age_sec !== null && d.futures_feed_age_sec > 5);
+    const futBad = isFutStale(d);
     const mapCls = futBad ? "err" : g.map && g.map.startsWith("AT_") ? "ok" : "";
     const wxCls = optStale
       ? "warn"
@@ -527,7 +557,7 @@
         const lvl = document.getElementById("wf-fp-lvl").value.trim();
         if (!lvl || !(px > 0)) return;
         const tgtRaw = document.getElementById("wf-fp-tgt").value;
-        await fetch("/api/workflow/flight-plans", {
+        const r = await fetch("/api/workflow/flight-plans", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             symbol: st.symbol,
@@ -538,6 +568,8 @@
             required_confirmation: document.getElementById("wf-fp-conf").value.trim() || "5m close",
           }),
         });
+        if (!r.ok) { st.postErr = `Save plan failed (HTTP ${r.status})`; render(); return; }
+        st.postErr = null;
         loadAll();
       };
     } else if (st.subview === "auction") mount.innerHTML = renderAuction(st.data);
@@ -553,7 +585,7 @@
         const entry = Number(document.getElementById("wf-tr-entry").value);
         const stop = Number(document.getElementById("wf-tr-stop").value);
         if (!tid || !(entry > 0) || !(stop > 0)) return;
-        await fetch("/api/workflow/trades", {
+        const r = await fetch("/api/workflow/trades", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             symbol: st.symbol, trade_id: tid,
@@ -562,6 +594,8 @@
             entry_price: entry, stop_price: stop,
           }),
         });
+        if (!r.ok) { st.postErr = `Save trade failed (HTTP ${r.status})`; render(); return; }
+        st.postErr = null;
         loadAll();
       };
       mount.querySelectorAll(".wf-tr-close").forEach((b) => {
@@ -570,10 +604,12 @@
           if (val === null) return;
           const rNum = Number(val);
           if (!Number.isFinite(rNum)) return;
-          await fetch(`/api/workflow/trades/${encodeURIComponent(b.dataset.tid)}/close`, {
+          const r = await fetch(`/api/workflow/trades/${encodeURIComponent(b.dataset.tid)}/close`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ symbol: st.symbol, r_result: rNum }),
           });
+          if (!r.ok) { st.postErr = `Close trade failed (HTTP ${r.status})`; render(); return; }
+          st.postErr = null;
           loadAll();
         };
       });
@@ -631,8 +667,9 @@
     const root = document.getElementById("wf-root");
     if (!root || !st.data) return;
     const d = st.data;
-    const futCls = !d.has_valid_futures || (d.futures_feed_age_sec || 0) > 5 ? "err" : "ok";
+    const futCls = isFutStale(d) ? "err" : "ok";
     const depthCls = d.depth_tier === "20L_MBP" ? "info" : "warn";
+    const errBanner = st.postErr ? `<div class="wf-card wf-badge err" style="white-space:normal">${esc(st.postErr)}</div>` : "";
 
     root.innerHTML = `
       <div class="wf-card">
@@ -657,6 +694,7 @@
         </div>
       </div>
 
+      ${errBanner}
       ${renderGates(d)}
 
       <div class="wf-split">
@@ -730,7 +768,12 @@
       const next = String(sym || "").toUpperCase().replace("-FUT", "").trim();
       if (!["NIFTY", "BANKNIFTY", "SENSEX"].includes(next) || next === st.symbol) return;
       st.symbol = next;
+      st.data = null;
+      st.outcomes = null;
+      st.notifications = [];
+      st.seenSeqs = new Set();
       st.sizing = null;
+      st.postErr = null;
       if (st.active) {
         connectSSE();
         loadAll();

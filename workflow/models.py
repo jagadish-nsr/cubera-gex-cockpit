@@ -245,6 +245,8 @@ class ProfileLevels:
     ib60_low: Optional[float] = None
     archetype_poc: Optional[str] = None     # REGULARS | RUSH | CAMPER | BIG_SPENDER
     session_mode: str = "RTH"               # RTH | ETH
+    two_period_accept_above: bool = False
+    two_period_accept_below: bool = False
 
 
 @dataclass(frozen=True)
@@ -303,7 +305,7 @@ class FlowState:
     vwap_lower_1sd: Optional[float] = None
     vwap_upper_2sd: Optional[float] = None
     vwap_lower_2sd: Optional[float] = None
-    cvd_current: float = 0.0
+    cvd_current: Optional[float] = None
     cvd_swing_trend: Optional[str] = None   # "HH" | "LH" | "HL" | "LL"
     price_swing_trend: Optional[str] = None # "HH" | "LH" | "HL" | "LL"
     cvd_spike_only_at_break: bool = False

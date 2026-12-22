@@ -320,6 +320,11 @@ class WorkflowStore:
                         target_2=float(d["target_2"]) if d.get("target_2") is not None else None,
                         lots=int(d.get("lots", 1)),
                         option_delta=float(d.get("option_delta", 1.0)),
+                        entry_time=(
+                            datetime.fromisoformat(str(d["entry_time"]))
+                            if d.get("entry_time")
+                            else None
+                        ),
                         bars_stalled_with_heavy_flow=int(d.get("bars_stalled_with_heavy_flow", 0)),
                         best_favorable_price=(
                             float(d["best_favorable_price"]) if d.get("best_favorable_price") is not None else None

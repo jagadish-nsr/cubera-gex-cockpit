@@ -280,7 +280,7 @@ class IntradayWorkflowEngine:
                     title="Futures Feed Recovered — Order Flow & VWAP Resumed",
                     message=f"Futures heartbeat age={eff_age:.1f}s (≤ {fut_limit:.1f}s).",
                     dedupe_key="futures_feed_recovered",
-                    cooldown_seconds=300,
+                    cooldown_seconds=0,
                 )
 
         if futures_healthy and phase in (
@@ -366,9 +366,21 @@ class IntradayWorkflowEngine:
         self, snapshot: MarketSnapshot, state: SymbolSessionState, ist_ts: datetime, phase: SessionPhase
     ) -> None:
         opts = snapshot.options
-        hhmm = (ist_ts.hour, ist_ts.minute)
+        cur_min = ist_ts.hour * 60 + ist_ts.minute
+        # Respect Muhurat / non-standard session clocks when available
+        charm_start_min, carry_min, eod_min = 14 * 60, 14 * 60 + 45, 15 * 60 + 25
+        try:
+            from data.session_calendar import clock_for
+            clk = clock_for(ist_ts.date())
+            if clk is not None and getattr(clk, "close_cut", None) is not None and clk.close_cut != 15 * 60 + 30:
+                close_m = int(clk.close_cut)
+                charm_start_min = close_m - 30
+                carry_min = close_m - 15
+                eod_min = close_m - 5
+        except Exception:
+            pass
 
-        if not state.afternoon_charm_warned and hhmm >= (14, 0) and phase == SessionPhase.AFTERNOON_CHARM_AND_CLOSE:
+        if not state.afternoon_charm_warned and cur_min >= charm_start_min and phase == SessionPhase.AFTERNOON_CHARM_AND_CLOSE:
             state.afternoon_charm_warned = True
             expiry_note = "EXPIRY DAY (0DTE pin/unpin risk)! " if opts.is_expiry_day else ""
             self.log.emit(
@@ -384,7 +396,7 @@ class IntradayWorkflowEngine:
                 kb_source="bPtuMpO7rDU",
             )
 
-        if not state.carryover_logged and hhmm >= (14, 45) and opts.all_minus_0dte_gex is not None:
+        if not state.carryover_logged and cur_min >= carry_min and opts.all_minus_0dte_gex is not None:
             state.carryover_logged = True
             carry_dir = "CALL_HEAVY" if opts.all_minus_0dte_gex >= 0 else "PUT_HEAVY"
             self.log.emit(
@@ -415,7 +427,7 @@ class IntradayWorkflowEngine:
             )
 
         if not state.eod_magnets_logged and (
-            hhmm >= (15, 25) or phase in (SessionPhase.CLOSING_SESSION, SessionPhase.POST_MARKET)
+            cur_min >= eod_min or phase in (SessionPhase.CLOSING_SESSION, SessionPhase.POST_MARKET)
         ):
             state.eod_magnets_logged = True
             prof = snapshot.profile
@@ -470,6 +482,8 @@ class IntradayWorkflowEngine:
             "has_valid_futures": snap.has_valid_futures if snap else False,
             "basis": round(snap.basis, 2) if (snap and snap.basis is not None) else None,
             "futures_feed_age_sec": snap.futures_feed_age_sec if snap else None,
+            "futures_depth_age_sec": snap.futures_depth_age_sec if snap else None,
+            "futures_stale_limit_sec": self.config.futures_stale_limit_for(symbol),
             "depth_tier": snap.depth_tier.value if snap else spec.depth_tier_default.value,
             "depth_slice_count": snap.depth_slice_count if snap else 0,
             "gates": {
@@ -541,6 +555,8 @@ class IntradayWorkflowEngine:
                     "single_print_zones": snap.profile.single_print_zones,
                     "naked_pocs": snap.profile.naked_pocs,
                     "session_mode": snap.profile.session_mode,
+                    "two_period_accept_above": snap.profile.two_period_accept_above,
+                    "two_period_accept_below": snap.profile.two_period_accept_below,
                 }
                 if snap
                 else None

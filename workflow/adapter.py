@@ -75,19 +75,23 @@ def _compute_signed_bs_greeks(
     spot: float,
     lot_size: int,
     now_ist: datetime,
+    *,
+    parity_fits: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Optional[float]]:
-    """Compute signed portfolio Vanna, Charm & 0DTE GEX from ``DashboardData.contracts``.
+    """Compute signed portfolio Vanna, Charm, 0DTE GEX & Ex-0DTE GEX from ``DashboardData.contracts``.
 
     Convention: ``short_call_short_put`` (both legs written -> ``-oi * greek``).
-      * ``charm_net < 0`` => dealer delta falls with time => buy-to-rehedge (supportive drift).
-      * ``charm_net > 0`` => dealer delta rises with time => sell-to-rehedge (suppressive drag).
-      * ``gex_0dte`` matches ``gex.core`` exactly: call_mag - put_mag, scaled by
-        ``lot_size * spot^2 * 0.01`` (POSITIVE = call-heavy, NEGATIVE = put-heavy).
+      * ``charm_net < 0`` => dealer delta falls with time => buy-to-rehedge (supportive drift, hedging unmeasured).
+      * ``charm_net > 0`` => dealer delta rises with time => sell-to-rehedge (suppressive drag, hedging unmeasured).
+      * ``gex_0dte`` and ``gex_ex_0dte`` are computed in the EXACT same pass with matching
+        ``spot``, ``r``, ``q``, ``365.25`` day count, and ``lot_size * spot^2 * 0.01`` scale.
+      * Expired contracts (``secs <= 0`` on/after ``15:30 IST``) yield ``T = 0`` -> ``0.0`` greeks (never blown up).
     """
     out: Dict[str, Optional[float]] = {
         "vanna": None,
         "charm": None,
         "gex_0dte": None,
+        "gex_ex_0dte": None,
         "dte_days": None,
         "atm_iv_pct": None,
     }
@@ -104,15 +108,20 @@ def _compute_signed_bs_greeks(
         )
         if not rows:
             return out
-        r_rate = float(getattr(config, "WORKFLOW_INR_RISK_FREE_RATE", 0.068))
+        default_r = float(getattr(config, "WORKFLOW_INR_RISK_FREE_RATE", 0.068))
         q_yield = float(getattr(config, "WORKFLOW_DIVIDEND_YIELD", 0.0))
-        today_d = now_ist.astimezone(IST).date()
+        pfits = parity_fits if isinstance(parity_fits, dict) else {}
+        now_tz = now_ist.astimezone(IST) if now_ist.tzinfo else now_ist.replace(tzinfo=IST)
+        today_d = now_tz.date()
         gex_scale = float(spot) * float(spot) * 0.01 * float(lot_size)
         vanna_sum = 0.0
         charm_sum = 0.0
         gex_0dte_call = 0.0
         gex_0dte_put = 0.0
+        gex_ex_call = 0.0
+        gex_ex_put = 0.0
         saw_0dte = False
+        saw_ex_0dte = False
         min_dte_days: Optional[float] = None
         atm_dist = float("inf")
         atm_iv_dec: Optional[float] = None
@@ -120,21 +129,29 @@ def _compute_signed_bs_greeks(
 
         for row in rows:
             k = _safe_float(row.get("strike"))
-            iv = _norm_iv_decimal(_safe_float(row.get("iv") or row.get("implied_volatility")))
+            iv_raw = _safe_float(row.get("iv"))
+            if iv_raw is None:
+                iv_raw = _safe_float(row.get("implied_volatility"))
+            iv = _norm_iv_decimal(iv_raw)
             if not k or not iv:
                 continue
 
-            # Resolve fractional T to 15:30 IST expiry close (fallback to row["T"] if present)
+            # Resolve fractional T to 15:30 IST expiry close (NO 60s post-close floor!)
             t_years: Optional[float] = None
             is_0dte_row = False
+            exp_key = ""
             exp = row.get("expiry")
             if exp is not None and str(exp).strip():
                 try:
-                    exp_date = datetime.fromisoformat(str(exp)[:10]).date()
+                    exp_key = str(exp)[:10]
+                    exp_date = datetime.fromisoformat(exp_key).date()
                     is_0dte_row = (exp_date == today_d)
                     close_dt = datetime(exp_date.year, exp_date.month, exp_date.day, 15, 30, tzinfo=IST)
-                    secs = max(60.0, (close_dt - now_ist.astimezone(IST)).total_seconds())
-                    t_years = secs / (365.0 * 86400.0)
+                    secs = (close_dt - now_tz).total_seconds()
+                    if secs <= 0:
+                        # Contract has expired -> zero gamma/charm/vanna (fail-soft, never blow up)
+                        continue
+                    t_years = secs / (365.25 * 86400.0)
                     dte_d = secs / 86400.0
                     min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
                 except Exception:
@@ -143,11 +160,18 @@ def _compute_signed_bs_greeks(
                 t_col = _safe_float(row.get("T"))
                 if t_col and t_col > 0:
                     t_years = t_col
-                    dte_d = t_col * 365.0
+                    dte_d = t_col * 365.25
                     is_0dte_row = (dte_d <= 0.75)
                     min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
                 else:
                     continue
+
+            # Use per-expiry parity-implied r when available so GEX matches gex.levels
+            r_rate = default_r
+            pf = pfits.get(exp_key) if exp_key else None
+            pf_r = _safe_float(pf.get("r") if isinstance(pf, dict) else getattr(pf, "r", None))
+            if pf_r is not None and -0.25 <= pf_r <= 0.50:
+                r_rate = pf_r
 
             d = abs(k - spot)
             if d < atm_dist:
@@ -161,24 +185,30 @@ def _compute_signed_bs_greeks(
                 if oi > 0:
                     v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=q_yield))
                     c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="C"))
+                    g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
                     vanna_sum += (-oi) * v * lot_size
                     charm_sum += (-oi) * c * lot_size
                     if is_0dte_row:
-                        g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
                         gex_0dte_call += oi * g * gex_scale
                         saw_0dte = True
+                    else:
+                        gex_ex_call += oi * g * gex_scale
+                        saw_ex_0dte = True
                     saw_any = True
             elif opt_t in ("P", "PE", "PUT"):
                 oi = _safe_float(row.get("oi")) or 0.0
                 if oi > 0:
                     v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=q_yield))
                     c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="P"))
+                    g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
                     vanna_sum += (-oi) * v * lot_size
                     charm_sum += (-oi) * c * lot_size
                     if is_0dte_row:
-                        g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
                         gex_0dte_put += oi * g * gex_scale
                         saw_0dte = True
+                    else:
+                        gex_ex_put += oi * g * gex_scale
+                        saw_ex_0dte = True
                     saw_any = True
             else:
                 coi = _safe_float(row.get("call_oi")) or 0.0
@@ -187,13 +217,17 @@ def _compute_signed_bs_greeks(
                     v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=q_yield))
                     cc = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="C"))
                     cp = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="P"))
+                    g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
                     vanna_sum += (-coi - poi) * v * lot_size
                     charm_sum += (-coi * cc - poi * cp) * lot_size
                     if is_0dte_row:
-                        g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
                         gex_0dte_call += coi * g * gex_scale
                         gex_0dte_put += poi * g * gex_scale
                         saw_0dte = True
+                    else:
+                        gex_ex_call += coi * g * gex_scale
+                        gex_ex_put += poi * g * gex_scale
+                        saw_ex_0dte = True
                     saw_any = True
 
         if saw_any and np.isfinite(vanna_sum):
@@ -202,6 +236,8 @@ def _compute_signed_bs_greeks(
             out["charm"] = round(charm_sum, 2)
         if saw_0dte and np.isfinite(gex_0dte_call - gex_0dte_put):
             out["gex_0dte"] = round(gex_0dte_call - gex_0dte_put, 2)
+        if saw_ex_0dte and np.isfinite(gex_ex_call - gex_ex_put):
+            out["gex_ex_0dte"] = round(gex_ex_call - gex_ex_put, 2)
         out["dte_days"] = round(min_dte_days, 4) if min_dte_days is not None else None
         out["atm_iv_pct"] = round(atm_iv_dec * 100.0, 2) if atm_iv_dec is not None else None
     except Exception as exc:
@@ -283,6 +319,7 @@ class CockpitWorkflowAdapter:
         self._daily_hist_cache: Dict[Tuple[str, str], Tuple[List[Candle], List[Candle], List[Candle], Optional[float]]] = {}
         self._open_iv_cache: Dict[Tuple[str, str], float] = {}
         self._sentinel_oi_miss_ts: Dict[Tuple[str, str], float] = {}
+        self._last_wall_ts: Dict[Tuple[str, str], int] = {}
 
     def build_snapshot_from_cockpit(self, symbol: IndexSymbol | str) -> Optional[MarketSnapshot]:
         key = config.index_key(symbol.value if isinstance(symbol, IndexSymbol) else str(symbol))
@@ -326,30 +363,50 @@ class CockpitWorkflowAdapter:
                 lv = getattr(dash, "levels", None)
                 if spot_px is None:
                     spot_px = _safe_float(getattr(rv, "spot", None) or getattr(lv, "spot", None))
+                chain_spot = _safe_float(getattr(lv, "spot", None) or getattr(rv, "spot", None) or spot_px) or 0.0
                 net_gex = _safe_float(getattr(rv, "total_net_gex", None) or getattr(lv, "total_net_gex", None))
                 gk = _compute_signed_bs_greeks(
                     getattr(dash, "contracts", None),
-                    spot_px or 0.0,
+                    chain_spot,
                     spec.lot_size,
                     now_ist,
+                    parity_fits=getattr(lv, "parity_fits", None),
                 )
-                atm_iv_raw = _safe_float(getattr(dash, "atm_iv", None))
+                # DashboardData stores atm_iv on dash.levels (NOT dash directly)
+                atm_iv_raw = _safe_float(getattr(lv, "atm_iv", None) if lv is not None else None)
                 atm_iv_pct = (_norm_iv_decimal(atm_iv_raw) * 100.0) if _norm_iv_decimal(atm_iv_raw) else gk["atm_iv_pct"]
                 iv_chg_open = 0.0
                 if atm_iv_pct is not None and atm_iv_pct > 0:
                     ok_key = (key, s_date)
                     if ok_key not in self._open_iv_cache:
                         self._open_iv_cache = {k: v for k, v in self._open_iv_cache.items() if k[1] == s_date}
-                        self._open_iv_cache[ok_key] = float(atm_iv_pct)
+                        persisted_open_iv: Optional[float] = None
+                        if self.engine.store is not None:
+                            try:
+                                saved_st = self.engine.store.load_session_state(sym, s_date)
+                                if isinstance(saved_st, dict):
+                                    persisted_open_iv = _safe_float(saved_st.get("open_atm_iv"))
+                            except Exception:
+                                pass
+                        base_iv = persisted_open_iv if (persisted_open_iv and persisted_open_iv > 0) else float(atm_iv_pct)
+                        self._open_iv_cache[ok_key] = base_iv
+                        if persisted_open_iv is None and self.engine.store is not None:
+                            try:
+                                cur_st = self.engine.store.load_session_state(sym, s_date)
+                                merged = dict(cur_st) if isinstance(cur_st, dict) else {}
+                                merged["open_atm_iv"] = round(base_iv, 2)
+                                self.engine.store.save_session_state(sym, s_date, merged)
+                            except Exception:
+                                pass
                     iv_chg_open = round(float(atm_iv_pct) - self._open_iv_cache[ok_key], 2)
 
-                # Reuse analytics.iv_skew.skew_25delta for 25d skew & term structure
+                # Reuse analytics.iv_skew.skew_25delta (always returns decimals)
                 front_iv_pct: Optional[float] = None
                 back_iv_pct: Optional[float] = None
                 put_call_skew_pct: Optional[float] = None
                 try:
                     from analytics.iv_skew import skew_25delta
-                    sk = skew_25delta(getattr(dash, "contracts", None), float(spot_px or 0.0))
+                    sk = skew_25delta(getattr(dash, "contracts", None), float(chain_spot))
                     if isinstance(sk, dict):
                         nf = _norm_iv_decimal(_safe_float(sk.get("near_atm_iv")))
                         nb = _norm_iv_decimal(_safe_float(sk.get("next_atm_iv")))
@@ -357,7 +414,8 @@ class CockpitWorkflowAdapter:
                         back_iv_pct = round(nb * 100.0, 2) if nb else None
                         sk_raw = _safe_float(sk.get("skew_25d"))
                         if sk_raw is not None:
-                            put_call_skew_pct = round(sk_raw * (100.0 if abs(sk_raw) <= 1.5 else 1.0), 2)
+                            # skew_25d is ALWAYS a decimal (put_iv - call_iv) in analytics.iv_skew
+                            put_call_skew_pct = round(sk_raw * 100.0, 2)
                 except Exception as exc:
                     log.debug("skew_25delta skipped for %s: %s", key, exc)
 
@@ -375,11 +433,8 @@ class CockpitWorkflowAdapter:
                     log.debug("expiry check failed for %s: %s", key, exc)
 
                 gex_0dte = gk["gex_0dte"] if (spec.has_weekly or is_exp) else None
-                all_minus_0dte = (
-                    round(net_gex - gex_0dte, 2)
-                    if (net_gex is not None and gex_0dte is not None)
-                    else None
-                )
+                # Same-pass ex-0DTE book (never subtract mismatched rv.total_net_gex - gex_0dte!)
+                all_minus_0dte = gk["gex_ex_0dte"] if (gex_0dte is not None and gk["gex_ex_0dte"] is not None) else None
 
                 opts = OptionsContext(
                     net_gex=net_gex,
@@ -467,7 +522,16 @@ class CockpitWorkflowAdapter:
                     """,
                     (fut_key, s_date, bin_pts_fp),
                 ).fetchall()
-            closed_rows = [r for r in rows if (int(r["bar_ts"]) + 300) <= int(now_ep)]
+            closed_rows = []
+            for r in rows:
+                b_ts = int(r["bar_ts"])
+                if (b_ts + 300) > int(now_ep):
+                    continue
+                b_dt = datetime.fromtimestamp(b_ts, IST)
+                # Enforce <= 15:30 cash close cutoff on intraday footprint bars
+                if (b_dt.hour, b_dt.minute) >= (15, 30):
+                    continue
+                closed_rows.append(r)
             for r in closed_rows[-80:]:
                 bts = datetime.fromtimestamp(int(r["bar_ts"]), IST)
                 recent_5m.append(
@@ -582,21 +646,51 @@ class CockpitWorkflowAdapter:
                     depth_tier = DepthTier.MBP_20
                 elif lvls > 0:
                     depth_tier = DepthTier.MBP_5
-                if 0 < slice_cnt < 500:
+                if slice_cnt == 0:
+                    depth_tier = DepthTier.UNAVAILABLE
+                elif slice_cnt < 500:
                     depth_tier = DepthTier.THIN
+
+                # Accumulate prints over the full polling window (NOT just a single 1s slice!)
+                wall_key = (key, s_date)
+                self._last_wall_ts = {k: v for k, v in self._last_wall_ts.items() if k[1] == s_date}
+                since_ep = self._last_wall_ts.get(wall_key, int(now_ep) - 60)
+                if since_ep < int(now_ep) - 120:
+                    since_ep = int(now_ep) - 120
+                self._last_wall_ts[wall_key] = int(now_ep)
                 traded_by_px: Dict[float, float] = {}
-                for pr in (tip.get("prints") or []):
-                    p_px = _safe_float(pr.get("px"))
-                    p_q = _safe_float(pr.get("qty")) or 0.0
-                    if p_px is not None:
-                        rp = round(p_px, 2)
-                        traded_by_px[rp] = traded_by_px.get(rp, 0.0) + p_q
+                try:
+                    with sqlite3.connect(str(orderbook_tape._DB_PATH), timeout=3) as pconn:
+                        p_rows = pconn.execute(
+                            """
+                            SELECT prints_json FROM orderbook_depth_slices
+                            WHERE instrument_key = ? AND session_date = ? AND ts_epoch > ? AND ts_epoch <= ?
+                            """,
+                            (fut_key, s_date, since_ep, int(now_ep)),
+                        ).fetchall()
+                    for (pjson,) in p_rows:
+                        if not pjson:
+                            continue
+                        for pr in (json.loads(pjson) or []):
+                            p_px = _safe_float(pr.get("px"))
+                            p_q = _safe_float(pr.get("qty")) or 0.0
+                            if p_px is not None:
+                                rp = round(p_px, 2)
+                                traded_by_px[rp] = traded_by_px.get(rp, 0.0) + p_q
+                except Exception:
+                    for pr in (tip.get("prints") or []):
+                        p_px = _safe_float(pr.get("px"))
+                        p_q = _safe_float(pr.get("qty")) or 0.0
+                        if p_px is not None:
+                            rp = round(p_px, 2)
+                            traded_by_px[rp] = traded_by_px.get(rp, 0.0) + p_q
 
                 # Enforce real institutional minimum size floors (never alert on 1-lot orders!)
                 min_ice_qty = max(float(spec.lot_size * 15), float(spec.iceberg_min_qty) * 0.25)
                 min_wall_qty = max(float(spec.lot_size * 20), float(spec.stoprun_min_qty) * 0.5)
                 ref_px = fut_px or _safe_float(tip.get("ltp"))
                 if ref_px and ref_px > 0 and tip.get("is_live"):
+                    self.wall_tracker.prune_symbol(sym, ref_px, max(500.0, spec.strike_step * 20.0))
                     for side_name, rows_key in (("BID", "bids"), ("ASK", "asks")):
                         for lvl in (tip.get(rows_key) or []):
                             px = _safe_float(lvl.get("px"))
@@ -624,6 +718,7 @@ class CockpitWorkflowAdapter:
         # 7. Flow state (VWAP/TWAP/±2σ, RelVol, CVD swings, Intraday OI delta, NIFTY-scoped breadth)
         oi_delta = _read_intraday_futures_oi_delta(key, s_date)
         if oi_delta is None:
+            self._sentinel_oi_miss_ts = {k: v for k, v in self._sentinel_oi_miss_ts.items() if k[1] == s_date}
             oi_key = (key, s_date)
             last_miss = self._sentinel_oi_miss_ts.get(oi_key, 0.0)
             if sent_oi_delta is None and (now_ep - last_miss) >= 60.0:
