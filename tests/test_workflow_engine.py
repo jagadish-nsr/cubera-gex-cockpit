@@ -776,3 +776,84 @@ def test_review2_signal_directions_ltp_guard_eod_outcomes_and_dd_zone(tmp_path: 
     _dd_bar(35, 24572.0, day_type="NORMAL")  # Left DD -> resets counters
     assert eng_dd.get_state(IndexSymbol.NIFTY).bridge_fill_bars == 0
     assert eng_dd.get_state(IndexSymbol.NIFTY).bridge_fill_zone is None
+
+
+def test_stage5a_0dte_gex_offhours_options_stale_recovered_pair_and_open_drive(tmp_path: Path):
+    from datetime import timedelta, timezone
+    from gex.bs import bs_gamma
+    from workflow.adapter import _compute_signed_bs_greeks
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime(2026, 12, 22, 11, 30, tzinfo=ist)
+    spot = 25500.0
+    lot = 65
+    rows = [
+        # 0DTE rows (today = 2026-12-22)
+        {"strike": 25500.0, "type": "C", "oi": 2000, "iv": 15.0, "expiry": "2026-12-22"},
+        {"strike": 25500.0, "type": "P", "oi": 1000, "iv": 15.0, "expiry": "2026-12-22"},
+        # Next-week row MUST be excluded from gex_0dte
+        {"strike": 25500.0, "type": "P", "oi": 99999, "iv": 15.0, "expiry": "2026-12-29"},
+    ]
+    gk = _compute_signed_bs_greeks(rows, spot, lot, now_ist)
+    assert gk["gex_0dte"] is not None
+    # Hand-verify exact gex.core scaling: (call_oi - put_oi) * gamma * spot^2 * 0.01 * lot_size
+    t_yrs = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - now_ist).total_seconds() / (365.0 * 86400.0)
+    g = float(bs_gamma(spot, 25500.0, t_yrs, 0.15, r=0.068, q=0.0))
+    expected_0dte = round((2000 - 1000) * g * (spot * spot * 0.01 * lot), 2)
+    assert abs(gk["gex_0dte"] - expected_0dte) < 0.1
+    assert gk["gex_0dte"] > 0  # call-heavy
+
+    # 2. options_feed_stale silenced outside market hours, edge-triggered during ACTIVE_AUCTION
+    store = WorkflowStore(db_path=tmp_path / "wf_5a.db")
+    eng = IntradayWorkflowEngine(store=store)
+    for hh in (7, 18):
+        ev_off = eng.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, hh, 0),
+            spot_price=25500.0, futures_price=25510.0, futures_feed_age_sec=1.0,
+            options=OptionsContext(net_gex=None, is_stale=True, age_seconds=5000.0),
+            profile=ProfileLevels(), flow=FlowState(),
+        ))
+        assert not any(e.dedupe_key == "options_feed_stale" for e in ev_off)
+    ev_on1 = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 10, 30),
+        spot_price=25500.0, futures_price=25510.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=None, is_stale=True, age_seconds=500.0),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    ev_on2 = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 22, 10, 46),  # past 900s cooldown
+        spot_price=25500.0, futures_price=25510.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=None, is_stale=True, age_seconds=1400.0),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert sum(1 for e in ev_on1 if e.dedupe_key == "options_feed_stale") == 1
+    assert sum(1 for e in ev_on2 if e.dedupe_key == "options_feed_stale") == 0
+
+    # 3. futures_feed_recovered suppressed if paired stale alert was cooled down (not emitted)
+    eng_f = IntradayWorkflowEngine(store=store)
+    def _fsnap(m: int, age: float):
+        return MarketSnapshot(
+            symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, m),
+            spot_price=83000.0, futures_price=83100.0, futures_feed_age_sec=age,
+            options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+        )
+    assert any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(0, 90.0)))
+    assert any(e.dedupe_key == "futures_feed_recovered" for e in eng_f.process_snapshot(_fsnap(1, 2.0)))
+    # Second outage 2 min later is within 300s stale cooldown -> neither stale nor orphan recovered fires!
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(2, 95.0)))
+    assert not any(e.dedupe_key == "futures_feed_recovered" for e in eng_f.process_snapshot(_fsnap(3, 2.0)))
+
+    # 4. IB15 wide fuel distinguishes OPEN_DRIVE_DOWN when open is near IB15 high with negative CVD
+    eng_od = IntradayWorkflowEngine(store=store)
+    ev_od = eng_od.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 22, 9, 35),
+        spot_price=63400.0, futures_price=63400.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+        profile=ProfileLevels(ib15_high=64070.0, ib15_low=63400.0),  # 670 pts vs 755 -> 89%
+        flow=FlowState(cvd_current=-15000.0),
+        recent_5m_bars=[_c("2026-12-22T09:15:00", 64065.0, 64070.0, 63700.0, 63750.0)],
+        empirical_median_range_pts=755.0,
+    ))
+    ib_ev = [e for e in ev_od if e.dedupe_key == "ib15_wide_fuel"]
+    assert ib_ev and ib_ev[0].evidence["drive_mode"] == "OPEN_DRIVE_DOWN"
+    assert "OPEN DRIVE DOWN" in ib_ev[0].title

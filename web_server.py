@@ -12917,11 +12917,24 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
         app.include_router(_create_workflow_router(engine=_wf_engine, adapter=_wf_adapter))
 
         def _workflow_bg_loop() -> None:
+            from datetime import datetime as _wf_dt, timedelta as _wf_td, timezone as _wf_tz
+            _wf_ist = _wf_tz(_wf_td(hours=5, minutes=30))
+            _wf_was_open = False
+            _wf_final_done_date = None
             while True:
                 _wf_time.sleep(60)
                 try:
-                    if not config.is_spot_ingest_open():
-                        continue
+                    _is_open = bool(config.is_spot_ingest_open())
+                    _today = _wf_dt.now(_wf_ist).date()
+                    if not _is_open:
+                        # Run exactly ONE final tick after 15:40 close so POST_MARKET finalizes cleanly
+                        if _wf_was_open and _wf_final_done_date != _today:
+                            _wf_was_open = False
+                            _wf_final_done_date = _today
+                        else:
+                            continue
+                    else:
+                        _wf_was_open = True
                     for _sym in config.INDICES.keys():
                         try:
                             _wf_adapter.refresh_symbol(_sym)

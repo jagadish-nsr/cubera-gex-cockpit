@@ -83,6 +83,8 @@ class SymbolSessionState:
     bridge_fill_bars: int = 0
     bridge_fill_zone: Optional[Tuple[float, float]] = None
     futures_was_stale: bool = False
+    futures_stale_emitted: bool = False
+    options_was_stale: bool = False
     last_conflict_active: bool = False
     last_emitted_day_type: Optional[str] = None
     ib15_fuel_logged: bool = False
@@ -215,22 +217,35 @@ class RegimeMonitor:
             state.scorecard_label = "DEGRADED"
             state.charm_quadrant = "DEGRADED"
             state.vanna_quadrant = "DEGRADED"
-            log.emit(
-                timestamp=ts,
-                symbol=snapshot.symbol,
-                phase=phase,
-                severity=Severity.WARNING,
-                category=Category.HEALTH,
-                title="Options Context Degraded / Stale",
-                message=(
-                    f"Options age={opts.age_seconds:.0f}s (TTL {config.options_stale_limit_sec:.0f}s). "
-                    "Serving no fabricated GEX/IV."
-                ),
-                dedupe_key="options_feed_stale",
-                cooldown_seconds=900,
-                kb_source="gtDzB3R_un8",
-            )
+            # Edge-triggered & market-hours only (never spam 00:00-09:00 or post-close!)
+            if (
+                phase in (
+                    SessionPhase.PRE_OPEN_AUCTION,
+                    SessionPhase.OPEN_AND_IB,
+                    SessionPhase.ACTIVE_AUCTION,
+                    SessionPhase.AFTERNOON_CHARM_AND_CLOSE,
+                    SessionPhase.CLOSING_SESSION,
+                )
+                and not state.options_was_stale
+            ):
+                state.options_was_stale = True
+                log.emit(
+                    timestamp=ts,
+                    symbol=snapshot.symbol,
+                    phase=phase,
+                    severity=Severity.WARNING,
+                    category=Category.HEALTH,
+                    title="Options Context Degraded / Stale",
+                    message=(
+                        f"Options age={opts.age_seconds:.0f}s (TTL {config.options_stale_limit_sec:.0f}s). "
+                        "Serving no fabricated GEX/IV."
+                    ),
+                    dedupe_key="options_feed_stale",
+                    cooldown_seconds=900,
+                    kb_source="gtDzB3R_un8",
+                )
             return
+        state.options_was_stale = False
 
         score, label = self.compute_scorecard(snapshot, spec)
         state.scorecard_score = score
@@ -558,17 +573,44 @@ class IBAndDayTypeMonitor:
             ratio = (ib15_w / ref) if ref > 0 else 0.0
             if ratio >= config.ib_fuel_warn_ratio:
                 state.ib15_fuel_logged = True
+                # Distinguish open-drive trend expansion (O≈H or O≈L + aligned CVD) from fade exhaustion
+                drive_mode = "NEUTRAL"
+                bars = snapshot.recent_5m_bars
+                cvd = snapshot.flow.cvd_current
+                if bars and ib15_w > 0:
+                    day_open = bars[0].open
+                    open_pos = (day_open - prof.ib15_low) / ib15_w
+                    if open_pos >= 0.85 and (cvd is not None and cvd < 0):
+                        drive_mode = "OPEN_DRIVE_DOWN"
+                    elif open_pos <= 0.15 and (cvd is not None and cvd > 0):
+                        drive_mode = "OPEN_DRIVE_UP"
+                is_drive = drive_mode != "NEUTRAL"
+                title = (
+                    f"IB15 Wide ({ratio:.0%} of {ref_src}) — {drive_mode.replace('_', ' ')} Risk"
+                    if is_drive
+                    else f"IB15 Fuel Check: Wide ({ratio:.0%} of {ref_src})"
+                )
+                msg = (
+                    f"IB15={ib15_w:.1f} pts vs {ref:.1f} ({ref_src}) with open-drive & CVD alignment — trend expansion risk, do NOT blindly fade."
+                    if is_drive
+                    else f"IB15 width={ib15_w:.1f} pts vs {ref:.1f} ({ref_src}) — check CVD/acceptance before assuming fade."
+                )
                 log.emit(
                     timestamp=ts,
                     symbol=snapshot.symbol,
                     phase=phase,
                     severity=Severity.ACTIONABLE,
                     category=Category.LEVEL,
-                    title=f"IB15 Fuel Check: Wide ({ratio:.0%} of {ref_src})",
-                    message=f"IB15 width={ib15_w:.1f} pts vs {ref:.1f} ({ref_src}) — check CVD/acceptance before assuming fade.",
+                    title=title,
+                    message=msg,
                     dedupe_key="ib15_wide_fuel",
                     cooldown_seconds=28800,
-                    evidence={"ib15_width": round(ib15_w, 2), "ref_range": round(ref, 2), "ref_source": ref_src},
+                    evidence={
+                        "ib15_width": round(ib15_w, 2),
+                        "ref_range": round(ref, 2),
+                        "ref_source": ref_src,
+                        "drive_mode": drive_mode,
+                    },
                     kb_source="2xHSakFev-M",
                 )
 

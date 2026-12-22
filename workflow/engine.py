@@ -247,7 +247,7 @@ class IntradayWorkflowEngine:
             # Edge-triggered: emit ONCE per outage (never spam every 60s!)
             if not state.futures_was_stale:
                 state.futures_was_stale = True
-                self.log.emit(
+                ev_stale = self.log.emit(
                     timestamp=ist_ts,
                     symbol=snapshot.symbol,
                     phase=phase,
@@ -263,21 +263,25 @@ class IntradayWorkflowEngine:
                     cooldown_seconds=300,
                     kb_source="jJDaP7A3dbg",
                 )
+                state.futures_stale_emitted = ev_stale is not None
         elif futures_healthy and state.futures_was_stale:
             state.futures_was_stale = False
+            was_emitted = state.futures_stale_emitted
+            state.futures_stale_emitted = False
             if state.last_gate3_state == "HALTED":
                 state.last_gate3_state = "WATCHING"
-            self.log.emit(
-                timestamp=ist_ts,
-                symbol=snapshot.symbol,
-                phase=phase,
-                severity=Severity.INFO,
-                category=Category.HEALTH,
-                title="Futures Feed Recovered — Order Flow & VWAP Resumed",
-                message=f"Futures heartbeat age={eff_age:.1f}s (≤ {fut_limit:.1f}s).",
-                dedupe_key="futures_feed_recovered",
-                cooldown_seconds=60,
-            )
+            if was_emitted:
+                self.log.emit(
+                    timestamp=ist_ts,
+                    symbol=snapshot.symbol,
+                    phase=phase,
+                    severity=Severity.INFO,
+                    category=Category.HEALTH,
+                    title="Futures Feed Recovered — Order Flow & VWAP Resumed",
+                    message=f"Futures heartbeat age={eff_age:.1f}s (≤ {fut_limit:.1f}s).",
+                    dedupe_key="futures_feed_recovered",
+                    cooldown_seconds=300,
+                )
 
         if futures_healthy and phase in (
             SessionPhase.OPEN_AND_IB,
@@ -486,6 +490,7 @@ class IntradayWorkflowEngine:
                 {
                     "net_gex": snap.options.net_gex,
                     "gex_0dte": snap.options.gex_0dte,
+                    "all_minus_0dte_gex": snap.options.all_minus_0dte_gex,
                     "net_dex": snap.options.net_dex,
                     "gamma_flip": snap.options.gamma_flip,
                     "call_wall": snap.options.call_wall,
@@ -501,6 +506,7 @@ class IntradayWorkflowEngine:
                     "front_iv": snap.options.front_iv,
                     "back_iv": snap.options.back_iv,
                     "put_call_skew": snap.options.put_call_skew,
+                    "rich_vs_fit_spread": snap.options.rich_vs_fit_spread,
                     "is_expiry_day": snap.options.is_expiry_day,
                     "book_flip_conflict": snap.options.book_flip_conflict,
                     "gex_dex_conflict": snap.options.gex_dex_conflict,

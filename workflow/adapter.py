@@ -76,18 +76,26 @@ def _compute_signed_bs_greeks(
     lot_size: int,
     now_ist: datetime,
 ) -> Dict[str, Optional[float]]:
-    """Compute signed portfolio Vanna & Charm from long-format ``DashboardData.contracts``.
+    """Compute signed portfolio Vanna, Charm & 0DTE GEX from ``DashboardData.contracts``.
 
     Convention: ``short_call_short_put`` (both legs written -> ``-oi * greek``).
       * ``charm_net < 0`` => dealer delta falls with time => buy-to-rehedge (supportive drift).
       * ``charm_net > 0`` => dealer delta rises with time => sell-to-rehedge (suppressive drag).
+      * ``gex_0dte`` matches ``gex.core`` exactly: call_mag - put_mag, scaled by
+        ``lot_size * spot^2 * 0.01`` (POSITIVE = call-heavy, NEGATIVE = put-heavy).
     """
-    out: Dict[str, Optional[float]] = {"vanna": None, "charm": None, "dte_days": None, "atm_iv_pct": None}
+    out: Dict[str, Optional[float]] = {
+        "vanna": None,
+        "charm": None,
+        "gex_0dte": None,
+        "dte_days": None,
+        "atm_iv_pct": None,
+    }
     if contracts is None or spot <= 0:
         return out
     try:
         import numpy as np
-        from gex.bs import bs_charm, bs_vanna
+        from gex.bs import bs_charm, bs_gamma, bs_vanna
 
         rows = (
             contracts.to_dict("records")
@@ -97,8 +105,14 @@ def _compute_signed_bs_greeks(
         if not rows:
             return out
         r_rate = float(getattr(config, "WORKFLOW_INR_RISK_FREE_RATE", 0.068))
+        q_yield = float(getattr(config, "WORKFLOW_DIVIDEND_YIELD", 0.0))
+        today_d = now_ist.astimezone(IST).date()
+        gex_scale = float(spot) * float(spot) * 0.01 * float(lot_size)
         vanna_sum = 0.0
         charm_sum = 0.0
+        gex_0dte_call = 0.0
+        gex_0dte_put = 0.0
+        saw_0dte = False
         min_dte_days: Optional[float] = None
         atm_dist = float("inf")
         atm_iv_dec: Optional[float] = None
@@ -112,10 +126,12 @@ def _compute_signed_bs_greeks(
 
             # Resolve fractional T to 15:30 IST expiry close (fallback to row["T"] if present)
             t_years: Optional[float] = None
+            is_0dte_row = False
             exp = row.get("expiry")
             if exp is not None and str(exp).strip():
                 try:
                     exp_date = datetime.fromisoformat(str(exp)[:10]).date()
+                    is_0dte_row = (exp_date == today_d)
                     close_dt = datetime(exp_date.year, exp_date.month, exp_date.day, 15, 30, tzinfo=IST)
                     secs = max(60.0, (close_dt - now_ist.astimezone(IST)).total_seconds())
                     t_years = secs / (365.0 * 86400.0)
@@ -128,6 +144,7 @@ def _compute_signed_bs_greeks(
                 if t_col and t_col > 0:
                     t_years = t_col
                     dte_d = t_col * 365.0
+                    is_0dte_row = (dte_d <= 0.75)
                     min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
                 else:
                     continue
@@ -142,34 +159,49 @@ def _compute_signed_bs_greeks(
             if opt_t in ("C", "CE", "CALL"):
                 oi = _safe_float(row.get("oi")) or 0.0
                 if oi > 0:
-                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=0.0))
-                    c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="C"))
+                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=q_yield))
+                    c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="C"))
                     vanna_sum += (-oi) * v * lot_size
                     charm_sum += (-oi) * c * lot_size
+                    if is_0dte_row:
+                        g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
+                        gex_0dte_call += oi * g * gex_scale
+                        saw_0dte = True
                     saw_any = True
             elif opt_t in ("P", "PE", "PUT"):
                 oi = _safe_float(row.get("oi")) or 0.0
                 if oi > 0:
-                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=0.0))
-                    c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="P"))
+                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=q_yield))
+                    c = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="P"))
                     vanna_sum += (-oi) * v * lot_size
                     charm_sum += (-oi) * c * lot_size
+                    if is_0dte_row:
+                        g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
+                        gex_0dte_put += oi * g * gex_scale
+                        saw_0dte = True
                     saw_any = True
             else:
                 coi = _safe_float(row.get("call_oi")) or 0.0
                 poi = _safe_float(row.get("put_oi")) or 0.0
                 if coi > 0 or poi > 0:
-                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=0.0))
-                    cc = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="C"))
-                    cp = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=0.0, option_type="P"))
+                    v = float(bs_vanna(spot, k, t_years, iv, r=r_rate, q=q_yield))
+                    cc = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="C"))
+                    cp = float(bs_charm(spot, k, t_years, iv, r=r_rate, q=q_yield, option_type="P"))
                     vanna_sum += (-coi - poi) * v * lot_size
                     charm_sum += (-coi * cc - poi * cp) * lot_size
+                    if is_0dte_row:
+                        g = float(bs_gamma(spot, k, t_years, iv, r=r_rate, q=q_yield))
+                        gex_0dte_call += coi * g * gex_scale
+                        gex_0dte_put += poi * g * gex_scale
+                        saw_0dte = True
                     saw_any = True
 
         if saw_any and np.isfinite(vanna_sum):
             out["vanna"] = round(vanna_sum, 2)
         if saw_any and np.isfinite(charm_sum):
             out["charm"] = round(charm_sum, 2)
+        if saw_0dte and np.isfinite(gex_0dte_call - gex_0dte_put):
+            out["gex_0dte"] = round(gex_0dte_call - gex_0dte_put, 2)
         out["dte_days"] = round(min_dte_days, 4) if min_dte_days is not None else None
         out["atm_iv_pct"] = round(atm_iv_dec * 100.0, 2) if atm_iv_dec is not None else None
     except Exception as exc:
@@ -249,6 +281,8 @@ class CockpitWorkflowAdapter:
         self.engine = engine
         self.wall_tracker = SyntheticWallTracker()
         self._daily_hist_cache: Dict[Tuple[str, str], Tuple[List[Candle], List[Candle], List[Candle], Optional[float]]] = {}
+        self._open_iv_cache: Dict[Tuple[str, str], float] = {}
+        self._sentinel_oi_miss_ts: Dict[Tuple[str, str], float] = {}
 
     def build_snapshot_from_cockpit(self, symbol: IndexSymbol | str) -> Optional[MarketSnapshot]:
         key = config.index_key(symbol.value if isinstance(symbol, IndexSymbol) else str(symbol))
@@ -301,6 +335,32 @@ class CockpitWorkflowAdapter:
                 )
                 atm_iv_raw = _safe_float(getattr(dash, "atm_iv", None))
                 atm_iv_pct = (_norm_iv_decimal(atm_iv_raw) * 100.0) if _norm_iv_decimal(atm_iv_raw) else gk["atm_iv_pct"]
+                iv_chg_open = 0.0
+                if atm_iv_pct is not None and atm_iv_pct > 0:
+                    ok_key = (key, s_date)
+                    if ok_key not in self._open_iv_cache:
+                        self._open_iv_cache = {k: v for k, v in self._open_iv_cache.items() if k[1] == s_date}
+                        self._open_iv_cache[ok_key] = float(atm_iv_pct)
+                    iv_chg_open = round(float(atm_iv_pct) - self._open_iv_cache[ok_key], 2)
+
+                # Reuse analytics.iv_skew.skew_25delta for 25d skew & term structure
+                front_iv_pct: Optional[float] = None
+                back_iv_pct: Optional[float] = None
+                put_call_skew_pct: Optional[float] = None
+                try:
+                    from analytics.iv_skew import skew_25delta
+                    sk = skew_25delta(getattr(dash, "contracts", None), float(spot_px or 0.0))
+                    if isinstance(sk, dict):
+                        nf = _norm_iv_decimal(_safe_float(sk.get("near_atm_iv")))
+                        nb = _norm_iv_decimal(_safe_float(sk.get("next_atm_iv")))
+                        front_iv_pct = round(nf * 100.0, 2) if nf else None
+                        back_iv_pct = round(nb * 100.0, 2) if nb else None
+                        sk_raw = _safe_float(sk.get("skew_25d"))
+                        if sk_raw is not None:
+                            put_call_skew_pct = round(sk_raw * (100.0 if abs(sk_raw) <= 1.5 else 1.0), 2)
+                except Exception as exc:
+                    log.debug("skew_25delta skipped for %s: %s", key, exc)
+
                 is_exp = False
                 try:
                     from data.expiry import next_monthly_expiry, next_weekly_expiry
@@ -314,8 +374,17 @@ class CockpitWorkflowAdapter:
                 except Exception as exc:
                     log.debug("expiry check failed for %s: %s", key, exc)
 
+                gex_0dte = gk["gex_0dte"] if (spec.has_weekly or is_exp) else None
+                all_minus_0dte = (
+                    round(net_gex - gex_0dte, 2)
+                    if (net_gex is not None and gex_0dte is not None)
+                    else None
+                )
+
                 opts = OptionsContext(
                     net_gex=net_gex,
+                    gex_0dte=gex_0dte,
+                    all_minus_0dte_gex=all_minus_0dte,
                     net_dex=_safe_float(getattr(rv, "total_net_dex", None)),
                     gamma_flip=_safe_float(getattr(rv, "flip", None)),
                     call_wall=_safe_float(getattr(rv, "call_wall", None)),
@@ -324,6 +393,10 @@ class CockpitWorkflowAdapter:
                     charm_net=gk["charm"],
                     vanna_net=gk["vanna"],
                     atm_iv=round(atm_iv_pct, 2) if atm_iv_pct is not None else None,
+                    iv_change_since_open=iv_chg_open,
+                    front_iv=front_iv_pct,
+                    back_iv=back_iv_pct,
+                    put_call_skew=put_call_skew_pct,
                     dte_days=gk["dte_days"],
                     is_expiry_day=is_exp,
                     book_flip_conflict=bool(getattr(rv, "conflict", False)),
@@ -509,8 +582,8 @@ class CockpitWorkflowAdapter:
                     depth_tier = DepthTier.MBP_20
                 elif lvls > 0:
                     depth_tier = DepthTier.MBP_5
-                if slice_cnt < 500:
-                    depth_tier = DepthTier.THIN if spec.exchange.upper() == "BSE" else depth_tier
+                if 0 < slice_cnt < 500:
+                    depth_tier = DepthTier.THIN
                 traded_by_px: Dict[float, float] = {}
                 for pr in (tip.get("prints") or []):
                     p_px = _safe_float(pr.get("px"))
@@ -551,12 +624,16 @@ class CockpitWorkflowAdapter:
         # 7. Flow state (VWAP/TWAP/±2σ, RelVol, CVD swings, Intraday OI delta, NIFTY-scoped breadth)
         oi_delta = _read_intraday_futures_oi_delta(key, s_date)
         if oi_delta is None:
-            if sent_oi_delta is None:
+            oi_key = (key, s_date)
+            last_miss = self._sentinel_oi_miss_ts.get(oi_key, 0.0)
+            if sent_oi_delta is None and (now_ep - last_miss) >= 60.0:
                 try:
                     from .historical_loader import load_sentinel_5m_bars_for_day
                     _, _, sent_oi_delta = load_sentinel_5m_bars_for_day(key, s_date)
                 except Exception:
                     pass
+                if sent_oi_delta is None:
+                    self._sentinel_oi_miss_ts[oi_key] = now_ep
             oi_delta = sent_oi_delta
         breadth = _read_heavyweights_breadth(key)
         flow = compute_flow_state_from_bars(

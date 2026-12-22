@@ -17,6 +17,7 @@
     symbol: "NIFTY",
     subview: "overview",
     data: null,
+    outcomes: null,
     notifications: [],
     sevFilter: "ALL",
     catFilter: "ALL",
@@ -92,13 +93,15 @@
     const seq = ++st.reqSeq;
     const reqSym = st.symbol;
     try {
-      const [sr, nr] = await Promise.all([
+      const [sr, nr, or] = await Promise.all([
         fetch(`/api/workflow/state?symbol=${encodeURIComponent(reqSym)}`),
         fetch(`/api/workflow/notifications?symbol=${encodeURIComponent(reqSym)}&limit=100`),
+        fetch(`/api/workflow/outcomes?symbol=${encodeURIComponent(reqSym)}&limit=50`),
       ]);
       // Ignore stale responses after a rapid symbol switch
       if (seq !== st.reqSeq || reqSym !== st.symbol) return;
       if (sr.ok) st.data = await sr.json();
+      if (or.ok) st.outcomes = await or.json();
       if (nr.ok) {
         const nj = await nr.json();
         st.notifications = nj.events || [];
@@ -214,8 +217,10 @@
           <div class="wf-grid-2">
             <div class="wf-kv"><div class="wf-kv-lbl">GEX × Charm</div><div class="wf-kv-val">${esc(o.charm_quadrant || "—")}</div></div>
             <div class="wf-kv"><div class="wf-kv-lbl">Vanna × IV</div><div class="wf-kv-val">${esc(o.vanna_quadrant || "—")}</div></div>
-            <div class="wf-kv"><div class="wf-kv-lbl">ATM IV / Rank</div><div class="wf-kv-val wf-mono">${o.atm_iv != null ? `${fmt(o.atm_iv, 1)}%` : "—"} / ${o.iv_rank != null ? fmt(o.iv_rank, 0) : "—"}</div></div>
+            <div class="wf-kv"><div class="wf-kv-lbl">ATM IV / Δ Open</div><div class="wf-kv-val wf-mono">${o.atm_iv != null ? `${fmt(o.atm_iv, 1)}%` : "—"} / ${o.iv_change_since_open != null ? `${o.iv_change_since_open >= 0 ? "+" : ""}${fmt(o.iv_change_since_open, 1)}` : "—"}</div></div>
             <div class="wf-kv"><div class="wf-kv-lbl">Rule of 16 / 1 IV Unit</div><div class="wf-kv-val wf-mono">${o.expected_daily_move ? `±${fmt(o.expected_daily_move, 1)} / ${fmt(o.iv_unit, 1)}` : "—"}</div></div>
+            <div class="wf-kv"><div class="wf-kv-lbl">Front / Back IV · 25d Skew</div><div class="wf-kv-val wf-mono">${o.front_iv != null ? fmt(o.front_iv, 1) : "—"} / ${o.back_iv != null ? fmt(o.back_iv, 1) : "—"} · ${o.put_call_skew != null ? `${o.put_call_skew >= 0 ? "+" : ""}${fmt(o.put_call_skew, 1)}` : "—"}</div></div>
+            <div class="wf-kv"><div class="wf-kv-lbl">0DTE GEX / All−0DTE</div><div class="wf-kv-val wf-mono">${o.gex_0dte != null ? fmt(o.gex_0dte / 1e7, 1) : "—"} / ${o.all_minus_0dte_gex != null ? fmt(o.all_minus_0dte_gex / 1e7, 1) : "—"} Cr</div></div>
           </div>
         </div>
         <div class="wf-card">
@@ -336,7 +341,7 @@
             <div class="wf-title">Synthetic MBP Walls &amp; Depth Tier</div>
             <span class="wf-badge ${sensexWarn ? "warn" : "info"}">${esc(d.depth_tier || "—")}</span>
           </div>
-          ${sensexWarn ? `<div class="wf-badge warn" style="margin-bottom:8px;white-space:normal">BSE F&amp;O uses 5-level Full feed — pulled-wall alerts downgraded to low confidence.</div>` : ""}
+          ${sensexWarn ? `<div class="wf-badge warn" style="margin-bottom:8px;white-space:normal">${esc(d.depth_tier)} (${fmt(d.depth_slice_count || 0, 0)} slices) — pulled-wall alerts downgraded to low confidence.</div>` : ""}
           ${walls.length ? walls.map((w) => `<div class="wf-level-row wf-mono"><span>${esc(w.side)} ${fmt(w.price, 1)}</span><span class="wf-badge ${w.status === "PULLED" ? "warn" : "ok"}">${esc(w.status)}</span></div>`).join("") : `<div class="wf-sub">No active synthetic iceberg or pulled-wall events.</div>`}
         </div>
       </div>
@@ -407,6 +412,52 @@
           <span class="wf-badge ${d.gates && d.gates.mc_drift ? "err" : "ok"}">${(d.closed_trade_r_results || []).length} closed trades</span>
         </div>
         <div class="wf-mc-box"><canvas id="wf-mc-canvas" style="width:100%;height:100%;display:block"></canvas></div>
+      </div>
+      ${renderOutcomesPanel()}`;
+  }
+
+  function renderOutcomesPanel() {
+    const out = st.outcomes || {};
+    const sum = out.summary || {};
+    const rows = out.outcomes || [];
+    const hBadge = (lbl, h) => {
+      const s = sum[h] || {};
+      const wr = s.win_rate != null ? `${Math.round(Number(s.win_rate) * 100)}%` : "—";
+      const avg = s.avg_pts != null ? `${Number(s.avg_pts) >= 0 ? "+" : ""}${fmt(s.avg_pts, 1)}` : "—";
+      const cls = s.n > 0 ? (Number(s.avg_pts) > 0 ? "ok" : "err") : "";
+      return `<div class="wf-kv"><div class="wf-kv-lbl">${esc(lbl)} (n=${s.n ?? 0})</div><div class="wf-kv-val wf-mono"><span class="wf-badge ${cls}">${wr} · ${avg}</span></div></div>`;
+    };
+    return `
+      <div class="wf-card">
+        <div class="wf-topbar" style="margin-bottom:8px">
+          <div class="wf-title">Signal Outcomes (Forward Pts, Live Tracker)</div>
+          <span class="wf-badge wf-mono">${out.count ?? 0} signals</span>
+        </div>
+        <div class="wf-grid-2" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:8px">
+          ${hBadge("+5m", "5m")}
+          ${hBadge("+15m", "15m")}
+          ${hBadge("+30m", "30m")}
+          ${hBadge("EOD", "eod")}
+        </div>
+        <div class="wf-table-wrap">
+          <table class="wf-table">
+            <thead><tr><th>Time (IST)</th><th>Signal</th><th>Dir</th><th>Entry</th><th>+5m</th><th>+15m</th><th>+30m</th><th>EOD</th><th>MFE / MAE</th></tr></thead>
+            <tbody>
+              ${rows.length ? rows.slice(0, 15).map((r) => `
+                <tr>
+                  <td class="wf-mono">${esc(String(r.signal_ts || "").slice(5, 16).replace("T", " "))}</td>
+                  <td class="wf-mono">${esc(r.dedupe_key)}</td>
+                  <td><span class="wf-badge ${r.direction === "LONG" ? "ok" : "err"}">${esc(r.direction)}</span></td>
+                  <td class="wf-mono">${fmt(r.entry_price, 1)}</td>
+                  <td class="wf-mono">${fmt(r.ret_5m, 1)}</td>
+                  <td class="wf-mono">${fmt(r.ret_15m, 1)}</td>
+                  <td class="wf-mono">${fmt(r.ret_30m, 1)}</td>
+                  <td class="wf-mono">${fmt(r.ret_eod, 1)}</td>
+                  <td class="wf-mono">${fmt(r.mfe_pts, 1)} / ${fmt(r.mae_pts, 1)}</td>
+                </tr>`).join("") : `<tr><td colspan="9" class="wf-sub">No recorded SIGNAL events for ${esc(st.symbol)} yet.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
       </div>`;
   }
 
@@ -594,7 +645,7 @@
           </div>
           <div class="wf-badges">
             <span class="wf-badge ${futCls} wf-mono">${d.has_valid_futures ? `FUT ${d.basis >= 0 ? "+" : ""}${fmt(d.basis, 1)} · ${fmt(d.futures_feed_age_sec, 1)}s` : "FUT UNAVAILABLE"}</span>
-            <span class="wf-badge ${depthCls} wf-mono">DEPTH: ${esc(d.depth_tier)}</span>
+            <span class="wf-badge ${depthCls} wf-mono">DEPTH: ${esc(d.depth_tier)}${d.depth_slice_count ? ` (${fmt(d.depth_slice_count, 0)})` : ""}</span>
             <button id="wf-refresh-btn" class="wf-btn">Refresh</button>
           </div>
         </div>
