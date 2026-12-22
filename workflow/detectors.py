@@ -803,6 +803,22 @@ class OrderFlowAndWallEngine:
                     kb_source="td_K0Bn-_S8",
                 )
 
+        # Stop-Run CVD spike pitfall warning
+        if fl.cvd_spike_only_at_break:
+            pitfalls.append("STOP_RUN_CVD_SPIKE")
+            log.emit(
+                timestamp=ts,
+                symbol=snapshot.symbol,
+                phase=phase,
+                severity=Severity.WARNING,
+                category=Category.PITFALL,
+                title="Stop-Run CVD Spike at Break",
+                message="Vertical CVD spike concentrated only at break price — trap/stop-run risk without sustained follow-through.",
+                dedupe_key="stop_run_cvd_spike",
+                cooldown_seconds=600,
+                kb_source="zyESydYaySE",
+            )
+
         # Intraday OI + CVD 4-quadrant matrix
         if fl.futures_oi_change is not None and fl.cvd_swing_trend in ("HH", "HL", "LH", "LL"):
             cvd_up = fl.cvd_swing_trend in ("HH", "HL")
@@ -938,26 +954,62 @@ class OrderFlowAndWallEngine:
         # 3-Check Breakout Filter + IB15 WHERE/IF/WHEN + Gamma x Charm matrix (VHg75UuIOBg / 2xHSakFev-M)
         self._check_breakout_filter(snapshot, state, fp, config, spec, phase, ts, log)
 
-        # Zero-Gamma Flip Momentum Setup (vT3javtAde8)
+        # Zero-Gamma Flip Momentum Setup (vT3javtAde8) — both breakdown & upside reclaim/break
         fl_fut = snapshot.spot_to_futures(snapshot.options.gamma_flip)
         if (
             fl_fut is not None
             and snapshot.options.net_gex is not None
-            and snapshot.options.net_gex < 0
             and prev_fp is not None
-            and prev_fp.close >= fl_fut
-            and fp.close < fl_fut
             and (fp.high - fp.low) > 1.2 * max(0.01, prev_fp.high - prev_fp.low)
         ):
-            log.emit(
-                timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                severity=Severity.SIGNAL, category=Category.SETUP,
-                title="Zero-Gamma Flip Breakdown Momentum",
-                message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
-                dedupe_key="flip_momentum_down", cooldown_seconds=600,
-                evidence={"direction": "SHORT", "entry_price": fp.close, "flip": fl_fut},
-                kb_source="vT3javtAde8",
-            )
+            if snapshot.options.net_gex < 0 and prev_fp.close >= fl_fut and fp.close < fl_fut:
+                log.emit(
+                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                    severity=Severity.SIGNAL, category=Category.SETUP,
+                    title="Zero-Gamma Flip Breakdown Momentum",
+                    message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
+                    dedupe_key="flip_momentum_down", cooldown_seconds=600,
+                    evidence={"direction": "SHORT", "entry_price": fp.close, "flip": fl_fut},
+                    kb_source="vT3javtAde8",
+                )
+            elif prev_fp.close <= fl_fut and fp.close > fl_fut and fp.bar_delta > 0:
+                log.emit(
+                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                    severity=Severity.SIGNAL, category=Category.SETUP,
+                    title="Zero-Gamma Flip Upside Reclaim Momentum",
+                    message=f"Expanding-range break above Flip {fl_fut:.1f} with positive delta. Target Call Wall; invalidate on close back below Flip.",
+                    dedupe_key="flip_momentum_up", cooldown_seconds=600,
+                    evidence={"direction": "LONG", "entry_price": fp.close, "flip": fl_fut},
+                    kb_source="vT3javtAde8",
+                )
+
+        # 3 Judges: 1.15 IV-Unit Stretch Reversion & Iceberg Break ("The Ice Broke")
+        if state.iv_unit and state.iv_unit > 0 and snapshot.flow.vwap is not None:
+            stretch_units = (fp.close - snapshot.flow.vwap) / state.iv_unit
+            if abs(stretch_units) >= 1.15:
+                s_dir = "ABOVE" if stretch_units > 0 else "BELOW"
+                log.emit(
+                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                    severity=Severity.ACTIONABLE, category=Category.LEVEL,
+                    title=f"3 Judges Stretch: {stretch_units:+.2f} IV-Units {s_dir} VWAP",
+                    message=f"Price stretched beyond 1.15 IV-Units ({1.15 * state.iv_unit:.1f} pts) from VWAP {snapshot.flow.vwap:.1f} — watch exhaustion/mean-reversion.",
+                    dedupe_key=f"iv_unit_stretch_{s_dir}", cooldown_seconds=1800,
+                    evidence={"iv_units": round(stretch_units, 2), "iv_unit_pts": round(state.iv_unit, 2)},
+                    kb_source="td_K0Bn-_S8",
+                )
+            for hev in snapshot.heatmap_events:
+                if hev.status == "ICEBERG" and not hev.low_confidence:
+                    if abs(fp.close - hev.price) >= 1.0 * state.iv_unit:
+                        b_dir = "UP" if fp.close > hev.price else "DOWN"
+                        log.emit(
+                            timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                            severity=Severity.ACTIONABLE, category=Category.SETUP,
+                            title=f"The Ice Broke ({b_dir}) — ≥1.0 IV-Unit Past Iceberg",
+                            message=f"Closed {abs(fp.close - hev.price):.1f} pts beyond iceberg @ {hev.price:.1f} (1.15 IV-Unit stop={1.15 * state.iv_unit:.1f} pts).",
+                            dedupe_key=f"ice_broke_{b_dir}_{int(round(hev.price))}", cooldown_seconds=1800,
+                            evidence={"iceberg_price": hev.price, "iv_unit_pts": round(state.iv_unit, 2)},
+                            kb_source="td_K0Bn-_S8",
+                        )
 
         # Next-candle resolution for pending Big-Trade Bubble (8 Punch Patterns)
         if state.pending_deep_trade is not None:
@@ -1092,10 +1144,16 @@ class OrderFlowAndWallEngine:
         prof = snapshot.profile
         sweep_lvls = [
             ("PD_VAL", prof.pd_val, "LOW"),
+            ("PDL", prof.pd_low, "LOW"),
             ("ONL", prof.overnight_low, "LOW"),
             ("PD_VAH", prof.pd_vah, "HIGH"),
+            ("PDH", prof.pd_high, "HIGH"),
             ("ONH", prof.overnight_high, "HIGH"),
         ]
+        for eq_px in (prof.equal_lows or []):
+            sweep_lvls.append(("EQL", eq_px, "LOW"))
+        for eq_px in (prof.equal_highs or []):
+            sweep_lvls.append(("EQH", eq_px, "HIGH"))
         # Start watch when bar pokes beyond key level & rejects back inside with absorption
         pulled_nearby = any(e.status == "PULLED" and not e.low_confidence for e in snapshot.heatmap_events)
         for nm, px, side in sweep_lvls:
@@ -1194,6 +1252,26 @@ class OrderFlowAndWallEngine:
                 dedupe_key=f"ib15_bo_{dir_s}", cooldown_seconds=900,
                 kb_source="VHg75UuIOBg",
             )
+        elif fl.relative_volume < 0.85:
+            # Light-volume retest holding broken IB15 edge
+            if broke_up and abs(fp.low - prof.ib15_high) <= spec.level_proximity_pts:
+                log.emit(
+                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                    severity=Severity.ACTIONABLE, category=Category.SETUP,
+                    title="IB15 Light-Volume Retest Hold (UP)",
+                    message=f"RelVol {fl.relative_volume:.2f}× retest held broken IB15_H {prof.ib15_high:.1f}.",
+                    dedupe_key="ib15_retest_UP", cooldown_seconds=900,
+                    kb_source="VHg75UuIOBg",
+                )
+            elif broke_dn and abs(fp.high - prof.ib15_low) <= spec.level_proximity_pts:
+                log.emit(
+                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                    severity=Severity.ACTIONABLE, category=Category.SETUP,
+                    title="IB15 Light-Volume Retest Hold (DOWN)",
+                    message=f"RelVol {fl.relative_volume:.2f}× retest held broken IB15_L {prof.ib15_low:.1f}.",
+                    dedupe_key="ib15_retest_DOWN", cooldown_seconds=900,
+                    kb_source="VHg75UuIOBg",
+                )
 
     def _classify_punch(self, p: PendingDeepTrade, nxt: FootprintBar) -> Optional[str]:
         bull_close = nxt.close > p.high
@@ -1270,13 +1348,15 @@ class TradeExitMonitor:
                 trade.best_favorable_price = curr_ext
                 made_new_ext = True
 
-            # Symmetric Options Headwind Override (portfolio charm > 0 = sell-drag, < 0 = buy-drift)
+            # Symmetric Options Headwind Override (Charm OR +Vanna vol-crush squeeze against SHORT)
             opt_headwind = False
             if opts.net_gex is not None and opts.net_gex < 0 and opts.charm_net is not None:
                 if is_long and opts.charm_net > 0:
                     opt_headwind = True
                 elif (not is_long) and opts.charm_net < 0:
                     opt_headwind = True
+            if (not is_long) and opts.vanna_net is not None and opts.vanna_net > 0 and opts.iv_change_since_open <= -1.5:
+                opt_headwind = True
 
             # Trap 1: Smoke Break (low volume, aligned delta -> HOLD)
             if rel_vol < 0.80 and aligned_delta:

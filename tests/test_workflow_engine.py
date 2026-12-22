@@ -974,3 +974,83 @@ def test_audit_critical_high_fixes(tmp_path: Path):
     tr.prune_symbol(IndexSymbol.NIFTY, 25500.0, 500.0)
     assert (IndexSymbol.NIFTY, "BID", 25500.0) in tr._prev_depth
     assert (IndexSymbol.NIFTY, "BID", 24000.0) not in tr._prev_depth
+
+
+def test_unblocked_prod_feeds_and_missing_detectors(tmp_path: Path):
+    from workflow.adapter import (
+        _detect_equal_extremes,
+        _read_big_money_bubble,
+        _read_option_net_premium_flow,
+        _read_overnight_gap_pct,
+    )
+
+    # 1. Real synced prod DB readers return authentic values without crashing
+    gap = _read_overnight_gap_pct("SENSEX", "2026-12-22")
+    assert isinstance(gap, float) and gap != 0.0
+    prem = _read_option_net_premium_flow("NIFTY", "2026-12-22", Path("data/journal/orderflow_tape.db"))
+    assert prem is not None and prem != 0.0
+    # Verify real big_money.db lookup finds an institutional event on 2026-12-22
+    import sqlite3
+    with sqlite3.connect("file:data/journal/big_money.db?mode=ro", uri=True) as conn:
+        ep_row = conn.execute(
+            "SELECT epoch, price FROM events WHERE symbol='NIFTY' AND day='2026-12-22' AND side IN ('BUY','SELL') ORDER BY qty DESC LIMIT 1"
+        ).fetchone()
+    if ep_row:
+        b_ep, b_px = int(ep_row[0]), float(ep_row[1])
+        sd, qt, zn = _read_big_money_bubble("NIFTY", "2026-12-22", b_ep - 10, b_px - 5, b_px + 20, b_px - 20, b_px - 2)
+        assert sd in ("BUY", "SELL") and qt > 0 and zn in ("TOP_WICK", "BOTTOM_WICK", "BODY")
+
+    # 2. Equal extremes detector finds EQH / EQL clusters
+    bars_eq = [
+        _c("2026-12-22T09:15:00", 25500, 25550, 25450, 25510),
+        _c("2026-12-22T09:20:00", 25510, 25548, 25452, 25520),
+        _c("2026-12-22T09:25:00", 25520, 25530, 25480, 25500),
+        _c("2026-12-22T09:30:00", 25500, 25525, 25475, 25505),
+        _c("2026-12-22T09:35:00", 25505, 25535, 25490, 25515),
+        _c("2026-12-22T09:40:00", 25515, 25540, 25485, 25520),
+    ]
+    eqh, eql = _detect_equal_extremes(bars_eq, 5.0)
+    assert eqh == [25550.0] and eql == [25450.0]
+
+    # 3. flip_momentum_up, iv_unit_stretch, stop_run_cvd_spike, ib15_retest_UP, +Vanna SHORT headwind
+    store = WorkflowStore(db_path=tmp_path / "wf_det.db")
+    eng = IntradayWorkflowEngine(store=store)
+    ts0 = datetime(2026, 12, 22, 10, 30)
+    eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts0, spot_price=25490.0, futures_price=25490.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, vanna_net=1e6, atm_iv=16.0, iv_change_since_open=-2.0),
+        profile=ProfileLevels(ib15_high=25480.0, ib15_low=25420.0, pd_high=25600.0),
+        flow=FlowState(vwap=25470.0, relative_volume=1.0),
+        latest_footprint=FootprintBar(
+            timestamp=ts0, open=25485.0, high=25495.0, low=25482.0, close=25492.0,
+            total_volume=3000.0, bid_volume=1400.0, ask_volume=1600.0, bar_delta=200.0,
+            candle_poc=25490.0, is_closed=True,
+        ),
+    ))
+    ts1 = datetime(2026, 12, 22, 10, 35)
+    t_short = ActiveTrade("TS1", IndexSymbol.NIFTY, "SHORT", 25500.0, 25560.0, lots=1)
+    ev1 = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=25520.0, futures_price=25520.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, vanna_net=1e6, atm_iv=16.0, iv_change_since_open=-2.0),
+        profile=ProfileLevels(ib15_high=25480.0, ib15_low=25420.0, pd_high=25600.0),
+        flow=FlowState(vwap=25470.0, relative_volume=0.75, cvd_spike_only_at_break=True),
+        recent_5m_bars=[
+            _c("2026-12-22T10:30:00", 25485, 25495, 25482, 25492),
+            _c("2026-12-22T10:35:00", 25492, 25525, 25490, 25520),
+        ],
+        latest_footprint=FootprintBar(
+            timestamp=ts1, open=25492.0, high=25525.0, low=25490.0, close=25520.0,
+            total_volume=2000.0, bid_volume=500.0, ask_volume=1500.0, bar_delta=1000.0,
+            candle_poc=25510.0, is_closed=True,
+        ),
+        active_trades=[t_short],
+    ))
+    keys = {e.dedupe_key for e in ev1}
+    assert "stop_run_cvd_spike" in keys
+    assert "flip_momentum_up" in keys
+    assert [e for e in ev1 if e.dedupe_key == "flip_momentum_up"][0].evidence["direction"] == "LONG"
+    assert "iv_unit_stretch_ABOVE" in keys
+    assert "ib15_retest_UP" in keys
+    assert eng.get_state(IndexSymbol.NIFTY).last_exit_verdict == "OPT_HEADWIND_CAUTION"

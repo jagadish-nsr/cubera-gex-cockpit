@@ -221,6 +221,8 @@ class ProfileLevels:
     pd_vah: Optional[float] = None
     pd_poc: Optional[float] = None
     pd_val: Optional[float] = None
+    pd_high: Optional[float] = None
+    pd_low: Optional[float] = None
     tpo_poc: Optional[float] = None
     vpoc: Optional[float] = None
     dev_vah: Optional[float] = None

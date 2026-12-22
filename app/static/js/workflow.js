@@ -251,6 +251,8 @@
             <div class="wf-kv"><div class="wf-kv-lbl">Rule of 16 / 1 IV Unit</div><div class="wf-kv-val wf-mono">${o.expected_daily_move ? `±${fmt(o.expected_daily_move, 1)} / ${fmt(o.iv_unit, 1)}` : "—"}</div></div>
             <div class="wf-kv"><div class="wf-kv-lbl">Front / Back IV · 25d Skew</div><div class="wf-kv-val wf-mono">${o.front_iv != null ? fmt(o.front_iv, 1) : "—"} / ${o.back_iv != null ? fmt(o.back_iv, 1) : "—"} · ${o.put_call_skew != null ? `${o.put_call_skew >= 0 ? "+" : ""}${fmt(o.put_call_skew, 1)}` : "—"}</div></div>
             <div class="wf-kv"><div class="wf-kv-lbl">0DTE GEX / All−0DTE</div><div class="wf-kv-val wf-mono">${o.gex_0dte != null ? fmt(o.gex_0dte / 1e7, 1) : "—"} / ${o.all_minus_0dte_gex != null ? fmt(o.all_minus_0dte_gex / 1e7, 1) : "—"} Cr</div></div>
+            <div class="wf-kv"><div class="wf-kv-lbl">Net Opt Prem Flow / Gap</div><div class="wf-kv-val wf-mono">${o.net_premium_flow != null ? `${o.net_premium_flow >= 0 ? "+" : ""}${fmt(o.net_premium_flow / 1e5, 1)}L` : "—"} / ${d.profile && d.profile.overnight_gap_pct != null ? `${d.profile.overnight_gap_pct >= 0 ? "+" : ""}${fmt(d.profile.overnight_gap_pct, 2)}%` : "—"}</div></div>
+            <div class="wf-kv"><div class="wf-kv-lbl">Archetype / 2P Accept</div><div class="wf-kv-val wf-mono">${esc((d.profile && d.profile.archetype_poc) || "—")} · ${d.profile && d.profile.two_period_accept_above ? "ABOVE" : d.profile && d.profile.two_period_accept_below ? "BELOW" : "IN"}</div></div>
           </div>
         </div>
         <div class="wf-card">
@@ -340,6 +342,8 @@
       </div>
       <div class="wf-card wf-sub">
         IB15: <span class="wf-mono">${fmt(p.ib15_low, 1)} – ${fmt(p.ib15_high, 1)}</span> ·
+        PDH/PDL: <span class="wf-mono">${fmt(p.pd_high, 1)} / ${fmt(p.pd_low, 1)}</span> ·
+        EQH/EQL: <span class="wf-mono">${esc((p.equal_highs || []).join(", ") || "—")} / ${esc((p.equal_lows || []).join(", ") || "—")}</span> ·
         Tails H/L: <span class="wf-mono">${p.has_tail_high ? "YES" : "NO"} / ${p.has_tail_low ? "YES" : "NO"}</span>
         (15:00–15:30 single prints excluded) ·
         Poor H/L (targets only): <span class="wf-mono">${esc((p.poor_highs || []).join(", ") || "—")} / ${esc((p.poor_lows || []).join(", ") || "—")}</span>
@@ -425,8 +429,9 @@
           <div class="wf-grid-3" style="margin-bottom:8px">
             <label class="wf-sub">Max DD (₹)<br><input id="wf-dd" class="wf-input wf-mono" style="width:100%" type="number" value="${st.calc.maxDd}"></label>
             <label class="wf-sub">Stop (pts)<br><input id="wf-stop" class="wf-input wf-mono" style="width:100%" type="number" value="${st.calc.stopPts}"></label>
-            <label class="wf-sub">Inst<br><select id="wf-inst" class="wf-select" style="width:100%"><option value="FUT" ${st.calc.instrument === "FUT" ? "selected" : ""}>FUT</option><option value="OPT" ${st.calc.instrument === "OPT" ? "selected" : ""}>OPT (δ=0.5)</option></select></label>
+            <label class="wf-sub">Inst<br><select id="wf-inst" class="wf-select" style="width:100%"><option value="FUT" ${st.calc.instrument === "FUT" ? "selected" : ""}>FUT</option><option value="OPT" ${st.calc.instrument === "OPT" ? "selected" : ""}>OPT</option></select></label>
           </div>
+          ${st.calc.instrument === "OPT" ? `<div style="margin-bottom:8px"><label class="wf-sub">Option Delta (0.1–1.0)<br><input id="wf-delta" class="wf-input wf-mono" style="width:100%" type="number" step="0.05" min="0.1" max="1.0" value="${st.calc.delta}"></label></div>` : ""}
           <button id="wf-calc-btn" class="wf-btn active" style="margin-bottom:8px">Calculate via /api/workflow/sizing</button>
           ${s ? `<div class="wf-grid-2">
             <div class="wf-kv"><div class="wf-kv-lbl">Budget (1/5 DD)</div><div class="wf-kv-val wf-mono">₹${fmt(s.risk_budget, 0)}</div></div>
@@ -619,6 +624,8 @@
           st.calc.maxDd = Number(document.getElementById("wf-dd").value) || 100000;
           st.calc.stopPts = Number(document.getElementById("wf-stop").value) || 20;
           st.calc.instrument = document.getElementById("wf-inst").value || "FUT";
+          const dEl = document.getElementById("wf-delta");
+          if (dEl) st.calc.delta = Math.max(0.1, Math.min(1.0, Number(dEl.value) || 0.5));
           computeSizing();
         };
       }

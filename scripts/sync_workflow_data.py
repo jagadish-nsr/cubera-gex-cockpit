@@ -84,10 +84,13 @@ def main() -> None:
         shutil.copy2(hw_src, hw_dst)
         print(f"Synced last_heavyweight_snap.json from {hw_src}")
 
-    # 4. Latest option chain snapshots (NIFTY / BANKNIFTY / SENSEX)
+    # 4. Latest option chain snapshots & term snapshots (NIFTY / BANKNIFTY / SENSEX)
     for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
-        for ext in (".pkl", ".meta.json"):
-            name = f"latest_snap_{sym}{ext}"
+        for name in (
+            f"latest_snap_{sym}.pkl",
+            f"latest_snap_{sym}.meta.json",
+            f"latest_term_snap_{sym}.pkl",
+        ):
             src = args.prod / "data" / "journal" / name
             if not src.exists():
                 src = args.dev / "data" / "journal" / name
@@ -95,7 +98,27 @@ def main() -> None:
                 dst = ROOT / "data" / "journal" / name
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-        print(f"Synced latest_snap_{sym}")
+        print(f"Synced latest_snap_{sym} + term snap")
+
+    # 4b. big_money.db (real institutional prints) & market_snapshot.db (gap/auction/VIX history)
+    for db_name in ("big_money.db", "market_snapshot.db"):
+        src = args.prod / "data" / "journal" / db_name
+        if not src.exists():
+            src = args.dev / "data" / "journal" / db_name
+        if _sqlite_backup_ro(src, ROOT / "data" / "journal" / db_name):
+            print(f"Synced data/journal/{db_name} from {src}")
+
+    # 4c. Pre-open digests (overnight/gap context)
+    copied_digests = 0
+    for base in (args.dev, args.prod):
+        jdir = base / "data" / "journal"
+        if jdir.exists():
+            for f in jdir.glob("pre_open_digest_*.json"):
+                out = ROOT / "data" / "journal" / f.name
+                if not out.exists() or f.stat().st_size != out.stat().st_size:
+                    shutil.copy2(f, out)
+                    copied_digests += 1
+    print(f"Synced pre_open_digest_*.json: {copied_digests} files updated")
 
     # 5. Optional: orderflow_tape.db (~1GB)
     if args.include_orderflow:

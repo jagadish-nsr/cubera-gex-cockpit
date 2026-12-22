@@ -245,6 +245,123 @@ def _compute_signed_bs_greeks(
     return out
 
 
+def _read_big_money_bubble(
+    symbol_key: str,
+    session_date: str,
+    bar_start_ep: int,
+    open_px: float,
+    high_px: float,
+    low_px: float,
+    close_px: float,
+) -> Tuple[Optional[str], float, Optional[str]]:
+    """Read dominant institutional print/burst from synced ``data/journal/big_money.db`` for a 5m bar."""
+    bm_path = Path("data") / "journal" / "big_money.db"
+    if not bm_path.exists():
+        return None, 0.0, None
+    try:
+        with sqlite3.connect(f"file:{bm_path.resolve()}?mode=ro", uri=True, timeout=2) as conn:
+            row = conn.execute(
+                """
+                SELECT side, qty, price, bid, ask
+                FROM events
+                WHERE symbol = ? AND day = ? AND epoch >= ? AND epoch < ?
+                ORDER BY qty DESC LIMIT 1
+                """,
+                (symbol_key.upper(), session_date, int(bar_start_ep), int(bar_start_ep) + 300),
+            ).fetchone()
+        if not row:
+            return None, 0.0, None
+        raw_side, qty_v, px_v, bid_v, ask_v = row
+        qty = float(qty_v or 0.0)
+        px = _safe_float(px_v)
+        if qty <= 0 or px is None:
+            return None, 0.0, None
+        side_s = str(raw_side or "").upper().strip()
+        if side_s not in ("BUY", "SELL"):
+            ask_f, bid_f = _safe_float(ask_v), _safe_float(bid_v)
+            if ask_f is not None and px >= ask_f:
+                side_s = "BUY"
+            elif bid_f is not None and px <= bid_f:
+                side_s = "SELL"
+            else:
+                return None, 0.0, None
+        body_hi, body_lo = max(open_px, close_px), min(open_px, close_px)
+        zone = "TOP_WICK" if px > body_hi else ("BOTTOM_WICK" if px < body_lo else "BODY")
+        return side_s, qty, zone
+    except Exception:
+        return None, 0.0, None
+
+
+def _read_overnight_gap_pct(symbol_key: str, session_date: str) -> float:
+    """Read authentic opening gap % from synced ``data/journal/market_snapshot.db``."""
+    ms_path = Path("data") / "journal" / "market_snapshot.db"
+    if not ms_path.exists():
+        return 0.0
+    try:
+        with sqlite3.connect(f"file:{ms_path.resolve()}?mode=ro", uri=True, timeout=2) as conn:
+            row = conn.execute(
+                """
+                SELECT gap_pct FROM market_auctions_history
+                WHERE symbol = ? AND trade_date = ? ORDER BY rowid DESC LIMIT 1
+                """,
+                (symbol_key.upper(), session_date),
+            ).fetchone()
+        val = _safe_float(row[0]) if row else None
+        return round(float(val), 3) if val is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def _read_option_net_premium_flow(symbol_key: str, session_date: str, db_path: Any) -> Optional[float]:
+    """Compute observed option signed delta-premium flow from today's per-strike option footprints."""
+    p = Path(str(db_path)) if db_path else None
+    if p is None or not p.exists():
+        return None
+    try:
+        with sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True, timeout=3) as conn:
+            rows = conn.execute(
+                """
+                SELECT instrument_key, SUM(delta * close)
+                FROM footprint_bars_5m
+                WHERE symbol = ? AND session_date = ? AND instrument_key != ?
+                GROUP BY instrument_key
+                """,
+                (symbol_key.upper(), session_date, f"{symbol_key.upper()}-FUT"),
+            ).fetchall()
+        if not rows:
+            return None
+        total = 0.0
+        for ikey, val in rows:
+            if val is None:
+                continue
+            k_u = str(ikey).upper()
+            if "-CE-" in k_u:
+                total += float(val)
+            elif "-PE-" in k_u:
+                total -= float(val)
+        return round(total, 2)
+    except Exception:
+        return None
+
+
+def _detect_equal_extremes(bars: List[Candle], tol_pts: float) -> Tuple[List[float], List[float]]:
+    """Detect clustered equal highs (EQH) / equal lows (EQL) across closed intraday bars."""
+    if len(bars) < 6 or tol_pts <= 0:
+        return [], []
+    highs = sorted(b.high for b in bars if b.is_closed)
+    lows = sorted(b.low for b in bars if b.is_closed)
+    eqh: List[float] = []
+    eql: List[float] = []
+    # Keep top cluster highs (at least 2 distinct bars within tol_pts)
+    top_h = highs[-1]
+    if sum(1 for h in highs if abs(top_h - h) <= tol_pts) >= 2:
+        eqh.append(round(top_h, 2))
+    bot_l = lows[0]
+    if sum(1 for lo in lows if abs(lo - bot_l) <= tol_pts) >= 2:
+        eql.append(round(bot_l, 2))
+    return eqh, eql
+
+
 def _read_heavyweights_breadth(symbol_key: str) -> float:
     """Compute breadth ratio (-1.0..+1.0) from Nifty-50 heavyweights (scoped to NIFTY only)."""
     if symbol_key != "NIFTY":
@@ -473,6 +590,8 @@ class CockpitWorkflowAdapter:
         pd_vah: Optional[float] = None
         pd_poc: Optional[float] = None
         pd_val: Optional[float] = None
+        pd_high: Optional[float] = None
+        pd_low: Optional[float] = None
         bin_pts_fp = 5.0 if key == "NIFTY" else 20.0
         try:
             from app import footprint, orderbook_tape
@@ -511,6 +630,9 @@ class CockpitWorkflowAdapter:
                         )
                         for pr in p_rows
                     ]
+                    if pd_bars:
+                        pd_high = round(max(b.high for b in pd_bars), 2)
+                        pd_low = round(min(b.low for b in pd_bars), 2)
                     pd_vah, pd_poc, pd_val = compute_prior_day_vp_from_bars(pd_bars, bin_pts_fp)
 
                 rows = conn.execute(
@@ -562,6 +684,20 @@ class CockpitWorkflowAdapter:
                     lot_size=spec.lot_size,
                     is_closed=True,
                 )
+                # Enrich with real institutional print/burst from synced big_money.db
+                bm_side, bm_qty, bm_zone = _read_big_money_bubble(
+                    key, s_date, int(last_r["bar_ts"]),
+                    float(last_r["open"]), float(last_r["high"]),
+                    float(last_r["low"]), float(last_r["close"]),
+                )
+                if bm_side and bm_zone and bm_qty >= float(spec.lot_size * 5):
+                    from dataclasses import replace as _dc_replace
+                    latest_fp = _dc_replace(
+                        latest_fp,
+                        big_trade_side=bm_side,
+                        big_trade_qty=bm_qty,
+                        big_trade_zone=bm_zone,
+                    )
         except Exception as exc:
             log.debug("footprint read skipped for %s: %s", key, exc)
 
@@ -607,12 +743,25 @@ class CockpitWorkflowAdapter:
             log.debug("historical_loader skipped for %s: %s", key, exc)
             m_bars, w_bars, d_bars = [], [], []
 
-        # 5. 30-min TPO & IB on Futures bars + PD levels + developing VPOC + naked POCs
+        # 5. 30-min TPO & IB on Futures bars + PD levels + EQH/EQL + archetype + gap %
         dev_vpoc: Optional[float] = None
         if len(recent_5m) >= 5:
             _, dev_vpoc, _ = compute_prior_day_vp_from_bars(recent_5m, bin_pts_fp)
+        eqh, eql = _detect_equal_extremes(recent_5m, max(bin_pts_fp, spec.strike_step * 0.25))
+        gap_pct = _read_overnight_gap_pct(key, s_date)
         em = (spot_px * (opts.atm_iv / 100.0) / 16.0) if (opts.atm_iv and opts.atm_iv > 0) else None
-        profile = ProfileLevels(pd_vah=pd_vah, pd_poc=pd_poc, pd_val=pd_val, vpoc=dev_vpoc, naked_pocs=naked_pocs)
+        profile = ProfileLevels(
+            pd_vah=pd_vah,
+            pd_poc=pd_poc,
+            pd_val=pd_val,
+            pd_high=pd_high,
+            pd_low=pd_low,
+            vpoc=dev_vpoc,
+            overnight_gap_pct=gap_pct,
+            naked_pocs=naked_pocs,
+            equal_highs=eqh,
+            equal_lows=eql,
+        )
         if recent_5m:
             tpo_sum = analyze_tpo_30m(
                 recent_5m,
@@ -622,6 +771,27 @@ class CockpitWorkflowAdapter:
                 prior_val=pd_val,
             )
             profile = merge_tpo_into_profile(profile, tpo_sum)
+            # Wire classify_customer_archetype at developing POC
+            if tpo_sum.poc is not None and dev_vpoc is not None:
+                from dataclasses import replace as _dc_replace
+                from .tpo30_and_ib import classify_customer_archetype
+                poc_aligned = abs(tpo_sum.poc - dev_vpoc) <= max(bin_pts_fp * 2.0, spec.strike_step * 0.5)
+                arch = classify_customer_archetype(
+                    high_tpo=True,
+                    high_volume=poc_aligned,
+                    single_print=bool(tpo_sum.single_print_zones),
+                )
+                profile = _dc_replace(profile, archetype_poc=arch)
+
+        # Observed signed option delta-premium flow from today's per-strike option footprints
+        try:
+            from app import footprint as _fp_mod
+            net_prem = _read_option_net_premium_flow(key, s_date, getattr(_fp_mod, "_DB_PATH", None))
+            if net_prem is not None:
+                from dataclasses import replace as _dc_replace
+                opts = _dc_replace(opts, net_premium_flow=net_prem)
+        except Exception:
+            pass
 
         # 6. Live DOM synthetic wall events + REAL depth age + REAL slice_count + min_qty floors
         depth_tier = DepthTier.MBP_20 if spec.exchange.upper() == "NSE" else DepthTier.MBP_5
