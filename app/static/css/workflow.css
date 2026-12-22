@@ -301,3 +301,104 @@
   .wf-grid-2,
   .wf-grid-3 { grid-template-columns: 1fr; }
 }
+
+/* Simple/Pro Plain-English Headline, Tooltips & Built-in Guide Drawer */
+.wf-headline {
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--spark);
+  border-radius: var(--r);
+  padding: 12px 15px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.wf-headline.go { border-left-color: var(--go); }
+.wf-headline.warn { border-left-color: var(--warn); }
+.wf-headline.err { border-left-color: var(--stop); }
+.wf-headline-txt { font-size: 13.5px; line-height: 1.45; color: var(--ink); flex: 1; min-width: 220px; }
+.wf-headline-txt strong { font-weight: 700; }
+
+.wf-mode-group {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.wf-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-mute);
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wf-mode-btn.active {
+  background: var(--spark-bg);
+  color: var(--spark);
+}
+
+.wf-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--ink-mute);
+  margin-left: 4px;
+  cursor: help;
+  vertical-align: middle;
+}
+
+.wf-guide-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.62);
+  z-index: 950;
+  display: flex;
+  justify-content: flex-end;
+}
+.wf-guide-drawer {
+  width: min(560px, 95vw);
+  height: 100%;
+  background: var(--surface-1);
+  border-left: 1px solid var(--line-strong);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.wf-guide-head {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wf-guide-body {
+  padding: 14px 16px 28px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--ink);
+}
+.wf-gloss-item {
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.wf-gloss-term { font-weight: 700; color: var(--ink); }
+.wf-gloss-plain { color: var(--spark); font-weight: 600; }
+.wf-gloss-note { font-size: 11.5px; color: var(--ink-mute); margin-top: 2px; }

@@ -12,14 +12,87 @@
     ["POST_MARKET", "Post-Mkt"],
   ];
 
+  const WF_GLOSSARY = [
+    ["PD_VAH / PD_POC / PD_VAL", "Yesterday's High / Mid / Low Fair Zone", "Where 70% of yesterday's volume traded. Edges often react; wait for confirmation."],
+    ["PDH / PDL", "Yesterday's Highest / Lowest Price", "Common stop-loss pools. Watch for quick poke + reclaim (sweep)."],
+    ["IB15 / IB60", "First 15-min / 1-hr Range", "Early auction energy (09:15–09:30 / 09:15–10:15). Wide + heavy selling = trend risk."],
+    ["OPEN_DRIVE_DOWN / UP", "Strong Move Right From the Bell", "Open near high/low + aligned buying/selling. Do NOT blindly fade."],
+    ["DOUBLE_DISTRIBUTION", "Split Day (Two Busy Zones)", "Morning zone + fast gap + afternoon zone. Filling the gap means conviction lost."],
+    ["NORMAL / NON_TREND / TREND", "Day Personality", "Normal = range fades ok; Non-Trend = tiny/slow; Trend = never fight direction."],
+    ["EQH / EQL", "Double Top / Double Bottom", "Equal highs/lows where stops cluster — watch for sweep & reclaim."],
+    ["Tails H / L", "Rejection Wick (30m)", "Strong push-back at an extreme (excludes final 15:00–15:30 noise)."],
+    ["Poor High / Poor Low", "Unfinished Edge", "Target/magnet ONLY — never an entry trigger."],
+    ["2P Accept", "Holding Outside Yesterday's Zone", "Two 30-min brackets accepted outside yesterday's range."],
+    ["Archetype", "Who Built the Level", "Regulars = range; Rush = fast; Camper = weak/breaks; Big Spender = defended."],
+    ["Staircase Radar", "1M / 1W / 1D Trend Alignment", "Clear Sky = favor longs; Storm = favor shorts; Mixed = half size at edges only."],
+    ["Basis (Fut − Spot)", "Futures Minus Cash Index", "Options sit on Spot; volume sits on Futures. All walls auto-shift by +basis."],
+    ["short_call_short_put / GEX", "Options Positioning Map", "Call−Put gamma (+ Call-heavy calmer, − Put-heavy jumpy). Hedging is unmeasured & OI lags."],
+    ["0DTE / All − 0DTE", "Today's Expiry vs Later Expiries", "On Tue NIFTY / Thu SENSEX, today's contracts dominate; All−0DTE previews tomorrow."],
+    ["Charm Support / Suppress", "Time-Decay Drift Estimate", "Support opposes downside breaks; Suppress opposes upside breaks (unmeasured estimate)."],
+    ["Vanna × IV", "Reaction to Volatility Change", "+Vanna + falling IV can squeeze shorts; −Vanna + rising IV = snap-back watch."],
+    ["Rule of 16 / 1 IV Unit", "Expected Day Move / Noise Step", "Spot × IV% ÷ 16 = expected daily range; ÷ 9 = 1 normal noise step for stops."],
+    ["25d Skew / Front vs Back IV", "Fear Balance & Near vs Next IV", "Positive skew = puts cost more than calls. Front > Back = stressed market."],
+    ["The Catch / The Stall", "Buyers Absorbing / Rally Stalling", "Completed 5m confirmation at a marked support (Catch) or resistance (Stall)."],
+    ["Candle POC Drop Trap", "Trapped Buyers at Resistance", "Price closes back below prior bar's busiest price near a top level."],
+    ["CVD / OI + CVD", "Who's Pushing + New Money?", "OI↑+CVD↑ New Longs; OI↑+CVD↓ New Shorts; OI↓+CVD↑ Short Covering (fade risk)."],
+    ["Iceberg / Pulled Wall", "Hidden Reload / Vanished Order", "Amber 5L_MBP or THIN depth means lower confidence — treat as hint only."],
+    ["Liquidity Sweep (3/3)", "Confirmed Fake-Out", "Poke past key level + not pulled + held back inside for 30 min (6×5m bars)."],
+    ["Deep-Trade Punch", "Big Print Follow-Through", "Next 5m bar confirms whether a large institutional trade won or got trapped."],
+    ["3 Judges (1.15 IV-Unit)", "Overstretched / Ice Broke", "≥1.15 noise units from VWAP = stretched; ≥1.0 past iceberg = wall broken."],
+    ["Smoke Break / Loud Room", "Quiet Pause / Heavy Effort Stalled", "Smoke Break = Hold; 2 heavy aligned bars going nowhere = Exit check."],
+    ["1/5 Max DD & Freeze Split", "Risk Cap & Order Slicing", "Max risk = DD ÷ 5, max 2/day, whole lots only (NIFTY 1755, BNF 600, SX 1000)."],
+    ["Monte Carlo Cone", "Losing-Streak Stress Test", "Flags CRITICAL if live closed-trade drawdown breaches normal expectations."],
+  ];
+
+  const WF_PLAIN_GATE = {
+    WAITING: "Waiting for data",
+    MID_RANGE: "Middle of range — wait",
+    FUT_STALE: "Futures feed paused",
+    HALTED: "Paused (feed stale)",
+    WATCHING: "Watching live tape",
+    WATCHING_LEVEL: "At level — awaiting bar",
+    CLOSED_MID_RANGE: "Closed (not at a level)",
+    INITIATIVE_BLOCK: "Fast sell drive — skip",
+    THE_CATCH: "Buyers absorbing!",
+    THE_STALL: "Rally stalling!",
+    CALL_HEAVY_CALM: "Calm / Range-Friendly",
+    PUT_HEAVY_EXPAND: "Jumpy / Big-Move Risk",
+    CONFLICT_DESIZE: "Mixed — Cut Size",
+    MIXED_WAIT: "Mixed / Neutral",
+    DEGRADED: "Options data paused",
+    HOLD: "OK — Hold",
+    NO_POSITION: "No open trade",
+    SMOKE_BREAK_HOLD: "Quiet pause — Hold",
+    OPT_HEADWIND_CAUTION: "Options headwind — tighten",
+    LOUD_ROOM_EXIT: "Stalled! Check exit",
+  };
+
+  const WF_PLAIN_DAY = {
+    NORMAL: "Range Day (edges)",
+    NON_TREND: "Quiet / Tight Day",
+    NORMAL_VARIATION: "1-Side Drift Day",
+    TREND: "Strong Trend Day",
+    NEUTRAL_CENTER: "Choppy Both-Sides",
+    NEUTRAL_EXTREME: "Reversal-at-Edge Day",
+    DOUBLE_DISTRIBUTION: "Split Day (2 zones)",
+  };
+
+  const tip = (txt) => `<span class="wf-tip" title="${esc(txt)}" aria-label="${esc(txt)}">?</span>`;
+  const plain = (map, val) => (st.mode === "simple" && map[val] ? map[val] : (val || "—"));
+
+  const _savedMode = (() => { try { return localStorage.getItem("wf_view_mode") || "simple"; } catch (_) { return "simple"; } })();
+
   const st = {
     active: false,
+    mode: _savedMode === "pro" ? "pro" : "simple",
+    guideOpen: false,
+    guideQuery: "",
     symbol: "NIFTY",
     subview: "overview",
     data: null,
     outcomes: null,
     notifications: [],
-    sevFilter: "ALL",
+    sevFilter: "IMPORTANT",
     catFilter: "ALL",
     expandedKey: null,
     es: null,
@@ -179,6 +252,101 @@
     renderSubview();
   }
 
+  function renderHeadline(d) {
+    const g = d.gates || {};
+    const futBad = isFutStale(d);
+    const p = d.profile || {};
+    const phase = d.phase || "";
+    const trades = `${g.trades_today ?? 0}/${g.max_trades ?? 2}`;
+
+    let cls = "";
+    let tag = "WAIT";
+    let msg = "";
+
+    if (phase === "POST_MARKET") {
+      tag = "MARKET CLOSED";
+      msg = `Session ended. Review today's Signal Outcomes and update any open trades in Exit Monitor. Trades used: <strong>${trades}</strong>.`;
+    } else if (phase === "CLOSING_SESSION") {
+      cls = "warn";
+      tag = "NO NEW TRADES";
+      msg = `Closing adjustment window (15:30–15:40 IST) — F&O entries halted. Review unfinished magnets for tomorrow.`;
+    } else if (futBad) {
+      cls = "err";
+      tag = "FEED PAUSED";
+      msg = `Futures live price is missing or delayed — order flow is paused. Never guess from Spot index.`;
+    } else if (g.mc_drift || g.exit === "LOUD_ROOM_EXIT") {
+      cls = "err";
+      tag = "CHECK RISK NOW";
+      msg = g.exit === "LOUD_ROOM_EXIT"
+        ? `An open trade stalled on 2 heavy bars without making progress — inspect Exit Monitor immediately.`
+        : `Recent closed trades breached normal drawdown expectations — pause trading and review.`;
+    } else if (g.trigger === "THE_CATCH" || g.trigger === "THE_STALL") {
+      cls = "go";
+      tag = "SETUP READY TO CHECK";
+      msg = `${g.trigger === "THE_CATCH" ? "Buyers absorbed selling at support" : "Rally stalled at resistance"} (${esc(plain(WF_PLAIN_GATE, g.map))}). Backdrop: <strong>${esc(plain(WF_PLAIN_GATE, g.weather_label))}</strong>. Check stop beyond strike & room to target — you confirm. Trades used: <strong>${trades}</strong>.`;
+    } else if (g.map && g.map.startsWith("AT_")) {
+      cls = "warn";
+      tag = "WATCH CLOSELY";
+      msg = `Price reached a key level (${esc(g.map.replace("AT_", "").replace(/_/g, " "))}), but no closed 5m confirmation yet. Backdrop: <strong>${esc(plain(WF_PLAIN_GATE, g.weather_label))}</strong>. Trades used: <strong>${trades}</strong>.`;
+    } else {
+      msg = `Price is in the middle of the range (${p.day_type ? esc(plain(WF_PLAIN_DAY, p.day_type)) : "developing"}). Wait for a marked level${d.options && d.options.expected_daily_move ? ` (expected day move ±${fmt(d.options.expected_daily_move, 0)} pts)` : ""}. Trades used: <strong>${trades}</strong>.`;
+    }
+    const badgeCls = cls === "go" ? "ok" : cls || "info";
+    return `<div class="wf-headline ${cls}">
+      <span class="wf-badge ${badgeCls}">${esc(tag)}</span>
+      <div class="wf-headline-txt">${msg}</div>
+      <span class="wf-sub">${st.mode === "simple" ? "Plain-English Mode" : "Technical Mode"}</span>
+    </div>`;
+  }
+
+  function renderGuideDrawer() {
+    if (!st.guideOpen) return "";
+    const q = (st.guideQuery || "").trim().toLowerCase();
+    const gloss = WF_GLOSSARY.filter(([t, p, n]) => !q || `${t} ${p} ${n}`.toLowerCase().includes(q));
+    return `<div class="wf-guide-backdrop" id="wf-guide-backdrop" role="dialog" aria-modal="true" aria-label="Workflow Engine Guide">
+      <div class="wf-guide-drawer">
+        <div class="wf-guide-head">
+          <div>
+            <div class="wf-title" style="margin:0">Workflow Engine — Plain-English Guide</div>
+            <div class="wf-sub">No-jargon cheat sheet · 4-step checklist &amp; glossary</div>
+          </div>
+          <button id="wf-guide-close" class="wf-btn">Close ✕</button>
+        </div>
+        <div class="wf-guide-body">
+          <div class="wf-kv">
+            <div class="wf-title">How to read in 5 seconds</div>
+            <ol style="margin:4px 0 0 18px;padding:0;line-height:1.6">
+              <li><strong>Read the top Headline.</strong> If it says <strong>WAIT</strong>, stay hands-off.</li>
+              <li><strong>1. Where?</strong> Only act at a marked level (never middle of range).</li>
+              <li><strong>2. Backdrop?</strong> Calm = range fades ok; Jumpy = bigger swings; Mixed = half size.</li>
+              <li><strong>3. Proof?</strong> Wait for a <em>closed</em> 5m bar confirming buyers/sellers acted.</li>
+              <li><strong>4. Safe?</strong> Stop beyond the level/strike, ≤ ₹DD/5 budget, max 2 trades/day.</li>
+            </ol>
+          </div>
+          <div class="wf-kv">
+            <div class="wf-title">Daily IST Routine</div>
+            <div class="wf-sub" style="line-height:1.6">
+              <div><strong>&lt;09:00:</strong> Check Trend Radar, Expected Move &amp; set 4 Game Plans.</div>
+              <div><strong>09:15–09:30:</strong> Observe only. Watch 15m range &amp; Open-Drive warning.</div>
+              <div><strong>10:15–12:00:</strong> Prime window for confirmed setups.</div>
+              <div><strong>12:00–13:15:</strong> Lunch chop — avoid chasing breakouts.</div>
+              <div><strong>14:00–15:30:</strong> Time-decay acceleration (extra care on Tue NIFTY / Thu SENSEX expiry).</div>
+              <div><strong>&gt;15:30:</strong> No new entries. Check Signal Outcomes &amp; close trades.</div>
+            </div>
+          </div>
+          <input id="wf-guide-search" class="wf-input" placeholder="Search any term (e.g. Charm, IB15, Catch, Basis)..." value="${esc(st.guideQuery)}" />
+          <div style="display:flex;flex-direction:column;gap:6px">
+            ${gloss.length ? gloss.map(([term, pl, note]) => `
+              <div class="wf-gloss-item">
+                <div><span class="wf-gloss-term">${esc(term)}</span> → <span class="wf-gloss-plain">${esc(pl)}</span></div>
+                <div class="wf-gloss-note">${esc(note)}</div>
+              </div>`).join("") : `<div class="wf-sub">No glossary entries match "${esc(st.guideQuery)}".</div>`}
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
   function renderGates(d) {
     const g = d.gates || {};
     const optStale = d.options && d.options.is_stale;
@@ -193,28 +361,29 @@
       : "warn";
     const trCls = g.trigger === "THE_CATCH" || g.trigger === "THE_STALL" ? "ok" : futBad ? "err" : "";
     const rkCls = g.mc_drift || g.exit === "LOUD_ROOM_EXIT" ? "err" : "ok";
+    const isSimple = st.mode === "simple";
 
     return `
       <div class="wf-gates">
         <div class="wf-gate-card">
-          <div class="wf-gate-head"><span>Gate 1 · MAP (Location)</span><span class="wf-badge ${mapCls}">${esc(g.map || "WAIT")}</span></div>
-          <div class="wf-gate-val">${futBad ? "Futures Missing/Stale" : d.profile && d.profile.day_type ? esc(d.profile.day_type) : "Level Check"}</div>
-          <div class="wf-gate-sub">${futBad ? "Spot NOT substituted. Order flow halted." : "Basis-translated Spot walls + PD Value Area."}</div>
+          <div class="wf-gate-head"><span>1. ${isSimple ? "Where? (Location)" : "Gate 1 · MAP (Location)"}${tip("Price must reach a marked support/resistance level before looking for entries.")}</span><span class="wf-badge ${mapCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.map) : (g.map || "WAIT"))}</span></div>
+          <div class="wf-gate-val">${futBad ? "Futures Paused" : d.profile && d.profile.day_type ? esc(isSimple ? plain(WF_PLAIN_DAY, d.profile.day_type) : d.profile.day_type) : "Checking Levels"}</div>
+          <div class="wf-gate-sub">${futBad ? "Spot is NOT used as a fake substitute." : isSimple ? "Options levels auto-adjusted to Futures price." : "Basis-translated Spot walls + PD Value Area."}</div>
         </div>
         <div class="wf-gate-card">
-          <div class="wf-gate-head"><span>Gate 2 · WEATHER (Book)</span><span class="wf-badge ${wxCls}">${esc(g.weather_label || "DEGRADED")}</span></div>
-          <div class="wf-gate-val wf-mono">Score: ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}</div>
-          <div class="wf-gate-sub">${d.options && d.options.expected_daily_move ? `ExpMove ±${fmt(d.options.expected_daily_move, 1)} · 1 IV Unit ${fmt(d.options.iv_unit, 1)}` : "short_call_short_put · hedging unmeasured"}</div>
+          <div class="wf-gate-head"><span>2. ${isSimple ? "Backdrop (Options)" : "Gate 2 · WEATHER (Book)"}${tip("Options call−put balance (short_call_short_put). Hedging is unmeasured and OI lags.")}</span><span class="wf-badge ${wxCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.weather_label) : (g.weather_label || "DEGRADED"))}</span></div>
+          <div class="wf-gate-val wf-mono">${isSimple ? (d.options && d.options.expected_daily_move ? `Day Move ±${fmt(d.options.expected_daily_move, 0)}` : `Score ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}`) : `Score: ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}`}</div>
+          <div class="wf-gate-sub">${d.options && d.options.expected_daily_move ? (isSimple ? `Noise step ~${fmt(d.options.iv_unit, 0)} pts · map only` : `ExpMove ±${fmt(d.options.expected_daily_move, 1)} · 1 IV Unit ${fmt(d.options.iv_unit, 1)}`) : "short_call_short_put · hedging unmeasured"}</div>
         </div>
         <div class="wf-gate-card">
-          <div class="wf-gate-head"><span>Gate 3 · TRIGGER (Flow)</span><span class="wf-badge ${trCls}">${esc(g.trigger || "WAIT")}</span></div>
-          <div class="wf-gate-val">${d.latest_footprint ? `Δ ${fmt(d.latest_footprint.bar_delta, 0)}` : "Awaiting 5m Bar"}</div>
-          <div class="wf-gate-sub">${d.flow && d.flow.oi_cvd_quadrant ? esc(d.flow.oi_cvd_quadrant) : "Closed 5m Futures footprint only."}</div>
+          <div class="wf-gate-head"><span>3. ${isSimple ? "Proof (5m Flow)" : "Gate 3 · TRIGGER (Flow)"}${tip("Wait for a COMPLETED 5-minute Futures bar confirming buyers or sellers acted.")}</span><span class="wf-badge ${trCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.trigger) : (g.trigger || "WAIT"))}</span></div>
+          <div class="wf-gate-val">${d.latest_footprint ? (isSimple ? (d.latest_footprint.bar_delta >= 0 ? `Net Buyers +${fmt(d.latest_footprint.bar_delta, 0)}` : `Net Sellers ${fmt(d.latest_footprint.bar_delta, 0)}`) : `Δ ${fmt(d.latest_footprint.bar_delta, 0)}`) : "Waiting 5m Bar"}</div>
+          <div class="wf-gate-sub">${d.flow && d.flow.oi_cvd_quadrant ? esc(d.flow.oi_cvd_quadrant) : "Closed 5m Futures bar only."}</div>
         </div>
         <div class="wf-gate-card">
-          <div class="wf-gate-head"><span>Gate 4 · RISK (Survival)</span><span class="wf-badge ${rkCls}">${esc(g.exit || "HOLD")}</span></div>
+          <div class="wf-gate-head"><span>4. ${isSimple ? "Risk Check" : "Gate 4 · RISK (Survival)"}${tip("Hard risk budget = Max Drawdown ÷ 5, capped at 2 setups per day. Human confirms every trade.")}</span><span class="wf-badge ${rkCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.exit) : (g.exit || "HOLD"))}</span></div>
           <div class="wf-gate-val wf-mono">₹${fmt(g.risk_budget, 0)} · ${g.trades_today ?? 0}/${g.max_trades ?? 2}</div>
-          <div class="wf-gate-sub">${g.mc_drift ? "CRITICAL: MC lower cone breached." : "Fixed 1/5 Max DD · Human confirms."}</div>
+          <div class="wf-gate-sub">${g.mc_drift ? "CRITICAL: Losing streak past normal range." : isSimple ? "Max loss cap · You confirm trades" : "Fixed 1/5 Max DD · Human confirms."}</div>
         </div>
       </div>`;
   }
@@ -637,12 +806,15 @@
     const list = document.getElementById("wf-notif-list");
     const cnt = document.getElementById("wf-notif-count");
     if (!list) return;
-    const items = st.notifications.filter(
-      (n) => (st.sevFilter === "ALL" || n.severity === st.sevFilter) && (st.catFilter === "ALL" || n.category === st.catFilter)
-    );
+    const items = st.notifications.filter((n) => {
+      const sevOk =
+        st.sevFilter === "ALL" ||
+        (st.sevFilter === "IMPORTANT" ? n.severity !== "INFO" : n.severity === st.sevFilter);
+      return sevOk && (st.catFilter === "ALL" || n.category === st.catFilter);
+    });
     if (cnt) cnt.textContent = String(items.length);
     if (!items.length) {
-      list.innerHTML = `<div class="wf-sub" style="text-align:center;padding:18px 0">No notifications yet.</div>`;
+      list.innerHTML = `<div class="wf-sub" style="text-align:center;padding:18px 0">${st.sevFilter === "IMPORTANT" ? "No important alerts right now (switch filter to All for routine logs)." : "No notifications yet."}</div>`;
       return;
     }
     list.innerHTML = items.map((n) => {
@@ -651,14 +823,14 @@
       const ts = String(n.timestamp || "").slice(11, 19);
       return `<div class="wf-notif" data-key="${esc(key)}">
         <div class="wf-gate-head">
-          <span><span class="wf-badge ${sevCls(n.severity)}">${esc(n.severity)}</span> <span class="wf-badge wf-mono">${esc(n.category)}</span></span>
+          <span><span class="wf-badge ${sevCls(n.severity)}">${esc(n.severity)}</span> ${st.mode === "pro" ? `<span class="wf-badge wf-mono">${esc(n.category)}</span>` : ""}</span>
           <span class="wf-mono">${esc(ts)}</span>
         </div>
         <div class="wf-notif-title">${esc(n.title)}</div>
         <div class="wf-notif-msg">${esc(n.message)}</div>
         ${open ? `<div class="wf-sub wf-mono" style="border-top:1px solid var(--line);padding-top:5px;margin-top:4px">
-          <div>dedupe: ${esc(n.dedupe_key)}</div>
-          ${n.kb_source ? `<div>KB: <a href="https://www.youtube.com/watch?v=${esc(n.kb_source)}" target="_blank" rel="noopener" style="color:var(--spark)">youtube:${esc(n.kb_source)}</a></div>` : ""}
+          <div>key: ${esc(n.dedupe_key)} · cat: ${esc(n.category)}</div>
+          ${n.kb_source ? `<div>Learn: <a href="https://www.youtube.com/watch?v=${esc(n.kb_source)}" target="_blank" rel="noopener" style="color:var(--spark)">Watch explanation ↗</a></div>` : ""}
         </div>` : ""}
       </div>`;
     }).join("");
@@ -676,6 +848,10 @@
     const d = st.data;
     const futCls = isFutStale(d) ? "err" : "ok";
     const depthCls = d.depth_tier === "20L_MBP" ? "info" : "warn";
+    const isSimple = st.mode === "simple";
+    const depthLbl = isSimple
+      ? (d.depth_tier === "20L_MBP" ? "Book: Deep (20L)" : d.depth_tier === "5L_MBP" ? "Book: Partial (5L)" : "Book: Thin")
+      : `DEPTH: ${d.depth_tier}${d.depth_slice_count ? ` (${fmt(d.depth_slice_count, 0)})` : ""}`;
     const errBanner = st.postErr ? `<div class="wf-card wf-badge err" style="white-space:normal">${esc(st.postErr)}</div>` : "";
 
     root.innerHTML = `
@@ -684,12 +860,17 @@
           <div class="wf-sym-group">
             <span class="wf-badge info wf-mono" style="font-size:12px"><strong>${esc(d.symbol)}</strong> · ${esc(d.label || d.symbol)}</span>
             <span class="wf-badge">Lot ${d.lot_size} · ${d.has_weekly ? "Weekly" : "Monthly"}</span>
-            <span class="wf-badge info wf-mono">${esc(d.sign_model)}</span>
-            <span class="wf-badge warn">No Auto-Exec</span>
+            ${isSimple ? "" : `<span class="wf-badge info wf-mono">${esc(d.sign_model)}</span>`}
+            <span class="wf-badge warn">Manual Confirm Only</span>
           </div>
           <div class="wf-badges">
-            <span class="wf-badge ${futCls} wf-mono">${d.has_valid_futures ? `FUT ${d.basis >= 0 ? "+" : ""}${fmt(d.basis, 1)} · ${fmt(d.futures_feed_age_sec, 1)}s` : "FUT UNAVAILABLE"}</span>
-            <span class="wf-badge ${depthCls} wf-mono">DEPTH: ${esc(d.depth_tier)}${d.depth_slice_count ? ` (${fmt(d.depth_slice_count, 0)})` : ""}</span>
+            <span class="wf-badge ${futCls} wf-mono" title="Futures minus Spot basis and last update age">${d.has_valid_futures ? (isSimple ? `Futures OK (${fmt(d.futures_feed_age_sec, 0)}s)` : `FUT ${d.basis >= 0 ? "+" : ""}${fmt(d.basis, 1)} · ${fmt(d.futures_feed_age_sec, 1)}s`) : "FUTURES PAUSED"}</span>
+            <span class="wf-badge ${depthCls} wf-mono" title="Live order-book depth quality">${esc(depthLbl)}</span>
+            <div class="wf-mode-group" role="group" aria-label="Display mode">
+              <button class="wf-mode-btn ${isSimple ? "active" : ""}" data-mode="simple">Simple</button>
+              <button class="wf-mode-btn ${!isSimple ? "active" : ""}" data-mode="pro">Pro</button>
+            </div>
+            <button id="wf-guide-btn" class="wf-btn" title="Open plain-English glossary & checklist">? Guide</button>
             <button id="wf-refresh-btn" class="wf-btn">Refresh</button>
           </div>
         </div>
@@ -702,16 +883,17 @@
       </div>
 
       ${errBanner}
+      ${renderHeadline(d)}
       ${renderGates(d)}
 
       <div class="wf-split">
         <div class="wf-main">
           <div class="wf-card wf-subtabs" style="padding:6px">
             ${[
-              ["overview", "Overview · Radar & Plans"],
-              ["auction", "Auction & Levels"],
-              ["orderflow", "Order Flow & 3 Judges"],
-              ["risk", "Exit Monitor & Risk"],
+              ["overview", isSimple ? "Summary & Game Plans" : "Overview · Radar & Plans"],
+              ["auction", isSimple ? "Key Price Levels" : "Auction & Levels"],
+              ["orderflow", isSimple ? "Buyers vs Sellers" : "Order Flow & 3 Judges"],
+              ["risk", isSimple ? "Trades, Sizing & Results" : "Exit Monitor & Risk"],
             ].map(([id, lbl]) => `<button class="wf-btn wf-sub-btn ${st.subview === id ? "active" : ""}" data-sub="${id}">${esc(lbl)}</button>`).join("")}
           </div>
           <div id="wf-subview"></div>
@@ -719,27 +901,52 @@
         <aside class="wf-rail">
           <div class="wf-rail-head">
             <div class="wf-topbar">
-              <div class="wf-title">Notification Log <span id="wf-notif-count" class="wf-badge wf-mono">0</span></div>
+              <div class="wf-title">${isSimple ? "Alerts" : "Notification Log"} <span id="wf-notif-count" class="wf-badge wf-mono">0</span></div>
               <span id="wf-sse-status" class="wf-badge ${st.sseStatus === "SSE Live" ? "ok" : "warn"}">${esc(st.sseStatus)}</span>
             </div>
             <div class="wf-filters">
               <select id="wf-sev-filter" class="wf-select" style="flex:1">
-                <option value="ALL">All Severities</option>
+                <option value="IMPORTANT" ${st.sevFilter === "IMPORTANT" ? "selected" : ""}>Important Only</option>
+                <option value="ALL" ${st.sevFilter === "ALL" ? "selected" : ""}>All (incl. INFO)</option>
                 ${["CRITICAL", "WARNING", "SIGNAL", "ACTIONABLE", "INFO"].map((s) => `<option value="${s}" ${st.sevFilter === s ? "selected" : ""}>${s}</option>`).join("")}
               </select>
               <select id="wf-cat-filter" class="wf-select" style="flex:1">
-                <option value="ALL">All Categories</option>
+                <option value="ALL">All Topics</option>
                 ${["RADAR", "REGIME", "LEVEL", "SETUP", "PITFALL", "EXIT", "RISK", "HEALTH", "SESSION"].map((c) => `<option value="${c}" ${st.catFilter === c ? "selected" : ""}>${c}</option>`).join("")}
               </select>
             </div>
           </div>
           <div id="wf-notif-list" class="wf-notif-list"></div>
         </aside>
-      </div>`;
+      </div>
+      ${renderGuideDrawer()}`;
 
     root.querySelectorAll(".wf-sub-btn").forEach((b) => {
       b.onclick = () => { st.subview = b.dataset.sub; render(); };
     });
+    root.querySelectorAll(".wf-mode-btn").forEach((b) => {
+      b.onclick = () => {
+        st.mode = b.dataset.mode === "pro" ? "pro" : "simple";
+        try { localStorage.setItem("wf_view_mode", st.mode); } catch (_) {}
+        render();
+      };
+    });
+    const gbtn = document.getElementById("wf-guide-btn");
+    if (gbtn) gbtn.onclick = () => { st.guideOpen = true; render(); };
+    const gcls = document.getElementById("wf-guide-close");
+    if (gcls) gcls.onclick = () => { st.guideOpen = false; render(); };
+    const gbg = document.getElementById("wf-guide-backdrop");
+    if (gbg) gbg.onclick = (e) => { if (e.target === gbg) { st.guideOpen = false; render(); } };
+    const gsrch = document.getElementById("wf-guide-search");
+    if (gsrch) {
+      gsrch.oninput = () => {
+        st.guideQuery = gsrch.value;
+        const pos = gsrch.selectionStart;
+        render();
+        const el = document.getElementById("wf-guide-search");
+        if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (_) {} }
+      };
+    }
     const rbtn = document.getElementById("wf-refresh-btn");
     if (rbtn) rbtn.onclick = () => loadAll();
     const sf = document.getElementById("wf-sev-filter");
