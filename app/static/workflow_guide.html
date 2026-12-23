@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Workflow Engine — Complete Plain-English Operator Guide</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface-1: #111827;
+      --surface-2: #172033;
+      --line: rgba(148, 163, 184, 0.2);
+      --line-strong: rgba(56, 189, 248, 0.35);
+      --ink: #e5e7eb;
+      --ink-mute: #94a3b8;
+      --accent: #38bdf8;
+      --accent-bg: rgba(56, 189, 248, 0.14);
+      --go: #22c55e;
+      --go-bg: rgba(34, 197, 94, 0.14);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --stop: #ef4444;
+      --stop-bg: rgba(239, 68, 68, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+    html[data-theme="light"] {
+      --bg: #f8fafc;
+      --surface-1: #ffffff;
+      --surface-2: #f1f5f9;
+      --line: rgba(15, 23, 42, 0.12);
+      --line-strong: rgba(2, 132, 199, 0.35);
+      --ink: #0f172a;
+      --ink-mute: #475569;
+      --accent: #0284c7;
+      --accent-bg: rgba(2, 132, 199, 0.1);
+      --go: #15803d;
+      --go-bg: rgba(21, 128, 61, 0.1);
+      --warn: #b45309;
+      --warn-bg: rgba(180, 83, 9, 0.1);
+      --stop: #b91c1c;
+      --stop-bg: rgba(185, 28, 28, 0.1);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.55;
+      font-size: 14px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--surface-1);
+      border-bottom: 1px solid var(--line);
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    .pill {
+      display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-mute);
+    }
+    .pill.info { background: var(--accent-bg); color: var(--accent); border-color: var(--line-strong); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn); }
+    .pill.go { background: var(--go-bg); color: var(--go); }
+    .pill.stop { background: var(--stop-bg); color: var(--stop); }
+    .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn, .search {
+      background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
+      border-radius: 8px; padding: 6px 11px; font-size: 12.5px; text-decoration: none; cursor: pointer;
+    }
+    .btn:hover { border-color: var(--line-strong); }
+    .search { min-width: 240px; cursor: text; }
+    .layout {
+      max-width: 1320px; margin: 0 auto; padding: 20px;
+      display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 20px; align-items: start;
+    }
+    .toc {
+      position: sticky; top: 72px; background: var(--surface-1); border: 1px solid var(--line);
+      border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .toc-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-mute); font-weight: 700; margin-bottom: 4px; }
+    .toc a {
+      color: var(--ink-mute); text-decoration: none; font-size: 13px; padding: 5px 8px; border-radius: 7px;
+    }
+    .toc a:hover { background: var(--accent-bg); color: var(--accent); }
+    .content { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+    .card {
+      background: var(--surface-1); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px;
+    }
+    .callout {
+      background: var(--accent-bg); border: 1px solid var(--line-strong); border-left: 4px solid var(--accent);
+      border-radius: 10px; padding: 12px 15px; font-size: 13.5px;
+    }
+    h2 { margin: 0 0 12px; font-size: 18px; font-weight: 700; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+    h3 { margin: 16px 0 8px; font-size: 14.5px; font-weight: 700; color: var(--accent); }
+    code {
+      font-family: var(--mono); font-size: 12px; background: var(--surface-2);
+      border: 1px solid var(--line); padding: 1px 5px; border-radius: 5px; color: var(--ink);
+    }
+    .flow {
+      display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 12px 0;
+    }
+    .step {
+      background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+      text-align: center;
+    }
+    .step strong { display: block; font-size: 13.5px; margin-bottom: 4px; }
+    .step span { font-size: 12px; color: var(--ink-mute); }
+    .step.act { background: var(--go-bg); border-color: var(--go); }
+    .tbl-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th {
+      text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line-strong);
+      color: var(--ink-mute); font-size: 12px; white-space: nowrap;
+    }
+    td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    tr.hidden-row { display: none; }
+    .ex-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .ex-box {
+      background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 13px 15px;
+    }
+    .ex-box.good { border-left: 4px solid var(--go); }
+    .ex-box.bad { border-left: 4px solid var(--stop); }
+    .checklist { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .chk {
+      display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px;
+      background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; font-size: 13px;
+    }
+    .chk input { margin-top: 3px; }
+    .mute { color: var(--ink-mute); font-size: 12.5px; }
+    .embed-hide { }
+    body.embedded .topbar .back-link { display: none; }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      .toc { position: static; flex-direction: row; flex-wrap: wrap; }
+      .flow { grid-template-columns: 1fr; }
+      .ex-grid, .checklist { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Workflow Engine — Operator Guide</h1>
+      <span class="pill info">Plain-English Reference</span>
+      <span class="pill warn">Decision-Support Only · No Auto-Exec</span>
+    </div>
+    <div class="actions">
+      <input id="search" class="search" type="search" placeholder="Search any term, card, or time..." aria-label="Search guide" />
+      <button id="theme-btn" class="btn" type="button">Light / Dark</button>
+      <a class="btn back-link" href="/#workflow">← Back to Workflow Tab</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="Guide sections">
+      <div class="toc-title">Jump To</div>
+      <a href="#mental-model">1. 5-Second Model</a>
+      <a href="#glossary">2. Every Term Explained</a>
+      <a href="#cards">3. Card-by-Card Guide</a>
+      <a href="#routine">4. Daily IST Routine</a>
+      <a href="#examples">5. Real Signals vs Traps</a>
+      <a href="#checklist">6. Pre-Trade Checklist</a>
+    </nav>
+
+    <main class="content">
+      <div class="callout">
+        <strong>What this tool is (and isn't):</strong> Decision-support co-pilot for
+        <strong>NIFTY (65 · Tue weekly)</strong>, <strong>BANKNIFTY (30 · Monthly only)</strong>, and
+        <strong>SENSEX (20 · Thu weekly)</strong>. It <strong>never places trades</strong> — you confirm every decision.
+        Options positioning (<code>short_call_short_put</code>) is a <em>map of where contracts sit</em>, not a guarantee of
+        what price will do (NSE hedging is unmeasured and OI lags).
+      </div>
+
+      <section id="mental-model" class="card">
+        <h2>1. The 5-Second Mental Model</h2>
+        <p class="mute">Read left-to-right like a pilot checklist before you ever consider entering a trade:</p>
+        <div class="flow">
+          <div class="step"><strong>1. WHERE?</strong><span>Are we at a marked support/resistance level?</span></div>
+          <div class="step"><strong>2. BACKDROP?</strong><span>Calm range day, jumpy day, or mixed?</span></div>
+          <div class="step"><strong>3. PROOF?</strong><span>Did a closed 5m bar confirm buyers/sellers?</span></div>
+          <div class="step"><strong>4. SAFE?</strong><span>Within ₹DD÷5 budget &amp; 2-trade daily cap?</span></div>
+          <div class="step act"><strong>YOU DECIDE</strong><span>Enter · Wait · Skip (no auto-execution)</span></div>
+        </div>
+        <p><strong>Golden Rule:</strong> If Step 1 says <strong>"Middle of range — wait"</strong>, stop reading! Everything else is noise until price reaches a marked level.</p>
+      </section>
+
+      <section id="glossary" class="card">
+        <h2>2. Complete Plain-English Jargon Dictionary</h2>
+        <p class="mute">Use the search box in the top bar to filter any term instantly.</p>
+
+        <h3>A. Market Structure &amp; Price Levels ("WHERE?")</h3>
+        <div class="tbl-wrap"><table class="filterable">
+          <thead><tr><th>Term on Screen</th><th>Plain-English Meaning</th><th>Why You Care</th><th>Common Trap</th></tr></thead>
+          <tbody>
+            <tr><td><code>PD_VAH / PD_POC / PD_VAL</code></td><td><strong>Yesterday's High / Mid / Low Fair Zone</strong> (70% volume)</td><td>Key reaction edges (<code>VAL</code> support watch, <code>VAH</code> resistance watch, <code>POC</code> magnet).</td><td>Buying a fast slice <em>through</em> <code>VAL</code> without absorption + close back above.</td></tr>
+            <tr><td><code>PDH / PDL</code></td><td><strong>Yesterday's Highest / Lowest Price</strong></td><td>Stop-loss clusters; prime sweep &amp; reclaim zones.</td><td>Chasing the very first 1-minute poke above <code>PDH</code>.</td></tr>
+            <tr><td><code>Dev VAH / VAL · tpo_poc · vpoc</code></td><td><strong>Today's Developing Fair Zone</strong> (time vs volume)</td><td>Shows where today's auction is building value live.</td><td>Confusing yesterday's zone with today's on a trend day.</td></tr>
+            <tr><td><code>IB15 / IB60</code></td><td><strong>First 15m (09:15–09:30) / 1hr (09:15–10:15) Range</strong></td><td>Wide IB vs median range means fuel used <em>or</em> strong open-drive trend.</td><td>Fading a wide <code>IB15</code> on an <code>OPEN_DRIVE_DOWN</code> morning.</td></tr>
+            <tr><td><code>OPEN_DRIVE_DOWN / UP</code></td><td><strong>Strong Selling / Buying From the Bell</strong></td><td>Open near high/low + aligned CVD = trend expansion risk.</td><td>Trying to catch a falling knife right after 09:30.</td></tr>
+            <tr><td><code>nPOC</code> (Naked POC)</td><td><strong>Untouched Old Fair Price</strong></td><td>Multi-day magnet; price is often pulled back to test it.</td><td>Blind limit order without order-flow proof.</td></tr>
+            <tr><td><code>EQH / EQL</code></td><td><strong>Double Top / Double Bottom</strong></td><td>Clustered equal highs/lows holding stops (sweep watch).</td><td>Assuming equal highs can never break.</td></tr>
+            <tr><td><code>Poor High / Poor Low</code></td><td><strong>Unfinished Extreme</strong> (flat edge, no rejection)</td><td><strong>Target/magnet ONLY</strong> — never an entry trigger.</td><td>Entering a reversal solely because an edge looks poor.</td></tr>
+            <tr><td><code>Tails H / L</code></td><td><strong>Strong Rejection Wick</strong> (30m single prints)</td><td>Shows firm push-back (excludes final <code>15:00–15:30</code> prints).</td><td>Counting a closing spike as a genuine rejection tail.</td></tr>
+            <tr><td><code>Single Prints / Bridge</code></td><td><strong>Fast Air-Pocket Gap</strong> between two busy zones</td><td>Shows strong conviction; 2+ bars filling it = conviction lost.</td><td>Trusting a bridge alert before <code>10:15</code> IB lock.</td></tr>
+            <tr><td><code>2P Accept</code></td><td><strong>Holding Outside Yesterday's Zone</strong> (two 30m bars)</td><td>Confirms real acceptance, not just a brief wick poke.</td><td>Calling a 5-min poke "accepted."</td></tr>
+            <tr><td><code>Day Type</code> (6 types)</td><td><strong>Today's Personality</strong> (<code>NORMAL</code>, <code>NON_TREND</code>, <code>NORMAL_VARIATION</code>, <code>TREND</code>, <code>NEUTRAL_CENTER/EXTREME</code>, <code>DOUBLE_DISTRIBUTION</code>)</td><td>Tells you whether to fade edges or <em>never</em> fight the move.</td><td>Buying dips on a <code>TREND</code> or <code>DOUBLE_DISTRIBUTION</code> sell-off.</td></tr>
+            <tr><td><code>Archetype</code></td><td><strong>Who Built the Level</strong> (<code>REGULARS</code>, <code>RUSH</code>, <code>CAMPER</code>, <code>BIG_SPENDER</code>)</td><td><code>CAMPER</code> breaks easily; <code>BIG_SPENDER</code> tends to react; <code>REGULARS</code> rotate.</td><td>Treating a <code>CAMPER</code> level like strong support.</td></tr>
+            <tr><td><code>Staircase Radar (1M/1W/1D)</code></td><td><strong>Big-Picture Trend Alignment</strong> (completed bars only)</td><td><code>CLEAR_SKY</code> = longs; <code>STORM</code> = shorts; <code>MIXED_WEATHER</code> = <strong>half size</strong>.</td><td>Trading in the middle of a <code>BALANCE</code> box.</td></tr>
+            <tr><td><code>Basis (Fut − Spot)</code></td><td><strong>Futures Minus Cash Index</strong></td><td>Every Spot option wall is auto-shifted by <code>+basis</code> to match Futures.</td><td>Comparing Spot walls directly to a Futures chart.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>B. Options Book &amp; Volatility ("BACKDROP?")</h3>
+        <div class="tbl-wrap"><table class="filterable">
+          <thead><tr><th>Term on Screen</th><th>Plain-English Meaning</th><th>Why You Care</th><th>Common Trap</th></tr></thead>
+          <tbody>
+            <tr><td><code>short_call_short_put / Net GEX</code></td><td><strong>Call − Put Gamma Balance</strong> (<code>+</code> Call-heavy, <code>−</code> Put-heavy)</td><td>Positive tends to feel calmer; negative allows wider swings. Hedging is unmeasured.</td><td>Assuming <code>+GEX</code> guarantees price will go up or pin.</td></tr>
+            <tr><td><code>Call Wall / Put Wall</code></td><td><strong>Largest Call / Put Gamma Strikes</strong> (shifted to Futures)</td><td>Key magnet/battlefield levels — not guaranteed reversals.</td><td>Putting stops <em>at</em> the magnet instead of <em>beyond</em> it.</td></tr>
+            <tr><td><code>Gamma Flip (HVL)</code></td><td><strong>Balance Line</strong> (call-heavy ↔ put-heavy)</td><td>Crossings shift volatility backdrop and re-check the scorecard.</td><td>Shorting far below Flip at the bottom of a move.</td></tr>
+            <tr><td><code>0DTE GEX / All − 0DTE</code></td><td><strong>Today's Expiry vs Later Expiries</strong></td><td>On Tue NIFTY / Thu SENSEX, <code>0DTE</code> dominates; <code>All − 0DTE</code> previews tomorrow.</td><td>Ignoring the bigger All-Expiries book on expiry days.</td></tr>
+            <tr><td><code>Charm (Support / Suppress)</code></td><td><strong>Time-Decay Drift Estimate</strong> toward 15:30</td><td><code>Support</code> opposes downside breaks; <code>Suppress</code> opposes upside breaks.</td><td>Treating an unmeasured estimate as a solo trade signal.</td></tr>
+            <tr><td><code>Vanna × IV</code></td><td><strong>Positioning Reaction to IV Move</strong></td><td><code>+Vanna</code> + falling IV can squeeze shorts; <code>−Vanna</code> + rising IV = snap-back watch.</td><td>Holding shorts stubbornly through a sharp IV crush.</td></tr>
+            <tr><td><code>Rule of 16 (Expected Move)</code></td><td><strong><code>Spot × IV% ÷ 16</code></strong> = typical 1-day range</td><td>Day 1 NIFTY predicted <code>±213.1</code> vs actual <code>217.6</code> (<code>2.1%</code> error).</td><td>Expecting a 400-pt move on a 140-pt day.</td></tr>
+            <tr><td><code>1 IV Unit</code></td><td><strong><code>Expected Move ÷ 9</code></strong> = 1 normal noise step</td><td>Flags overstretch (<code>≥ 1.15 IV-Units</code> from VWAP) &amp; sizes sensible stops.</td><td>Using fixed tight stops on a high-IV day.</td></tr>
+            <tr><td><code>Front / Back IV · 25d Skew</code></td><td><strong>Near vs Next IV · Put IV − Call IV</strong></td><td><code>Front &gt; Back</code> = event stress; positive skew = puts pricier (fear bid).</td><td>Treating normal positive skew as a crash alarm.</td></tr>
+            <tr><td><code>Δ Open (iv_change_since_open)</code></td><td><strong>IV Change Since 09:15</strong> (persisted across restarts)</td><td>Shows whether fear is rising (<code>+1.5</code>+) or crushing (<code>−1.5</code>−).</td><td>Over-reading a flat <code>+0.0</code> right after the open.</td></tr>
+            <tr><td><code>Net Opt Prem Flow</code></td><td><strong>Observed Option Delta × Price Flow</strong> (CE <code>+</code>, PE <code>−</code>)</td><td>Quick pulse of intraday option-tape aggression.</td><td>Confusing it with full institutional net OI positioning.</td></tr>
+            <tr><td><code>Book/Flip · GEX/DEX Conflict</code></td><td><strong>Maps Disagree</strong></td><td>Cut size / be selective when signs conflict.</td><td>Trading full size during a conflict warning.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>C. Order Flow, Tape &amp; Triggers ("PROOF?")</h3>
+        <div class="tbl-wrap"><table class="filterable">
+          <thead><tr><th>Term on Screen</th><th>Plain-English Meaning</th><th>Why You Care</th><th>Common Trap</th></tr></thead>
+          <tbody>
+            <tr><td><code>Footprint (Closed 5m)</code></td><td><strong>Buy vs Sell Inside Each Completed 5m Bar</strong></td><td>Never flickers mid-candle — closed bars only.</td><td>Acting on a forming candle before close.</td></tr>
+            <tr><td><code>Stacked Imbalances (B / S)</code></td><td><strong>3+ Consecutive Price Levels</strong> hit ≥ 3× harder</td><td>Shows real aggressive conviction at a level.</td><td>Buying stacked sells before price reclaims.</td></tr>
+            <tr><td><code>Top / Bottom Ratio</code></td><td><strong>Extreme Exhaustion Ratio</strong> (<code>≥ 10</code> dry, <code>≤ 3</code> unfinished)</td><td>Helps spot stalling tops vs unfinished edges.</td><td>Calling a <code>≤ 3</code> ratio a reversal (often revisited).</td></tr>
+            <tr><td><code>The Catch / The Stall</code></td><td><strong>Buyers Absorbing (Long) / Rally Stalling (Short)</strong></td><td>Gate 3 trigger at marked support or resistance.</td><td>Taking a Catch/Stall in the middle of nowhere.</td></tr>
+            <tr><td><code>Candle POC Drop Trap</code></td><td><strong>Trapped Buyers Below Prior Bar's Busiest Price</strong></td><td>Bearish setup when strictly at top resistance.</td><td>Shorting it mid-range.</td></tr>
+            <tr><td><code>CVD &amp; 4 Divergences</code></td><td><strong>Running Buy − Sell Volume</strong> vs price swings</td><td>Spots hidden absorption or weakening rallies.</td><td>Assuming divergence immediately tops a strong trend.</td></tr>
+            <tr><td><code>OI + CVD Matrix</code></td><td><strong>New Money vs Short Covering</strong> (4 quadrants)</td><td><code>OI↑+CVD↑</code> New Longs; <code>OI↑+CVD↓</code> New Shorts; <code>OI↓+CVD↑</code> Short Covering.</td><td>Chasing a rally fueled only by <code>OI↓+CVD↑</code>.</td></tr>
+            <tr><td><code>Iceberg / Pulled Wall</code></td><td><strong>Hidden Reloading Order / Vanished Big Order</strong></td><td>Shows defense or pulled liquidity near price.</td><td>Over-trusting amber <code>5L_MBP</code> / <code>THIN</code> depth warnings.</td></tr>
+            <tr><td><code>Liquidity Sweep (3/3)</code></td><td><strong>Fake-Out Confirmed</strong> (poke + not pulled + 30m hold)</td><td>Filters real traps at <code>PD_VAH/VAL</code>, <code>PDH/PDL</code>, <code>ONH/ONL</code>, <code>EQH/EQL</code>.</td><td>Entering on bar 1 before 6×5m reclaim completes.</td></tr>
+            <tr><td><code>Deep-Trade Punch (8)</code></td><td><strong>Large Print (<code>big_money.db</code>) + Next-Bar Verdict</strong></td><td>Waits for bar <em>t+1</em> to prove winner vs trapped player.</td><td>Guessing direction the instant a big print hits.</td></tr>
+            <tr><td><code>3 Judges (1.15 IV-Unit)</code></td><td><strong>Stretch From VWAP</strong> or <strong>Clean Break Past Iceberg</strong></td><td>Flags stretched reversion watch or wall break (<code>The Ice Broke</code>).</td><td>Fading a stretch on a strong Program/News day.</td></tr>
+            <tr><td><code>5/5 Initiative Candle</code></td><td><strong>Relentless Full-Body Sell Drive</strong></td><td><strong>Skip first touch!</strong> Don't catch a falling knife.</td><td>Buying support blindly on the first red slam.</td></tr>
+            <tr><td><code>Program Day / Lunch Trap</code></td><td><strong>Broad Extreme Day / Dead <code>12:00–13:15</code> Window</strong></td><td>Respect trend days; skip low-liquidity lunch breakouts.</td><td>Fading a Program Day or chasing 12:30 chop.</td></tr>
+            <tr><td><code>Stop-Run CVD Spike</code></td><td><strong>Single-Bar Vertical Burst Only at Break</strong></td><td>Trap / stop-hunt risk without follow-through.</td><td>Chasing the spike bar.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>D. Risk, Exits &amp; Data Health ("SAFE?")</h3>
+        <div class="tbl-wrap"><table class="filterable">
+          <thead><tr><th>Term on Screen</th><th>Plain-English Meaning</th><th>Why You Care</th></tr></thead>
+          <tbody>
+            <tr><td><code>1/5 Max DD Budget</code></td><td><strong>Max Drawdown ÷ 5</strong> (max 2 A+ trades/day)</td><td>Prevents one bad session from causing permanent damage.</td></tr>
+            <tr><td><code>Freeze Split</code></td><td><strong>Whole-Lot Order Slicing</strong> (<code>NIFTY 1755</code>, <code>BNF 600</code>, <code>SX 1000</code>)</td><td>Stays inside NSE/BSE limits &amp; deducts estimated costs.</td></tr>
+            <tr><td><code>Smoke Break / Loud Room</code></td><td><strong>Quiet Pause (Hold) vs 2 Heavy Stalled Bars (Exit!)</strong></td><td>Stops panic exits on calm pullbacks; exits failing effort fast.</td></tr>
+            <tr><td><code>Monte Carlo Cone</code></td><td><strong>1,000-Path Stress Test on Closed R-Units</strong></td><td>Flags <code>CRITICAL</code> if drawdown breaches normal range.</td></tr>
+            <tr><td><code>Signal Outcomes</code></td><td><strong>Auto-Graded <code>+5m / +15m / +30m / EOD / MFE / MAE</code></strong></td><td>Keeps the engine honest with real forward stats.</td></tr>
+            <tr><td><code>FUTURES PAUSED / THIN / 5L</code></td><td><strong>Honest Data-Quality Badges</strong></td><td>Engine never fakes Futures from Spot or fabricates GEX/IV.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="cards" class="card">
+        <h2>3. Card-by-Card &amp; Sub-Tab Guide</h2>
+        <div class="tbl-wrap"><table class="filterable">
+          <thead><tr><th>Area</th><th>What It Shows</th><th>How to Read It in 3 Seconds</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Top "Right Now" Headline</strong></td><td>1-sentence live action verdict + next levels</td><td>Read this <strong>first</strong>. If it says <code>WAIT</code>, stay hands-off.</td></tr>
+            <tr><td><strong>Header &amp; Phase Ribbon</strong></td><td>Index (synced with sidebar), lots, <code>FUT basis/age</code>, <code>DEPTH</code>, IST phase, <strong>Simple/Pro toggle</strong></td><td>Green Futures + Deep Book = healthy. Amber Book = hints only. Red Futures = paused.</td></tr>
+            <tr><td><strong>4 Traffic-Light Gates</strong></td><td><code>1. Where?</code> → <code>2. Backdrop</code> → <code>3. Proof</code> → <code>4. Risk</code></td><td>All 4 aligned = candidate for <em>your</em> confirmation.</td></tr>
+            <tr><td><strong>Summary &amp; Game Plans</strong></td><td>3-Layer Radar, Options × Charm × Vanna + IV Surface, 4 Flight Plans</td><td>Verify alignment &amp; stick to pre-set plans (<code>ARMED → VALIDATED → TRIGGERED / INVALIDATED</code>).</td></tr>
+            <tr><td><strong>Key Price Levels</strong></td><td>Sorted Futures-domain ladder (live distance), <code>IB15</code>, <code>PDH/PDL</code>, <code>EQH/EQL</code>, Tails, Poor H/L</td><td>Check room <strong>above</strong> and <strong>below</strong> you before entering.</td></tr>
+            <tr><td><strong>Buyers vs Sellers</strong></td><td>Closed 5m Footprint, Iceberg/Pulled walls, <code>OI+CVD</code>, last 8-Punch, active pitfalls</td><td>Check proof <em>after</em> price hits a marked level.</td></tr>
+            <tr><td><strong>Trades, Sizing &amp; Results</strong></td><td>Exit Monitor (4 Qs), 1/5 DD Freeze-Split calc (editable Option Delta), MC Cone, Signal Outcomes</td><td>Register live trades for exit alerts; size before ordering; review Outcomes weekly.</td></tr>
+            <tr><td><strong>Right Rail: Alerts</strong></td><td>Real-time SSE feed (default <strong>Important Only</strong>)</td><td>Click any alert to expand <code>dedupe_key</code> + YouTube explanation link.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="routine" class="card">
+        <h2>4. Step-by-Step Full-Day IST Monitoring Routine</h2>
+        <div class="tbl-wrap"><table class="filterable">
+          <thead><tr><th>Window (IST)</th><th>Phase</th><th>30-Second Operator Checklist</th></tr></thead>
+          <tbody>
+            <tr><td><code>08:45–09:00</code></td><td><code>PRE_MARKET</code></td><td>Check Radar, Expected Move, Gap % &amp; confirm up to 4 pre-bell Game Plans.</td></tr>
+            <tr><td><code>09:00–09:15</code></td><td><code>PRE_OPEN_AUCTION</code></td><td>Compare opening gap vs Yesterday's Fair Zone (inside = rotate, outside = edge/trend).</td></tr>
+            <tr><td><code>09:15–09:30</code></td><td><code>OPEN_AND_IB</code> (1st 15m)</td><td><strong>Observe only.</strong> Watch early invalidations; at <code>09:30</code> note <code>IB15</code> width &amp; Open-Drive risk.</td></tr>
+            <tr><td><code>09:30–10:15</code></td><td><code>OPEN_AND_IB</code> (IB60)</td><td>Watch first reactions at <code>PD_VAL/VAH</code>, Walls, or <code>IB15</code> break + light retest. At <code>10:15</code> note Day Type.</td></tr>
+            <tr><td><code>10:15–12:00</code></td><td><code>ACTIVE_AUCTION</code> (Prime)</td><td><strong>Best liquidity window.</strong> Act only when all 4 gates align; register open trades immediately.</td></tr>
+            <tr><td><code>12:00–13:15</code></td><td><code>ACTIVE_AUCTION</code> (Lunch)</td><td><strong>Low-liquidity trap zone.</strong> Avoid chasing breakouts; manage existing trades only.</td></tr>
+            <tr><td><code>13:15–14:00</code></td><td><code>ACTIVE_AUCTION</code> (Post-Lunch)</td><td>Re-check Options Scorecard; watch trend continuation or Split-Day bridge fills.</td></tr>
+            <tr><td><code>14:00–15:30</code></td><td><code>AFTERNOON_CHARM</code></td><td>Charm accelerates (extra care Tue NIFTY / Thu SENSEX expiry). Check <code>All − 0DTE</code> at <code>14:45</code>.</td></tr>
+            <tr><td><code>15:30–15:40</code></td><td><code>CLOSING_SESSION</code></td><td><strong>F&amp;O ceased — NO new entries.</strong> Note <code>nPOCs</code>, Single Prints &amp; Poor H/L for tomorrow.</td></tr>
+            <tr><td><code>&gt; 15:40</code></td><td><code>POST_MARKET</code></td><td>Review Signal Outcomes &amp; close trades with realized net <code>R</code> (updates Monte Carlo cone).</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="examples" class="card">
+        <h2>5. Real Signals vs. Traps (Days 1 &amp; 2 Lessons)</h2>
+        <div class="ex-grid">
+          <div class="ex-box good">
+            <h3>✓ Early Invalidation Saved Capital (Day 1, <code>2026-12-21</code>)</h3>
+            <p><code>NIFTY-FP1</code> (Buy <code>PD VAL 25,730</code>) validated at <code>09:15:50</code> and <strong>invalidated at <code>09:16:51</code></strong> when price sliced to <code>25,671</code>. Never fight an invalidated plan on a sell-off day.</p>
+          </div>
+          <div class="ex-box good">
+            <h3>✓ Rule-of-16 Calibration (Day 1, <code>2026-12-21</code>)</h3>
+            <p><code>NIFTY</code> predicted <code>±213.1 pts</code> vs realized <code>217.6 pts</code> (<strong><code>2.1%</code> error</strong>). Anchors realistic targets &amp; stops.</p>
+          </div>
+          <div class="ex-box good">
+            <h3>✓ Early High-MFE Entry (Day 2, <code>2026-12-22</code>)</h3>
+            <p><code>BANKNIFTY 11:01</code> <code>candle_poc_drop_trap</code> SHORT at <code>62,670</code> ran <strong><code>+160</code> (+15m), <code>+170</code> (+30m), <code>+718</code> MFE</strong> before reversing late (<code>EOD −171</code>). Take partials / respect Loud Room stalls!</p>
+          </div>
+          <div class="ex-box bad">
+            <h3>✗ Chasing Late Into the Hole (Day 2, <code>2026-12-22</code>)</h3>
+            <p><code>BANKNIFTY 12:35 &amp; 12:45</code> <code>flip_momentum_down</code> fired SHORT at <code>62,079 / 62,001</code> (day low was <strong><code>61,920</code></strong> — almost zero room left!). Both suffered <strong><code>−919 / −997</code> pt MAE</strong> on the V-reversal. Always check room-to-target first!</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="checklist" class="card">
+        <h2>6. Interactive 6-Point Pre-Trade Checklist</h2>
+        <p class="mute">Tick every box before clicking Buy/Sell. If any box is unchecked — <strong>Wait. Cash is a position.</strong></p>
+        <div class="checklist">
+          <label class="chk"><input type="checkbox" /> <span><strong>1. Marked Level:</strong> Am I at a named support/resistance level (not mid-range)?</span></label>
+          <label class="chk"><input type="checkbox" /> <span><strong>2. Clean Data:</strong> Is Futures feed green &amp; am I reading Futures prices (basis-adjusted)?</span></label>
+          <label class="chk"><input type="checkbox" /> <span><strong>3. Alignment:</strong> Do Radar &amp; Options Backdrop agree (or should I cut size in half)?</span></label>
+          <label class="chk"><input type="checkbox" /> <span><strong>4. Closed Proof:</strong> Did a <em>closed</em> 5m bar confirm with room to the next wall?</span></label>
+          <label class="chk"><input type="checkbox" /> <span><strong>5. Risk &amp; Stop:</strong> Stop <em>beyond</em> the strike/level (not at magnet), ≤ <code>DD÷5</code>, exact whole-lot split?</span></label>
+          <label class="chk"><input type="checkbox" /> <span><strong>6. Timing &amp; Cap:</strong> Trades today &lt; 2, outside <code>12:00–13:15</code> lunch chop &amp; before <code>15:30</code>?</span></label>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      if (new URLSearchParams(location.search).get("embed") === "1") {
+        document.body.classList.add("embedded");
+      }
+      const saved = (() => { try { return localStorage.getItem("wf_guide_theme"); } catch (_) { return null; } })();
+      if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
+      document.getElementById("theme-btn").onclick = () => {
+        const cur = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+        document.documentElement.setAttribute("data-theme", cur);
+        try { localStorage.setItem("wf_guide_theme", cur); } catch (_) {}
+      };
+      const search = document.getElementById("search");
+      search.addEventListener("input", () => {
+        const q = search.value.trim().toLowerCase();
+        document.querySelectorAll("table.filterable tbody tr").forEach((tr) => {
+          tr.classList.toggle("hidden-row", Boolean(q) && !tr.textContent.toLowerCase().includes(q));
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

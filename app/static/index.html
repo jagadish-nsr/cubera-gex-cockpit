@@ -9,6 +9,7 @@
     content="Sub-millisecond institutional options analytics, GEX gamma ladders, orderflow tape, AI commentary, and paper-trade journal for NIFTY, BANKNIFTY, and SENSEX.">
   <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
   <link rel="stylesheet" href="/static/css/cockpit.css?v=5.82">
+  <link rel="stylesheet" href="/static/css/workflow.css?v=3">
   <script>
     // Early theme initialization to prevent flash of wrong theme (FOUC)
     (function () {
@@ -269,6 +270,14 @@
             </svg>
             <span>Cockpit</span>
           </button>
+
+          <button class="tab-btn" id="tab-btn-workflow" data-tab="tab-workflow" onclick="window.switchTab('tab-workflow')">
+            <svg class="tab-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M11 2L4 11H10L9 18L16 9H10L11 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            </svg>
+            <span>Workflow Engine</span>
+          </button>
+
           <button class="tab-btn" id="tab-btn-expiry" data-tab="tab-expiry"
             onclick="window.switchTab('tab-expiry')">
             <svg class="tab-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -3716,6 +3725,13 @@
             </table>
           </div>
         </div>
+
+        <!-- Tab: ⚡ Workflow Engine (Isolated 4-Gate Decision-Support Module) -->
+        <div id="tab-workflow" class="tab-pane">
+          <div id="wf-root" class="wf-root">
+            <div class="wf-card wf-sub">Open this tab to initialize the Workflow Engine…</div>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -3726,6 +3742,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
+  <script src="/static/js/workflow.js?v=9"></script>
   <script src="/static/js/cockpit.js?v=7.21"></script>
 </body>
 

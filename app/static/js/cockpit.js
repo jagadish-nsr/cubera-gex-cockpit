@@ -15425,6 +15425,11 @@
           }
         }, 80);
       }
+
+      if (window.WorkflowTab) {
+        if (targetId === "tab-workflow") window.WorkflowTab.activate();
+        else window.WorkflowTab.deactivate();
+      }
     };
 
     const tvCard = document.getElementById("cockpit-tv-card");
@@ -15482,6 +15487,8 @@
         "commentary": "tab-commentary",
         "admin": "tab-admin",
         "admin-data": "tab-admin",
+        "workflow": "tab-workflow",
+        "workflow-engine": "tab-workflow",
       };
       const initialTab = tabMap[hash] || (document.getElementById(`tab-${hash}`) ? `tab-${hash}` : null);
       if (initialTab) {
@@ -15494,6 +15501,9 @@
     if (symSelect) {
       symSelect.addEventListener("change", async (e) => {
         state.symbol = (e.target.value || "NIFTY").toUpperCase();
+        if (window.WorkflowTab && typeof window.WorkflowTab.setSymbol === "function") {
+          window.WorkflowTab.setSymbol(state.symbol);
+        }
         cockpitChartState.symbol = state.symbol;
         cockpitChartState.currentBar = null;
         state.lastCockpitDash = null;

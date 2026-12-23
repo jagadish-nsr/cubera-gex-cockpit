@@ -12902,6 +12902,95 @@ async def lite_app():
     return FileResponse(lite_file)
 
 
+@app.get("/workflow")
+@app.get("/workflow/")
+async def workflow_redirect():
+    """Redirect bare /workflow URLs to the cockpit Workflow Engine hash tab."""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url="/#workflow")
+
+
+@app.get("/workflow/guide")
+async def workflow_guide_page():
+    """Serve the standalone plain-English Workflow Engine Operator Guide."""
+    guide_file = STATIC_DIR / "workflow_guide.html"
+    if not guide_file.exists():
+        return JSONResponse(
+            status_code=404,
+            content={"error": "workflow_guide.html not found."},
+        )
+    return FileResponse(guide_file)
+
+
+# --------------------------------------------------------------------------
+# Workflow Engine Router (isolated decision-support tab, /api/workflow/*)
+# --------------------------------------------------------------------------
+if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
+    try:
+        from workflow import CockpitWorkflowAdapter as _WFAdapter, IntradayWorkflowEngine as _WFEngine, WorkflowStore as _WFStore
+        from workflow.router import create_workflow_router as _create_workflow_router
+        import threading as _wf_threading, time as _wf_time
+
+        _wf_store = _WFStore()
+        _wf_engine = _WFEngine(store=_wf_store)
+        _wf_adapter = _WFAdapter(_wf_engine)
+        app.include_router(_create_workflow_router(engine=_wf_engine, adapter=_wf_adapter))
+
+        def _workflow_bg_loop() -> None:
+            from datetime import datetime as _wf_dt, timedelta as _wf_td, timezone as _wf_tz
+            _wf_ist = _wf_tz(_wf_td(hours=5, minutes=30))
+            _wf_was_open = False
+            _wf_final_done_date = None
+            _wf_last_warn = 0.0
+            _wf_boot_checked = False
+            while True:
+                _wf_time.sleep(60)
+                try:
+                    _now_ist = _wf_dt.now(_wf_ist)
+                    _is_open = bool(config.is_spot_ingest_open())
+                    _today = _now_ist.date()
+                    if not _is_open:
+                        # Handle both normal 15:40 close AND post-15:40 restart EOD catch-up on trading days
+                        _past_close_today = (
+                            not _wf_boot_checked
+                            and _now_ist.weekday() < 5
+                            and (_now_ist.hour * 60 + _now_ist.minute) >= getattr(config, "FNO_CLOSE_MIN", 15 * 60 + 40)
+                        )
+                        _wf_boot_checked = True
+                        if (_wf_was_open or _past_close_today) and _wf_final_done_date != _today:
+                            _wf_was_open = False
+                            _wf_final_done_date = _today
+                        else:
+                            continue
+                    else:
+                        _wf_boot_checked = True
+                        _wf_was_open = True
+                    for _sym in config.INDICES.keys():
+                        try:
+                            _wf_adapter.refresh_symbol(_sym)
+                        except Exception as _sym_exc:
+                            if _wf_time.time() - _wf_last_warn >= 300.0:
+                                _wf_last_warn = _wf_time.time()
+                                log.warning("Workflow refresh failed for %s: %s", _sym, _sym_exc)
+                except Exception as _loop_exc:
+                    if _wf_time.time() - _wf_last_warn >= 300.0:
+                        _wf_last_warn = _wf_time.time()
+                        log.warning("Workflow bg loop error: %s", _loop_exc)
+
+        @app.on_event("startup")
+        def _start_workflow_bg_once() -> None:
+            # Start ONLY inside uvicorn's active ASGI app startup (never in __main__ pre-import!)
+            if not getattr(app.state, "wf_bg_started", False):
+                app.state.wf_bg_started = True
+                _wf_thread = _wf_threading.Thread(target=_workflow_bg_loop, name="workflow_bg", daemon=True)
+                _wf_thread.start()
+                log.info("Started Workflow Engine background loop (60s) on active app instance")
+
+        log.info("Mounted Workflow Engine router at /api/workflow/*")
+    except Exception as _wf_exc:
+        log.warning("Workflow Engine router failed to mount: %s", _wf_exc)
+
+
 # --------------------------------------------------------------------------
 # Main Entry Point
 # --------------------------------------------------------------------------
