@@ -625,7 +625,7 @@ def _handle_fut_tick(pkt: dict, fut_map: dict[int, dict]) -> None:
         _STATUS["last_tick_epoch"] = int(time.time())
         try:
             from sentinel.feed.live import push_live_tick_to_sentinel
-            push_live_tick_to_sentinel({**pkt, "ltp": ltp, "oi": oi}, sym)
+            push_live_tick_to_sentinel({**pkt, "ltp": ltp, "oi": oi, "oi_only": True}, sym)
         except Exception:
             pass
         return

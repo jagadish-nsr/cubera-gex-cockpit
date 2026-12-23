@@ -1048,3 +1048,110 @@ def test_trade_recommendations_mini_card_markup_present():
     assert "cockpit.js?v=" in html
 
 
+def test_reopened_recommendation_resets_triggered_at_and_ignores_prior_5m_closes():
+    """21-Dec replay: re-opening a closed rec_id resets triggered_at so pre-open 5m closes cannot stop it."""
+    base_day = datetime.now(IST).replace(second=0, microsecond=0)
+
+    def _bar_5m(inst: str, hour: int, minute: int, close: float) -> Bar:
+        return Bar(
+            instrument_id=inst,
+            timeframe="5m",
+            start_ts=base_day.replace(hour=hour, minute=minute),
+            open=close,
+            high=close + 10.0,
+            low=close - 10.0,
+            close=close,
+            volume_units=10000,
+            volume_lots=100.0,
+            buy_vol_est=5000.0,
+            sell_vol_est=5000.0,
+            delta=0.0,
+            delta_ratio=0.0,
+            delta_quality=1.0,
+            cvd=0.0,
+            vwap=close,
+            vwap_sigma_1=close + 20.0,
+            vwap_sigma_2=close + 40.0,
+            vwap_lower_1=close - 20.0,
+            vwap_lower_2=close - 40.0,
+        )
+
+    cases = [
+        # (symbol, bias, sig_type, strike_spot, t1_hm, t2_hm, prior_close_hm, prior_close, inval2, post_close_hm, post_close)
+        ("NIFTY", "LONG", "CONTINUATION_BULL", 25660.0, (9, 53), (11, 1), (10, 40), 25628.0, 25640.6, (11, 5), 25635.0),
+        ("SENSEX", "SHORT", "ABSORPTION_BEAR", 83510.0, (10, 5), (11, 17), (10, 55), 83610.0, 83583.35, (11, 20), 83590.0),
+        ("SENSEX", "SHORT", "ABSORPTION_BEAR", 83490.0, (10, 5), (12, 6), (10, 35), 83537.45, 83515.3, (12, 10), 83520.0),
+    ]
+
+    for idx, (sym, bias, sig_type, spot, t1_hm, t2_hm, pre_hm, pre_close, inval2, post_hm, post_close) in enumerate(cases):
+        t1 = base_day.replace(hour=t1_hm[0], minute=t1_hm[1])
+        t2 = base_day.replace(hour=t2_hm[0], minute=t2_hm[1])
+        inval1 = spot - 30.0 if bias == "LONG" else spot + 30.0
+
+        sig1 = _make_signal(
+            event_id=f"sig_reopen_{idx}_first",
+            inst=f"{sym}-FUT",
+            bias=bias,
+            sig_type=sig_type,
+            entry=spot,
+            inval=inval1,
+            target_pts=60.0,
+            ts=t1,
+        )
+        rec1 = sr.on_sentinel_signal(sig1, current_spot=spot)
+        assert rec1 is not None
+
+        # Close the first recommendation so the next signal on the same strike re-opens the same rec_id.
+        rec_store.update_sentinel_recommendation_status(
+            rec1["rec_id"],
+            status="TARGET_HIT",
+            exit_price=float(rec1["option_target"]),
+            exit_reason="TARGET_HIT",
+            outcome_ts=t1.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+        sig2 = _make_signal(
+            event_id=f"sig_reopen_{idx}_second",
+            inst=f"{sym}-FUT",
+            bias=bias,
+            sig_type=sig_type,
+            entry=spot + 5.0,
+            inval=inval2,
+            target_pts=60.0,
+            ts=t2,
+        )
+        rec2 = sr.on_sentinel_signal(sig2, current_spot=spot + 5.0)
+        assert rec2 is not None
+        assert rec2["rec_id"] == rec1["rec_id"]
+
+        stored = rec_store.get_active_sentinel_recommendation(sym, rec2["strike"], rec2["side"])
+        assert stored is not None
+        assert stored["triggered_at"] == t2.strftime("%Y-%m-%d %H:%M:%S")
+        assert float(stored["spot_entry"]) == pytest.approx(spot + 5.0)
+        assert stored["outcome_ts"] is None
+        assert stored["exit_price"] is None
+        assert stored["exit_reason"] is None
+
+        # Pre-reopen 5m close breaching inval2 must NOT trigger SPOT_INVAL.
+        pre_bar = _bar_5m(sym, pre_hm[0], pre_hm[1], pre_close)
+        events_pre = sr.evaluate_sentinel_recommendations_lifecycle(
+            symbol=sym,
+            current_spot=spot + 5.0,
+            options_ltp_map={f"{int(rec2['strike'])}_{rec2['side']}": float(rec2["option_entry"])},
+            bars_5m=[pre_bar],
+        )
+        assert events_pre == [], f"case {idx} ({sym}) should not stop on pre-reopen 5m close"
+
+        # Post-reopen 5m close breaching inval2 MUST trigger SPOT_INVAL.
+        post_bar = _bar_5m(sym, post_hm[0], post_hm[1], post_close)
+        events_post = sr.evaluate_sentinel_recommendations_lifecycle(
+            symbol=sym,
+            current_spot=post_close,
+            options_ltp_map={f"{int(rec2['strike'])}_{rec2['side']}": float(rec2["option_entry"]) - 5.0},
+            bars_5m=[pre_bar, post_bar],
+        )
+        assert len(events_post) == 1
+        assert events_post[0]["status"] == "SPOT_INVAL"
+
+
+
