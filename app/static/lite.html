@@ -166,6 +166,10 @@
               </div>
               <input type="password" id="lite-dhan-token-input" class="form-control" placeholder="Paste Dhan access token…" autocomplete="off">
               <button type="button" id="lite-btn-save-token" class="btn btn-primary btn-block">Save token</button>
+              <label class="session-desk-sub" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer"
+                title="When on, an active token is extended by 24h through Dhan RenewToken once it is inside 4h of expiry. An expired token still needs a fresh paste.">
+                <input type="checkbox" id="lite-dhan-auto-renew-toggle"> Auto-renew token (24h)
+              </label>
               <p class="session-desk-sub" style="margin-top:8px">Same token store as Pro. No auto-execution.</p>
             </article>
           </div>
@@ -180,6 +184,6 @@
 
     <div id="lite-toast" class="lite-toast" hidden role="status"></div>
   </div>
-  <script src="/static/js/lite.js?v=27"></script>
+  <script src="/static/js/lite.js?v=28"></script>
 </body>
 </html>

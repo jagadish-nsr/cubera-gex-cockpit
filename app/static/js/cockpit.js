@@ -4337,6 +4337,11 @@
           tokPill.style.color = "var(--stop)";
         }
       }
+      const autoRenew = document.getElementById("dhan-auto-renew-toggle");
+      if (autoRenew && data.dhan_token && typeof data.dhan_token.auto_renew === "boolean"
+          && !autoRenew.disabled) {
+        autoRenew.checked = data.dhan_token.auto_renew;
+      }
     } catch (e) {
       console.error("Error loading status:", e);
     } finally {
@@ -15744,6 +15749,30 @@
           alert("Failed to save token");
         } finally {
           btnSaveToken.disabled = false;
+        }
+      });
+    }
+
+    const autoRenewToggle = document.getElementById("dhan-auto-renew-toggle");
+    if (autoRenewToggle) {
+      autoRenewToggle.addEventListener("change", async () => {
+        const want = autoRenewToggle.checked;
+        autoRenewToggle.disabled = true;
+        try {
+          const res = await fetch("/api/dhan-token/auto-renew", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: want }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "Failed to update auto-renew");
+          autoRenewToggle.checked = !!data.enabled;
+          showToast(data.message, "🔑");
+        } catch (e) {
+          autoRenewToggle.checked = !want;
+          alert(e.message || "Failed to update auto-renew");
+        } finally {
+          autoRenewToggle.disabled = false;
         }
       });
     }

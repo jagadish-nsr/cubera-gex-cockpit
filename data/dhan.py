@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -256,6 +257,127 @@ def token_status() -> dict:
         "expired": expired,
         "malformed": False,
     }
+
+
+_RENEW_LOCK = threading.Lock()
+_LAST_RENEW_ATTEMPT_TS: float = 0.0
+_AUTO_RENEW_THRESHOLD_HOURS = float(os.environ.get("DHAN_AUTO_RENEW_HOURS", "4.0"))
+_AUTO_RENEW_COOLDOWN_S = 900.0
+AUTO_RENEW_FILE = ROOT / "data" / ".dhan_auto_renew"   # user toggle from the token card; default off
+
+
+def get_auto_renew_mode() -> bool:
+    """True only when the user switched auto-renew on from the Dhan token card."""
+    try:
+        return AUTO_RENEW_FILE.read_text(encoding="utf-8").strip() == "1"
+    except OSError:
+        return False
+
+
+def set_auto_renew_mode(enabled: bool) -> bool:
+    AUTO_RENEW_FILE.parent.mkdir(parents=True, exist_ok=True)
+    AUTO_RENEW_FILE.write_text("1" if enabled else "0", encoding="utf-8")
+    log.info("Dhan token auto-renew mode set to %s", "ON" if enabled else "OFF")
+    return bool(enabled)
+
+
+def renew_token(timeout: int = 15) -> dict:
+    """Renew an active Dhan Web access token for another 24 hours via GET /v2/RenewToken.
+
+    Docs: https://docs.dhanhq.co/api/v2/authentication/renew-token
+    Only active (non-expired) tokens can be renewed. Uses ``dhanClientId`` header
+    (not ``client-id``). Persists the new token via ``write_token()`` and never
+    logs or returns the token itself.
+    """
+    import requests
+
+    token = _secret("DHAN_ACCESS_TOKEN", ".dhan_token")
+    if not token:
+        raise RuntimeError("No Dhan access token present to renew.")
+
+    exp = _jwt_exp(token)
+    if exp is None:
+        raise RuntimeError("Current Dhan access token is malformed; cannot renew.")
+    if exp <= datetime.now(timezone.utc):
+        raise RuntimeError("Current Dhan access token is already expired; generate a new token from Dhan Web.")
+
+    client_id = _secret("DHAN_CLIENT_ID", ".dhan_client_id")
+    if not client_id:
+        raise RuntimeError("No DHAN_CLIENT_ID configured; required by Dhan RenewToken API.")
+
+    url = f"{DHAN_BASE}/RenewToken"
+    headers = {
+        "access-token": token,
+        "dhanClientId": client_id,
+        "Accept": "application/json",
+    }
+
+    resp = requests.get(url, headers=headers, timeout=timeout)
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            body = resp.json()
+            detail = body.get("errorMessage") or body.get("remarks") or str(body)
+        except Exception:
+            detail = resp.text[:200]
+        raise RuntimeError(f"Dhan RenewToken failed (HTTP {resp.status_code}): {detail}")
+
+    data = resp.json()
+    new_token = (data.get("accessToken") or "").strip()
+    if not new_token:
+        raise RuntimeError("Dhan RenewToken succeeded but response did not include accessToken.")
+
+    write_token(new_token)
+    st = token_status()
+    log.info(
+        "Dhan access token renewed successfully (hours_left=%.1f, expiryTime=%s)",
+        st.get("hours_left") or 0.0,
+        data.get("expiryTime"),
+    )
+    return {
+        "status": "renewed",
+        "expiry_time": data.get("expiryTime"),
+        "exp": st.get("exp"),
+        "hours_left": st.get("hours_left"),
+    }
+
+
+def maybe_auto_renew_token(
+    threshold_hours: float | None = None,
+    cooldown_seconds: float = _AUTO_RENEW_COOLDOWN_S,
+) -> dict:
+    """Auto-renew the Dhan token when active and within ``threshold_hours`` of expiry.
+
+    Safe to call periodically (e.g. every minute from the health daemon).
+    Does nothing unless the user turned auto-renew on from the token card.
+    """
+    import time as _time
+
+    global _LAST_RENEW_ATTEMPT_TS
+
+    if not get_auto_renew_mode():
+        return {"status": "skipped", "reason": "disabled"}
+
+    thresh = _AUTO_RENEW_THRESHOLD_HOURS if threshold_hours is None else float(threshold_hours)
+    st = token_status()
+    if not st.get("present") or st.get("expired") or st.get("hours_left") is None:
+        return {"status": "skipped", "reason": "no_active_token"}
+
+    hours_left = float(st["hours_left"])
+    if hours_left >= thresh:
+        return {"status": "skipped", "reason": "above_threshold", "hours_left": hours_left}
+
+    with _RENEW_LOCK:
+        now_mono = _time.monotonic()
+        if _LAST_RENEW_ATTEMPT_TS and (now_mono - _LAST_RENEW_ATTEMPT_TS) < cooldown_seconds:
+            return {"status": "skipped", "reason": "cooldown", "hours_left": hours_left}
+        _LAST_RENEW_ATTEMPT_TS = now_mono
+
+        try:
+            return renew_token()
+        except Exception as exc:
+            log.warning("Dhan auto-renew failed (%.1fh left): %s", hours_left, exc)
+            return {"status": "error", "error": str(exc), "hours_left": hours_left}
 
 
 

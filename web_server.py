@@ -3013,8 +3013,8 @@ async def get_status(symbol: Optional[str] = None, window: Optional[str] = None)
     _attach_opening_watch(pm_st, symbol=sym, dash=status_dash)
     is_pre_bell_ephemeral = _is_pre_bell_ephemeral(now_ist, sess_phase, pm_st)
 
-    from data.dhan import token_status
-    dhan_st = token_status()
+    from data.dhan import get_auto_renew_mode, token_status
+    dhan_st = {**token_status(), "auto_renew": get_auto_renew_mode()}
 
     from data.market_snapshot import get_snapshot, resolve_offmarket_snapshot
     db_snap = (resolve_offmarket_snapshot(sym) if not is_live else get_snapshot(sym)) or {}
@@ -3634,6 +3634,52 @@ async def save_dhan_token(payload: dict = Body(...)):
     else:
         message = "Dhan token saved. Spot feed reconnecting."
     return {"status": "saved", "message": message, "sync": sync}
+
+
+@app.post("/api/renew-dhan-token")
+async def renew_dhan_token_endpoint():
+    """Extend an active Dhan access token by 24h via Dhan GET /v2/RenewToken."""
+    from data.dhan import renew_token
+    try:
+        result = await asyncio.to_thread(renew_token)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Token renewal failed: {exc}") from exc
+    hours = result.get("hours_left")
+    msg = (
+        f"Dhan token renewed ({hours:.1f}h left). Spot feed reconnecting."
+        if isinstance(hours, (int, float))
+        else "Dhan token renewed. Spot feed reconnecting."
+    )
+    return {
+        "status": "renewed",
+        "message": msg,
+        "hours_left": hours,
+        "exp": result.get("exp"),
+        "expiry_time": result.get("expiry_time"),
+    }
+
+
+@app.get("/api/dhan-token/auto-renew")
+def get_dhan_auto_renew():
+    from data.dhan import get_auto_renew_mode
+    return {"enabled": get_auto_renew_mode()}
+
+
+@app.post("/api/dhan-token/auto-renew")
+def set_dhan_auto_renew(payload: dict = Body(...)):
+    """Toggle from the Dhan token card. When on, the health loop renews an active
+    token once it is inside the auto-renew threshold."""
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="'enabled' must be true or false")
+    from data.dhan import set_auto_renew_mode
+    on = set_auto_renew_mode(enabled)
+    return {
+        "enabled": on,
+        "message": "Dhan token auto-renew ON." if on else "Dhan token auto-renew OFF.",
+    }
 
 
 def _card_float(value, default: float = 0.0) -> float:
