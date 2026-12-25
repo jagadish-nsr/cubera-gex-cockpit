@@ -3,23 +3,9 @@
 Generated from `~/.cubera/ci_agent.db`. Do not edit by hand.
 Two human gates apply to every item: approval to implement, then a manual `scripts/promote.sh`.
 
-Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
+Status counts: REGRESSION 16, READY_FOR_PROMOTE 11, PLANNED 2, DEFERRED 28, VERIFIED 14
 
 ## REGRESSION
-
-### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
-
-- Workflow: topology; category: latency
-- Seen 12 time(s), first 2026-11-26, last 2026-12-24
-- Fingerprint: `aedfdabb73cc79db`
-- Root cause: E1 shows ingest chain pulls are dominated by time blocked on the shared Dhan chain rate gate (p50 gate_ms 29892.7 over 1214 chain.timing events), not by slow HTTP. The three index background ingest loops align on the same wall-clock interval, so each cycle’s multi-call chain pull arrives as a synchronized burst and queues behind the same gate bucket; contention from parallel indices and any other process on the account turns that into sustained waits (E2 still shows p50 gate_ms 21721.4).
-- Fix plan: In app/live_fetcher._loop, add a stable per-symbol phase offset on the fetch grid for NIFTY, BANKNIFTY, and SENSEX (even thirds of the configured interval, chosen by exact symbol match via config.get_index, not substring checks) so only one index’s multi-call pull is at the gate at a time while keeping the same 30s refresh budget.
-- Test plan: Add tests/test_live_fetcher_chain_phase.py with a unit test for the new phase-offset helper: for interval 30 the three index symbols return distinct offsets and the span between smallest and largest is at least 18 seconds. The test fails on the current aligned grid and passes after the stagger is wired into _loop.
-- Target files: `app/live_fetcher.py`
-- Success metric: dhan_gate_ms p50 (ingest chain.timing gate_ms) (baseline 29.9, expect down, min sample 2)
-- Plan hash: `b6a6ecc5f855`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
 
 ### CI-0003 [P1] 204 minutes were CHAIN_DEGRADED but still reported ready
 
@@ -189,48 +175,6 @@ Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
 - Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.183 at 2026-12-02T00:40:02+05:30
 
-### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 3 time(s), first 2026-12-01, last 2026-12-08
-- Fingerprint: `1479d9e91fc845fb`
-- Root cause: BANKNIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
-- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
-- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
-- Target files: `app/live_fetcher.py`
-- Success metric: BANKNIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
-- Plan hash: `963b74413692`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 6 time(s), first 2026-12-01, last 2026-12-24
-- Fingerprint: `c29bb666a3fc7b85`
-- Root cause: NIFTY chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
-- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
-- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
-- Target files: `app/live_fetcher.py`
-- Success metric: NIFTY chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
-- Plan hash: `c53fe5a1e68d`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
-### CI-0035 [P2] SENSEX chain waited over 15s at the Dhan gate
-
-- Workflow: market_data; category: live-PERFORMANCE
-- Seen 4 time(s), first 2026-12-01, last 2026-12-24
-- Fingerprint: `ca5cedb600ab6444`
-- Root cause: SENSEX chain pulls shared the same wall-clock slot as the other two indexes, so the multi-call pull queued on the Dhan rate gate for about 20s.
-- Fix plan: chain_fetch_phase_offset_s shifts NIFTY, BANKNIFTY, and SENSEX onto even thirds of the fetch interval by exact symbol match. An unknown symbol stays on the unshifted grid.
-- Test plan: tests/test_live_fetcher_chain_phase.py: for interval 30 the three symbols return distinct offsets spanning at least 18 seconds, and an unknown symbol returns 0.
-- Target files: `app/live_fetcher.py`
-- Success metric: SENSEX chain.timing samples with gate_ms over 15000 per session (baseline 2, expect down, min sample 1)
-- Plan hash: `922f0487b6dc`
-- Approved by admin at 2026-12-02T00:40:02+05:30 (fixer manual/dev-session)
-- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
-
 ### CI-0038 [P2] /api/liquidation logged 207 slow responses in one session
 
 - Workflow: topology; category: latency
@@ -287,7 +231,182 @@ Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
 - Approved by admin at 2026-12-08T19:39:17+05:30 (fixer manual/dev-session)
 - Promoted as v5.3.215 at 2026-12-08T19:41:36+05:30
 
+## READY_FOR_PROMOTE
+
+### CI-0002 [P1] Dhan rate-gate wait p50 is 29.9s (limit 5s)
+
+- Workflow: topology; category: latency
+- Seen 12 time(s), first 2026-11-26, last 2026-12-24
+- Fingerprint: `aedfdabb73cc79db`
+- Root cause: chain.timing is written only when a fetch takes at least 20s. The topology auditor took the median of that censored sample and called it the Dhan gate p50. 24-Dec: 4 slow fetches of about 2360 publishes read as p50 17.8s, while every in-session monitor tick recorded chain-gate wait_p95 at 3.05s. 22-Dec and 23-Dec are the same shape.
+- Fix plan: In app/ci_agent/auditors/topology.py, do not raise dhan-gate-wait-p50 unless the slow fetches are more than 5% of chain publishes. Keep the fingerprint key. Record slow_share_pct in the metrics. Do not change the rate gate or the lot size.
+- Test plan: tests/test_ci_agent_evaluator.py::test_topology_rare_slow_fetches_are_not_a_gate_p50: 4 slow of 400 publishes is 1.0% and does not flag; 21 of 400 is 5.25% and flags P1. Dry-run of the 22, 23 and 24 Dec prod journals drops the gate P1 on all three days.
+- Target files: `app/ci_agent/auditors/topology.py`, `tests/test_ci_agent_evaluator.py`
+- Success metric: sessions where the censored chain.timing sample is reported as the gate p50 (baseline 1, expect down, min sample 1)
+- Plan hash: `adc0597c5db2`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0044 [P1] BANKNIFTY spot is older than 45s
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 4 time(s), first 2026-12-11, last 2026-12-24
+- Fingerprint: `389330a325f72932`
+- Root cause: 24-Dec: NIFTY, BANKNIFTY and SENSEX cash 1m bars all stopped at 12:39 (205 of 376) while the FUT tapes ran to 15:30. The socket frame-silence watchdog counts any frame, so FNO traffic kept it quiet. A second defect kept the spot looking live: a FUT-only tick bumped ws_at, so the REST index poll gated on 10s of WS quiet never ran. Readiness aged the frozen SQLite print (source=sqlite, age thousands of seconds) from 12:42 to the close.
+- Fix plan: v5.3.256 (already on prod) reconnects after 45s of IDX_I silence in session. This change adds the missing half: push_ws_tick bumps ws_at, at, source and the SQLite snapshot only on an index tick. A FUT tick updates fut and fut_at only, so the 10s REST fallback can run. futures_buildup freshness also reads fut_at. IDX silence reconnects wait 300s after the previous one, because each reconnect drops the FUT ticks the Sentinel bars on.
+- Test plan: tests/test_spot_source.py::test_fut_only_tick_does_not_mask_a_silent_index fails on the parent (a FUT tick advanced ws_at from 60s ago to now) and passes after. tests/test_ws_frame_silence.py::test_idx_silence_waits_out_the_cooldown_after_a_reconnect hand-checks 45s after a reconnect does not trip and 300s does. Live check is the next session.
+- Target files: `app/futures_buildup.py`, `app/spot_ticker.py`, `app/ws_spot_feed.py`, `tests/test_spot_source.py`, `tests/test_ws_frame_silence.py`
+- Success metric: LIVE|readiness.spot-stale|BANKNIFTY monitor ticks in one session (baseline 41, expect down, min sample 1)
+- Plan hash: `166e11348890`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+
+### CI-0045 [P1] SENSEX spot is older than 45s
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 5 time(s), first 2026-12-11, last 2026-12-24
+- Fingerprint: `2d3114da4a8cf5c7`
+- Root cause: 24-Dec: NIFTY, BANKNIFTY and SENSEX cash 1m bars all stopped at 12:39 (205 of 376) while the FUT tapes ran to 15:30. The socket frame-silence watchdog counts any frame, so FNO traffic kept it quiet. A second defect kept the spot looking live: a FUT-only tick bumped ws_at, so the REST index poll gated on 10s of WS quiet never ran. Readiness aged the frozen SQLite print (source=sqlite, age thousands of seconds) from 12:42 to the close.
+- Fix plan: v5.3.256 (already on prod) reconnects after 45s of IDX_I silence in session. This change adds the missing half: push_ws_tick bumps ws_at, at, source and the SQLite snapshot only on an index tick. A FUT tick updates fut and fut_at only, so the 10s REST fallback can run. futures_buildup freshness also reads fut_at. IDX silence reconnects wait 300s after the previous one, because each reconnect drops the FUT ticks the Sentinel bars on.
+- Test plan: tests/test_spot_source.py::test_fut_only_tick_does_not_mask_a_silent_index fails on the parent (a FUT tick advanced ws_at from 60s ago to now) and passes after. tests/test_ws_frame_silence.py::test_idx_silence_waits_out_the_cooldown_after_a_reconnect hand-checks 45s after a reconnect does not trip and 300s does. Live check is the next session.
+- Target files: `app/futures_buildup.py`, `app/spot_ticker.py`, `app/ws_spot_feed.py`, `tests/test_spot_source.py`, `tests/test_ws_frame_silence.py`
+- Success metric: LIVE|readiness.spot-stale|SENSEX monitor ticks in one session (baseline 30, expect down, min sample 1)
+- Plan hash: `c12672332520`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+
+### CI-0046 [P1] NIFTY spot is older than 45s
+
+- Workflow: market_data; category: live-RELIABILITY
+- Seen 4 time(s), first 2026-12-11, last 2026-12-24
+- Fingerprint: `cd462bfffe42a81c`
+- Root cause: 24-Dec: NIFTY, BANKNIFTY and SENSEX cash 1m bars all stopped at 12:39 (205 of 376) while the FUT tapes ran to 15:30. The socket frame-silence watchdog counts any frame, so FNO traffic kept it quiet. A second defect kept the spot looking live: a FUT-only tick bumped ws_at, so the REST index poll gated on 10s of WS quiet never ran. Readiness aged the frozen SQLite print (source=sqlite, age thousands of seconds) from 12:42 to the close.
+- Fix plan: v5.3.256 (already on prod) reconnects after 45s of IDX_I silence in session. This change adds the missing half: push_ws_tick bumps ws_at, at, source and the SQLite snapshot only on an index tick. A FUT tick updates fut and fut_at only, so the 10s REST fallback can run. futures_buildup freshness also reads fut_at. IDX silence reconnects wait 300s after the previous one, because each reconnect drops the FUT ticks the Sentinel bars on.
+- Test plan: tests/test_spot_source.py::test_fut_only_tick_does_not_mask_a_silent_index fails on the parent (a FUT tick advanced ws_at from 60s ago to now) and passes after. tests/test_ws_frame_silence.py::test_idx_silence_waits_out_the_cooldown_after_a_reconnect hand-checks 45s after a reconnect does not trip and 300s does. Live check is the next session.
+- Target files: `app/futures_buildup.py`, `app/spot_ticker.py`, `app/ws_spot_feed.py`, `tests/test_spot_source.py`, `tests/test_ws_frame_silence.py`
+- Success metric: LIVE|readiness.spot-stale|NIFTY monitor ticks in one session (baseline 30, expect down, min sample 1)
+- Plan hash: `1295a76b437f`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+
+### CI-0068 [P1] BANKNIFTY has 205 of 376 in-session 1m bars (last 12:39)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-24, last 2026-12-24
+- Fingerprint: `feb821cfb44b795d`
+- Root cause: 24-Dec: NIFTY, BANKNIFTY and SENSEX cash 1m bars all stopped at 12:39 (205 of 376) while the FUT tapes ran to 15:30. The socket frame-silence watchdog counts any frame, so FNO traffic kept it quiet. A second defect kept the spot looking live: a FUT-only tick bumped ws_at, so the REST index poll gated on 10s of WS quiet never ran. Readiness aged the frozen SQLite print (source=sqlite, age thousands of seconds) from 12:42 to the close.
+- Fix plan: v5.3.256 (already on prod) reconnects after 45s of IDX_I silence in session. This change adds the missing half: push_ws_tick bumps ws_at, at, source and the SQLite snapshot only on an index tick. A FUT tick updates fut and fut_at only, so the 10s REST fallback can run. futures_buildup freshness also reads fut_at. IDX silence reconnects wait 300s after the previous one, because each reconnect drops the FUT ticks the Sentinel bars on.
+- Test plan: tests/test_spot_source.py::test_fut_only_tick_does_not_mask_a_silent_index fails on the parent (a FUT tick advanced ws_at from 60s ago to now) and passes after. tests/test_ws_frame_silence.py::test_idx_silence_waits_out_the_cooldown_after_a_reconnect hand-checks 45s after a reconnect does not trip and 300s does. Live check is the next session.
+- Target files: `app/futures_buildup.py`, `app/spot_ticker.py`, `app/ws_spot_feed.py`, `tests/test_spot_source.py`, `tests/test_ws_frame_silence.py`
+- Success metric: cash 1m bars for the index on the next session, of 376 (baseline 205, expect up, min sample 1)
+- Plan hash: `3b47e2c10ef9`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+
+### CI-0069 [P1] NIFTY has 205 of 376 in-session 1m bars (last 12:39)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-24, last 2026-12-24
+- Fingerprint: `bdd286c8ceaa202f`
+- Root cause: 24-Dec: NIFTY, BANKNIFTY and SENSEX cash 1m bars all stopped at 12:39 (205 of 376) while the FUT tapes ran to 15:30. The socket frame-silence watchdog counts any frame, so FNO traffic kept it quiet. A second defect kept the spot looking live: a FUT-only tick bumped ws_at, so the REST index poll gated on 10s of WS quiet never ran. Readiness aged the frozen SQLite print (source=sqlite, age thousands of seconds) from 12:42 to the close.
+- Fix plan: v5.3.256 (already on prod) reconnects after 45s of IDX_I silence in session. This change adds the missing half: push_ws_tick bumps ws_at, at, source and the SQLite snapshot only on an index tick. A FUT tick updates fut and fut_at only, so the 10s REST fallback can run. futures_buildup freshness also reads fut_at. IDX silence reconnects wait 300s after the previous one, because each reconnect drops the FUT ticks the Sentinel bars on.
+- Test plan: tests/test_spot_source.py::test_fut_only_tick_does_not_mask_a_silent_index fails on the parent (a FUT tick advanced ws_at from 60s ago to now) and passes after. tests/test_ws_frame_silence.py::test_idx_silence_waits_out_the_cooldown_after_a_reconnect hand-checks 45s after a reconnect does not trip and 300s does. Live check is the next session.
+- Target files: `app/futures_buildup.py`, `app/spot_ticker.py`, `app/ws_spot_feed.py`, `tests/test_spot_source.py`, `tests/test_ws_frame_silence.py`
+- Success metric: cash 1m bars for the index on the next session, of 376 (baseline 205, expect up, min sample 1)
+- Plan hash: `3b47e2c10ef9`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+
+### CI-0070 [P1] SENSEX has 205 of 376 in-session 1m bars (last 12:39)
+
+- Workflow: order_flow; category: completeness
+- Seen 1 time(s), first 2026-12-24, last 2026-12-24
+- Fingerprint: `941a7575ab0c5a4d`
+- Root cause: 24-Dec: NIFTY, BANKNIFTY and SENSEX cash 1m bars all stopped at 12:39 (205 of 376) while the FUT tapes ran to 15:30. The socket frame-silence watchdog counts any frame, so FNO traffic kept it quiet. A second defect kept the spot looking live: a FUT-only tick bumped ws_at, so the REST index poll gated on 10s of WS quiet never ran. Readiness aged the frozen SQLite print (source=sqlite, age thousands of seconds) from 12:42 to the close.
+- Fix plan: v5.3.256 (already on prod) reconnects after 45s of IDX_I silence in session. This change adds the missing half: push_ws_tick bumps ws_at, at, source and the SQLite snapshot only on an index tick. A FUT tick updates fut and fut_at only, so the 10s REST fallback can run. futures_buildup freshness also reads fut_at. IDX silence reconnects wait 300s after the previous one, because each reconnect drops the FUT ticks the Sentinel bars on.
+- Test plan: tests/test_spot_source.py::test_fut_only_tick_does_not_mask_a_silent_index fails on the parent (a FUT tick advanced ws_at from 60s ago to now) and passes after. tests/test_ws_frame_silence.py::test_idx_silence_waits_out_the_cooldown_after_a_reconnect hand-checks 45s after a reconnect does not trip and 300s does. Live check is the next session.
+- Target files: `app/futures_buildup.py`, `app/spot_ticker.py`, `app/ws_spot_feed.py`, `tests/test_spot_source.py`, `tests/test_ws_frame_silence.py`
+- Success metric: cash 1m bars for the index on the next session, of 376 (baseline 205, expect up, min sample 1)
+- Plan hash: `3b47e2c10ef9`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+
+### CI-0033 [P2] BANKNIFTY chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 3 time(s), first 2026-12-01, last 2026-12-08
+- Fingerprint: `1479d9e91fc845fb`
+- Root cause: The monitor raised a P2 on one chain.timing line with gate_ms over 15s. 22-24 Dec logged 2 to 6 such fetches a day, at the 5-minute tape ticks, while chain publishes kept a roughly 35s cadence and the live gate p95 stayed near 3s. One slow fetch is not a congested gate.
+- Fix plan: In app/ci_agent/session_monitor.py, raise LIVE|logs.chain-gate-slow only after 3 slow fetches for that symbol inside 30 minutes. The per-symbol times live in the monitor state.
+- Test plan: tests/test_ci_agent_monitor.py::test_lone_slow_gate_fetches_need_a_repeat_inside_30_min. Hand check: 09:30, 10:20, 10:45 leaves two inside the window and does not fire; 10:50 is the third and fires.
+- Target files: `app/ci_agent/session_monitor.py`, `tests/test_ci_agent_monitor.py`
+- Success metric: monitor ticks that flag one isolated chain.timing line (baseline 1, expect down, min sample 1)
+- Plan hash: `0c456b66b81d`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0034 [P2] NIFTY chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 6 time(s), first 2026-12-01, last 2026-12-24
+- Fingerprint: `c29bb666a3fc7b85`
+- Root cause: The monitor raised a P2 on one chain.timing line with gate_ms over 15s. 22-24 Dec logged 2 to 6 such fetches a day, at the 5-minute tape ticks, while chain publishes kept a roughly 35s cadence and the live gate p95 stayed near 3s. One slow fetch is not a congested gate.
+- Fix plan: In app/ci_agent/session_monitor.py, raise LIVE|logs.chain-gate-slow only after 3 slow fetches for that symbol inside 30 minutes. The per-symbol times live in the monitor state.
+- Test plan: tests/test_ci_agent_monitor.py::test_lone_slow_gate_fetches_need_a_repeat_inside_30_min. Hand check: 09:30, 10:20, 10:45 leaves two inside the window and does not fire; 10:50 is the third and fires.
+- Target files: `app/ci_agent/session_monitor.py`, `tests/test_ci_agent_monitor.py`
+- Success metric: monitor ticks that flag one isolated chain.timing line (baseline 1, expect down, min sample 1)
+- Plan hash: `0c456b66b81d`
+- Approved by admin at 2026-12-26T00:45:23+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0035 [P2] SENSEX chain waited over 15s at the Dhan gate
+
+- Workflow: market_data; category: live-PERFORMANCE
+- Seen 4 time(s), first 2026-12-01, last 2026-12-24
+- Fingerprint: `ca5cedb600ab6444`
+- Root cause: The monitor raised a P2 on one chain.timing line with gate_ms over 15s. 22-24 Dec logged 2 to 6 such fetches a day, at the 5-minute tape ticks, while chain publishes kept a roughly 35s cadence and the live gate p95 stayed near 3s. One slow fetch is not a congested gate.
+- Fix plan: In app/ci_agent/session_monitor.py, raise LIVE|logs.chain-gate-slow only after 3 slow fetches for that symbol inside 30 minutes. The per-symbol times live in the monitor state.
+- Test plan: tests/test_ci_agent_monitor.py::test_lone_slow_gate_fetches_need_a_repeat_inside_30_min. Hand check: 09:30, 10:20, 10:45 leaves two inside the window and does not fire; 10:50 is the third and fires.
+- Target files: `app/ci_agent/session_monitor.py`, `tests/test_ci_agent_monitor.py`
+- Success metric: monitor ticks that flag one isolated chain.timing line (baseline 1, expect down, min sample 1)
+- Plan hash: `0c456b66b81d`
+- Approved by admin at 2026-12-26T00:45:24+05:30 (fixer manual/dev-session)
+- Promoted as v5.3.178 at 2026-12-02T00:40:02+05:30
+
+### CI-0071 [P2] SENSEX expiry-day tick capture is partial (18 ticks, 15:29-15:29)
+
+- Workflow: gamma_blast; category: completeness
+- Seen 1 time(s), first 2026-12-24, last 2026-12-24
+- Fingerprint: `3e627772d833adac`
+- Root cause: 24-Dec blast-2026-12-24.log: the driver printed the wait at 12:55 and the SENSEX anchor, then nothing until the first heartbeat at 15:37, which archived 18 ticks. 17-Dec and 22-Dec printed a heartbeat within minutes of the anchor. The 12:55 log has no timestamps, and the wait was one time.sleep, so the log cannot say which call blocked. A no-tick watchdog inside the collector would not have run: the collector never connected.
+- Fix plan: In scripts/run_blast_ticks.py, decide the expiry day from the scrip master before any Dhan call (NIFTY- must not match BANKNIFTY-), wait in steps that re-read the clock, stamp every log line, and if setup is not finished 300s after the freeze, dump every thread stack to the day log. Do not add a collector watchdog.
+- Test plan: tests/test_blast_ticks.py: nearest_option_expiry on a four-row master returns NIFTY 2099-01-06 and BANKNIFTY 2099-01-01; the driver keeps only SENSEX on 2026-12-24; _sleep_until 100s ahead in 15s steps sleeps six 15s naps and one 10s nap. The real 2026-12-26 master returns NIFTY and BANKNIFTY 2026-12-29 and SENSEX 2026-12-31.
+- Target files: `data/dhan_feed.py`, `scripts/run_blast_ticks.py`, `tests/test_blast_ticks.py`
+- Success metric: minutes from the 13:00 freeze to the first blast tick heartbeat on the next expiry day (baseline 157, expect down, min sample 1)
+- Plan hash: `6190a0378be1`
+- Approved by admin at 2026-12-26T00:45:24+05:30 (fixer manual/dev-session)
+
 ## PLANNED
+
+### CI-0066 [P2] /api/strike-heatmap logged 254 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 5 time(s), first 2026-12-17, last 2026-12-24
+- Fingerprint: `35ce552319c605c2`
+- Root cause: Every cockpit refresh calls /api/strike-heatmap, and the handler rebuilds the Strike × Expiry grid from scratch. build_strike_heatmap_expiry walks each strike with its own pandas filter, and get_strike_heatmap then queues that work as three separate jobs on the shared thread pool (dashboard read, term-book read, grid build) with no shared result. Overlapping polls each wait for a pool thread, so each one is logged slow. E1 recorded 254 slow responses on this route, above the limit of 200.
+- Fix plan: In analytics/strike_heatmap.py, replace the per-strike boolean filters inside build_strike_heatmap_expiry with one groupby on strike and type for call and put OI and one mean of positive finite IV per expiry. Keep per_strike_gex, per_strike_dex, and the book dealer sign (core.SIGN_MODEL, short_call_short_put). Keep the cell formulas: net_gex is -call_gex + put_gex, gross is the sum of absolutes, net_oi is call_oi - put_oi, and nearest-expiry ΔOI stays on the first expiry only. In web_server.get_strike_heatmap, cache a successful payload keyed by exact index_key symbol, mode, metric, band_steps, and window, and single-flight overlapping polls onto one build. Return a hit as a shallow copy on the event loop only when live_fetcher.latest for that same symbol and window still has the same fetched_at, is_degraded, and oi_stale as the cached stamp. When latest() has no book, run the loader; expiry mode with no dashboard stays HTTP 503 and is not cached. A miss runs the dashboard read, the term-book or time-slice load, and the build in one call on a one-thread executor owned by this route, so the poll does not wait on the shared pool. Do not restamp fetched_at. Off-market and a missing in-memory book keep using the loader.
+- Test plan: tests/test_strike_heatmap.py::test_strike_heatmap_repeat_poll_builds_once patches live_fetcher.latest to a stable NIFTY book and asserts two identical GETs call build_strike_heatmap_expiry once; flipping that book's is_degraded flag must build again and the payload must say degraded. It fails today because each GET rebuilds. tests/test_strike_heatmap.py::test_expiry_heatmap_thousand_contracts_builds_quickly builds a two-expiry 1000-contract NIFTY book and asserts the build finishes in under 250ms with dealer_sign_model short_call_short_put and lot_size 65. It fails on the current per-strike loop and passes after the vectorized aggregation. Existing sign, ΔOI, and 503 cases in test_api_strike_heatmap_endpoint stay green; reset the new cache at the start of that test.
+- Target files: `analytics/strike_heatmap.py`, `tests/test_strike_heatmap.py`, `web_server.py`
+- Success metric: slow /api/strike-heatmap responses in one session (baseline 254, expect down, min sample 1)
+- Plan hash: `4ae53d608a28`
+
+### CI-0067 [P2] /api/orderflow-insights logged 204 slow responses in one session
+
+- Workflow: topology; category: latency
+- Seen 5 time(s), first 2026-12-17, last 2026-12-24
+- Fingerprint: `f76cc4cd5a89334a`
+- Root cause: The earlier latency fix for this route does not work for the main caller, and E2 shows the problem getting worse after it shipped (E2 count is above E1, and both are above the auditor limit). In `web_server.py`, `get_orderflow_insights` caches results for `_OF_INSIGHTS_TTL_S` and makes concurrent requests share one build. That only helps requests that land inside the TTL window. The browser's `loadCockpit()` in `app/static/js/cockpit.js` calls `/api/orderflow-insights?all_symbols=1&refresh=1` once per cockpit poll, and the poll interval is longer than the TTL. So almost every poll misses the cache and runs a full synchronous rebuild inside the request. In `app/orderflow_insights.py`, `get_insights_payload` with no symbol loops over NIFTY, BANKNIFTY and SENSEX. For each one, `compute_and_persist_insights` loads the whole session's footprint bars and depth slices, recomputes footprint, heatmap and cross insights, then `_replace_session_insights` deletes and re-inserts that symbol's rows under `_WRITE_LOCK` and `_read_persisted` reads them back. Because this work grows with the session, nearly every call crosses the slow threshold in `app/obs/http.py`, and the per-session slow count keeps rising (E1, E2). The single-flight lock only merges stampedes; it does nothing for regular polls spaced further apart than the TTL. I inferred this from reading the code; I have not profiled it.
+- Fix plan: Make the HTTP request stop paying for the three-symbol rebuild, using stale-while-revalidate with a hard age limit, all inside `get_orderflow_insights` in `web_server.py`. (1) Keep the current fresh-hit path: an entry younger than `_OF_INSIGHTS_TTL_S` is returned as it is today. (2) Add `_OF_INSIGHTS_MAX_STALE_S`, set just above one cockpit poll interval. If the cached entry is older than the TTL but younger than this limit, return the cached payload right away with `served_from_cache: true`, `stale: true` and `cache_age_s`. Then start one background rebuild through the existing `_OF_INSIGHTS_INFLIGHT` leader logic, using `asyncio.create_task` with `asyncio.to_thread`, only if no rebuild for that key is already running. (3) If there is no entry, or it is older than `_OF_INSIGHTS_MAX_STALE_S`, keep today's synchronous build so the user never gets old data silently. (4) Failed builds still return the existing HTTP 500 error payload and are never cached, so the old payload must not be served past `_OF_INSIGHTS_MAX_STALE_S`. (5) In `refreshOrderflowInsights` in `cockpit.js`, when `data.stale` is true, show the payload's existing `generated_at` (or `cache_age_s`) as an 'as of' label on the insights card so cached data is not shown as live. No change to `app/orderflow_insights.py`, the GEX sign convention, lot sizes or the symbol loop.
+- Test plan: Add `test_orderflow_insights_poll_after_ttl_serves_cache_without_sync_rebuild` to `tests/test_web_server_endpoints.py`, alongside `test_orderflow_insights_polls_share_one_build`. Call `web_server._reset_of_insights_cache()`, monkeypatch `app.orderflow_insights.get_insights_payload` with a counter, and monkeypatch `web_server.time.time` with a controllable clock. Step 1: call `get_orderflow_insights(all_symbols=True, refresh=True)` once; expect one build. Step 2: move the clock past `_OF_INSIGHTS_TTL_S` but below `_OF_INSIGHTS_MAX_STALE_S`. Assert the call returns the cached payload with `stale is True` and a `cache_age_s` greater than the TTL. Assert the synchronous build count is still one before the background task is allowed to run; gate the background rebuild with an `Event` in the fake so the order is deterministic. This fails today because a call after the TTL always rebuilds synchronously, so the count reaches two and there is no `stale` field. Step 3 (guards transparency): move the clock past `_OF_INSIGHTS_MAX_STALE_S` and assert a synchronous rebuild happens with no `stale` flag. Step 4: when the fake raises, assert the response is a 500 and the old payload is not served past the max age. The existing `test_orderflow_insights_polls_share_one_build` and `tests/test_orderflow_insights.py` must keep passing.
+- Target files: `app/static/js/cockpit.js`, `tests/test_web_server_endpoints.py`, `web_server.py`
+- Success metric: count of slow responses logged for route /api/orderflow-insights per session (topology auditor HTTP slow-route count) (baseline 233, expect down, min sample 2)
+- Plan hash: `bfc1ef999cbf`
+
+## DEFERRED
 
 ### CI-0030 [P0] Readiness is false during the session
 
@@ -360,42 +479,6 @@ Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
 - Target files: `app/ingest_heartbeat.py`, `app/ws_spot_feed.py`, `tests/test_ws_feed_watchdog.py`
 - Success metric: LIVE|readiness.feed-silence monitor ticks per session (E1 ticks while the incident is open) (baseline 176, expect down, min sample 3)
 - Plan hash: `c81e20b47961`
-
-### CI-0044 [P1] BANKNIFTY spot is older than 45s
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 4 time(s), first 2026-12-11, last 2026-12-24
-- Fingerprint: `389330a325f72932`
-- Root cause: BANKNIFTY index-spot ticks went quiet while futures ticks on the same socket kept refreshing spot_ticker freshness. In push_ws_tick, a fut-only update still sets ws_at/at and can re-persist the compiled quote, so the REST index-OHLC fallback (gated on ws_at quiet for 10s) never runs and the frozen ohlc.as_of stays in session_snapshots. EXTERNAL readiness then ages that SQLite print in _spot_from_sqlite. E1 matches exactly: LIVE|readiness.spot-stale|BANKNIFTY with source=sqlite, age_s=6699.0 from first_seen through last_seen, flaps=4, ticks=91, RESOLVED at eval. The alert is correct fail-loud behavior; the defect is the fut-only freshness mask that blocks rescue.
-- Fix plan: Smallest change in app/spot_ticker.py: separate index-spot WS freshness from futures. (1) In push_ws_tick, set ws_at (and the REST-silence gate used by _ws_is_live_for / _loop) only when ohlc is present; fut-only updates may refresh fut and recompile quote but must not bump ws_at. (2) Refresh at and source=ws only on ohlc updates so memory probes and data_access do not treat a frozen LTP as fresh. (3) Call _bg_save_snapshot only when ohlc was updated, so SQLite as_of is not re-written from a fut-only tick. Do not change SPOT_STALE_S, lot sizes, or the GEX sign model.
-- Test plan: Add or extend tests/test_spot_source.py with no network. Seed BANKNIFTY _STORE with an old ohlc.as_of and ws_at older than 10s. (a) Call push_ws_tick(fut=...) only; assert ws_at is unchanged and a subsequent _ws_is_live_for is False so REST is allowed — fails today because fut bumps ws_at. (b) After a fut-only tick, assert _LAST_SNAPSHOT_SAVE is not advanced (or _bg_save_snapshot is not scheduled). (c) Call push_ws_tick(ohlc=...) and assert ws_at/at advance and snapshot save is eligible. (d) With EXTERNAL forced, plant that frozen as_of in SQLite, call readiness._spot_from_sqlite, and assert ok is False with source=sqlite; after a simulated REST refresh with a fresh as_of, assert ok is True. Before the fix (a) fails; after the fix all pass. Use exact symbol equality for BANKNIFTY (no substring checks).
-- Target files: `app/spot_ticker.py`, `tests/test_spot_source.py`
-- Success metric: LIVE|readiness.spot-stale|BANKNIFTY monitor ticks while the incident is open (E1 ticks) (baseline 91, expect down, min sample 3)
-- Plan hash: `78c7a293d634`
-
-### CI-0045 [P1] SENSEX spot is older than 45s
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 5 time(s), first 2026-12-11, last 2026-12-24
-- Fingerprint: `2d3114da4a8cf5c7`
-- Root cause: Not a SENSEX token/exchange bug. FUT (and OI-only) ticks call push_ws_tick(sym, fut=...) and bump the shared ws_at/at clocks even when IDX_I ohlc is frozen; REST fallback only overwrites after ≥10s of ws silence, so frozen ohlc.as_of keeps getting re-persisted and EXTERNAL readiness ages SQLite spot past 45s (E1: source=sqlite, age_s=6825.4, flaps=6 over ~2h). Same-day NIFTY/BANKNIFTY twins show a shared path failure.
-- Fix plan: In app/spot_ticker.py push_ws_tick, advance ws_at and at (and spot snapshot persist) only when an ohlc/IDX_I update is present; fut-only merges may still update fut+quote but must not keep the spot silence clock warm so REST can refresh ohlc and EXTERNAL sqlite as_of. Do not raise SPOT_STALE_S / 45s.
-- Test plan: Add a regression in tests/test_spot_source.py (or sibling): seed SENSEX with ohlc (ltp+as_of), record ws_at/at, call push_ws_tick('SENSEX', fut={...}) only; assert ws_at/at are unchanged and _ws_is_live_for is false once the prior ws_at is aged past 10s so REST overwrite is allowed. Control: ohlc tick still advances ws_at/at. Must FAIL before the fix (fut-only currently refreshes ws_at) and PASS after. Exact symbol equality only.
-- Target files: `app/spot_ticker.py`, `tests/test_spot_source.py`
-- Success metric: LIVE|readiness.spot-stale|SENSEX session flaps (baseline 6, expect down, min sample 3)
-- Plan hash: `19484f5f17dd`
-
-### CI-0046 [P1] NIFTY spot is older than 45s
-
-- Workflow: market_data; category: live-RELIABILITY
-- Seen 4 time(s), first 2026-12-11, last 2026-12-24
-- Fingerprint: `cd462bfffe42a81c`
-- Root cause: Futures-only WS ticks call push_ws_tick(fut=...) and bump ws_at/at, which keeps the feed looking live and blocks the REST fallback (ws_at never ages past 10s). Snapshots keep being re-saved with the frozen index ohlc.as_of, so EXTERNAL readiness ages sqlite as_of and correctly fails loud. E1 matches that path: source=sqlite, age_s multi-thousand (freeze near the afternoon blip), flaps while futures still tick, RESOLVED only when a real spot print returned.
-- Fix plan: In app/spot_ticker.py push_ws_tick, treat IDX_I ohlc as the only spot-freshness signal: on fut-only updates, merge fut and recompile quote, but do not refresh ws_at/at/source and do not _bg_save_snapshot with a frozen as_of. Keep the 45s SPOT_STALE_S gate unchanged. Optional tiny follow-on: expose spot_ws_age vs any-frame feed age in status if needed for ops; do not loosen thresholds.
-- Test plan: Add a regression in tests/test_spot_source.py (or tests/test_readiness_external.py): seed NIFTY _STORE with old ohlc.as_of and old ws_at/at; call push_ws_tick('NIFTY', fut={price:...}) only; assert ws_at and at are unchanged so _ws_is_live_for becomes false after 10s and REST may write. With COCKPIT_INGEST_EXTERNAL forced, _spot_from_sqlite / _spot_probe stays ok=False with source=sqlite and large age_s while a fut tick alone must not clear staleness. After a simulated ohlc push or REST write with fresh as_of, probe becomes ok. Test must FAIL before the fix (today fut-only refreshes ws_at/at) and PASS after.
-- Target files: `app/spot_ticker.py`, `tests/test_readiness_external.py`, `tests/test_spot_source.py`
-- Success metric: count of LIVE|readiness.spot-stale|NIFTY incidents per session (baseline 1, expect down, min sample 1)
-- Plan hash: `e9674209a787`
 
 ### CI-0047 [P1] NIFTY chain publishing paused for 6 min inside the session
 
@@ -481,41 +564,17 @@ Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
 - Success metric: chain_cadence.BANKNIFTY.max_gap_min (baseline 6, expect down, min sample 3)
 - Plan hash: `9964169c91b7`
 
-### CI-0068 [P1] BANKNIFTY has 205 of 376 in-session 1m bars (last 12:39)
+### CI-0001 [P2] Spot was held on 7.04% of chain publishes
 
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-24, last 2026-12-24
-- Fingerprint: `feb821cfb44b795d`
-- Root cause: E1 does not show scattered holes. The BANKNIFTY-FUT tape has no internal gaps (max_gap_min 1) from 09:15 to 12:39, then nothing more was written for the rest of the session. So the latest bar died at 12:39 and never recovered. The holes inside the window that all the earlier tuning in sentinel/feed/live.py targets are not the problem here. Once the tip is dead (ticks go quiet, or the tip goes stale past _GAP_RESYNC_STUCK_MINUTES), the only way back is a broker charts resync from _schedule_gap_resync. In _schedule_gap_resync._run, every resync that fails or makes no progress increments _resync_no_progress. After _RESYNC_NO_PROGRESS_LIMIT of them, it sets _resync_unhealable_until, and every later attempt then uses _RESYNC_UNHEALABLE_COOLDOWN_SEC (30 minutes). That escalation was added for thrash on internal holes, but it fires for trailing holes too. So a temporary charts or feed outage shortly after 12:39 leaves only about one heal attempt every 30 minutes for the whole afternoon, and the tape stays frozen. E1 alone cannot show whether the BANKNIFTY WebSocket ticks stopped or the charts endpoint kept failing. Both lead to the same frozen tip, and in both cases the escalation is what keeps the tip from healing for the rest of the session. Separately, sync_live_session picks the fallback lot size with substring checks ("SENSEX" in symbol / "BANKNIFTY" in symbol). That breaks the project rule against substring lot selection and has to be removed while this file is being changed.
-- Fix plan: Only sentinel/feed/live.py changes. (1) In _schedule_gap_resync, classify the request as a trailing hole when trailing_gap_min is not None and trailing_gap_min >= _GAP_RESYNC_MINUTES. In both the pre-check (cool = max(cool, _RESYNC_UNHEALABLE_COOLDOWN_SEC)) and in _run's no-progress branch, apply the 30-minute widening only to internal-only requests. Trailing holes keep the normal cooldown (_GAP_RESYNC_COOLDOWN_SEC), so the tape can still heal mid-session. Keep the no-progress counter and the sentinel.tape_unhealable ERROR event for trailing holes so the failure is still reported loudly. Emit it once when the counter first reaches the limit and again on every _RESYNC_NO_PROGRESS_LIMIT-th failure after that, not on every attempt. Add the trailing_gap_min value and a hole_kind field ('trailing' or 'internal') to the sentinel.silence_resync and sentinel.tape_unhealable events, so the next evaluation can tell a dead tip from internal thrash. (2) Replace the fallback lot expression with an exact-key lookup: sym_key = config.index_key(symbol), then {"NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20}[sym_key] when front_fut has no 'lot'. If the key is not in that table, log an error and return False rather than guessing. Do not change thresholds, tip ownership, the internal-gap cooldowns or the GEX sign handling.
-- Test plan: Add tests/test_sentinel_trailing_heal.py. Set up a LiveSentinelManager and patch: time.time with a controllable clock; threading.Thread so the target runs synchronously; app.obs.event to capture events; sync_live_session to return False; list_recent_bars to return contiguous BANKNIFTY-FUT 1m bars ending at 12:39 IST, with wall clock set well past that. Call _schedule_gap_resync('BANKNIFTY-FUT', 'BANKNIFTY', trailing_gap_min=<large>, internal_gap_min=0, cooldown_s=_GAP_RESYNC_COOLDOWN_SEC) once per step, advancing the clock by _GAP_RESYNC_COOLDOWN_SEC + 1 each time, for _RESYNC_NO_PROGRESS_LIMIT + 2 steps. Assert that sync_live_session was called on every step. This FAILS before the fix, because calls after the limit are blocked by the 30-minute widening, and PASSES after. Also assert that exactly one sentinel.tape_unhealable event was emitted at the limit. Control test: the same sequence with trailing_gap_min=0 and internal_gap_min=3 must still widen to _RESYNC_UNHEALABLE_COOLDOWN_SEC after the limit. This passes both before and after, and it guards the 14-Dec thrash fix. Lot guard: run sync_live_session with a patched nearest_futures returning a contract with no 'lot', and a one-row dataframe with volume 600, for symbols NIFTY, BANKNIFTY and SENSEX. Assert volume_lots equals 600/65, 600/30 and 600/20 respectively, and that an unknown symbol returns False with no bar saved. The unknown-symbol case FAILS before the fix, because the old substring fallback silently assigns 65.
-- Target files: `sentinel/feed/live.py`
-- Success metric: BANKNIFTY in-session 1m bars per session (order_flow completeness) (baseline 205, expect up, min sample 5)
-- Plan hash: `c12b6975e015`
+- Workflow: topology; category: data-quality
+- Seen 2 time(s), first 2026-11-26, last 2026-12-14
+- Fingerprint: `7c6931d3aa14ccf6`
 
-### CI-0069 [P1] NIFTY has 205 of 376 in-session 1m bars (last 12:39)
+### CI-0005 [P2] /api/cockpit-data logged 536 slow responses in one session
 
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-24, last 2026-12-24
-- Fingerprint: `bdd286c8ceaa202f`
-- Root cause: E1 is about the cash index instrument `NIFTY`, not `NIFTY-FUT`. Its 1m bars run without a break from 09:15 to 12:39 (205 bars, max_gap_min 1) and then stop for the rest of the session. So the shortfall is a dead tail, not scattered holes. Cash bars are built only in `LiveSentinelManager.on_cash_tick`, from IDX_I spot ticks, and a bar only completes when the next tick arrives in a later minute. If IDX ticks stop arriving, no bar ever completes and nothing heals or reports it. The reason is in `_poll_silent_instruments`: it skips every instrument id that does not end in `-FUT`. That skip was added on 17 Dec because a futures charts resync on a cash id returned empty and looped. Since then a stalled cash tape has had no detection, no repair and no loud event, even though `on_cash_tick` keeps updating `_last_tick_time` for the cash id. Cash bars feed strike S/R (`evaluate_symbol_cash_sr`), so after 12:39 that path ran on a frozen tape with no warning. That breaks the 'fail loud, not silent' rule. Inference beyond E1: the bars stopped on a whole minute and never came back. That fits IDX ticks no longer reaching the handler, not bars being dropped one at a time. A frozen `ltt` alone does not explain it, because `_normalize_tick_time` falls back to wall-clock time after 2 hours, so bars would have started again. E1 cannot show why the upstream IDX ticks stopped. This plan makes the stall loud and fills the missing minutes from real broker data. It does not fix the socket subscription.
-- Fix plan: Change only `sentinel/feed/live.py`. (1) In `_poll_silent_instruments`, replace the blanket `continue` for non-`-FUT` ids with a cash-only branch. The `-FUT` logic stays exactly as it is. The cash branch acts only when all of these hold: the session is active, a cash tick was seen this process (`last_tick > 0`), `silent_sec >= _TICK_SILENCE_SEC`, and `trailing_1m_gap_minutes(bars) >= _GAP_RESYNC_MINUTES`. A fresh tick or a fresh tip never triggers it, which keeps the 17-Dec loop closed. When it acts, it calls a new `_schedule_cash_backfill(instrument_id)`. (2) `_schedule_cash_backfill` reuses `_gap_resync_at` with `_INTERNAL_GAP_COOLDOWN_SEC` and the existing no-progress counter, `_RESYNC_NO_PROGRESS_LIMIT` and `_RESYNC_UNHEALABLE_COOLDOWN_SEC`. Before any fetch, it emits `app.obs.event('sentinel.cash_tape_stalled', level='ERROR', ok=False, workflow='sentinel', instrument_id=..., tick_age_s=..., trailing_gap_min=...)`. Then, on its own daemon thread, it calls the existing `data.dhan.fetch_index_intraday` (segment IDX_I, date window from the target date to the next day, as in the futures sync). The index security id comes from the same IDX map the spot feed uses, looked up by exact key after `config.index_key`, never by substring. It writes only minutes missing from today's session that are no later than now minus 1 minute. Each written bar takes OHLC from the candle and sets `delta=0`, `delta_quality=0.0` (marking it as estimated, not tick tape) and `incomplete=False`. Existing minutes are never overwritten and the live cash aggregator is never touched. It then saves completed 3m, 5m and 15m buckets the same way `on_cash_tick` does. If the fetch is empty or raises, it emits `sentinel.resync_failed` at ERROR and counts as no progress, so repeated failures escalate to `sentinel.tape_unhealable` with the wide cooldown instead of looping. Not changed: thresholds for `-FUT`, delta/VWAP/CVD logic, lot sizes, the GEX convention and recommendations. No bars are invented.
-- Test plan: Add tests to `tests/test_sentinel_live.py`. (A) `test_silence_watchdog_backfills_a_stalled_cash_tape`: build a fresh `LiveSentinelManager` with a cash `NIFTY` aggregator and `_last_tick_time['NIFTY']` set 11 minutes ago. Monkeypatch `datetime.now`/`time.time` to a frozen in-session 12:50 IST and `_session_active_for_silence` to return True. Make `list_recent_bars` return `NIFTY` session bars ending at 12:39, and `-FUT` bars that are fresh so the futures branch does nothing. Stub `fetch_index_intraday` to return candles from 12:38 to 12:49. Patch `threading.Thread` to run its target inline and spy on `save_bar` and `app.obs.event`. Call `_poll_silent_instruments()`. Assert that `save_bar` received 1m bars for `NIFTY` at exactly 12:40 through 12:49, that the existing 12:38 and 12:39 minutes were not rewritten, that each new bar has `delta_quality == 0.0`, and that `sentinel.cash_tape_stalled` was emitted with `ok=False`. This fails on current code because cash ids are skipped, so neither the fetch nor the event happens. (B) `test_cash_watchdog_ignores_a_fresh_cash_tip`: with ticks 5s old and a 1-minute trailing gap, assert there is no fetch and no event. This is the 17-Dec loop guard. (C) `test_cash_backfill_empty_fetch_escalates_not_loops`: with the fetch returning None, poll `_RESYNC_NO_PROGRESS_LIMIT` times, advancing the clock past the cooldown each time. Assert `sentinel.resync_failed` fires each time, `sentinel.tape_unhealable` fires once, and a further poll inside the unhealable cooldown does not fetch. (D) Regression: a `-FUT` instrument with a stale tip still goes through `_schedule_gap_resync` exactly as before. Then run the existing `tests/test_sentinel*.py` suite.
-- Target files: `sentinel/feed/live.py`, `tests/test_sentinel_live.py`
-- Success metric: order_flow bars.NIFTY (cash) in-session 1m bar count per session evaluation (baseline 205, expect up, min sample 3)
-- Plan hash: `27214b5b5c01`
-
-### CI-0070 [P1] SENSEX has 205 of 376 in-session 1m bars (last 12:39)
-
-- Workflow: order_flow; category: completeness
-- Seen 1 time(s), first 2026-12-24, last 2026-12-24
-- Fingerprint: `941a7575ab0c5a4d`
-- Root cause: E1 shows the SENSEX-FUT 1m tape was complete from 09:15 to 12:39 (max_gap_min 1, so there were no mid-session holes) and then stopped for the rest of the session, ending at 205 of 376 bars. The tape did not leak gradually; it stopped writing at once and never healed. E1 alone cannot prove the mechanism. The best candidate in sentinel/feed/live.py is LiveSentinelManager._normalize_tick_time. It accepts a Dhan LTT (last trade time) that is far behind wall clock as the bucketing timestamp, and only clamps future times. On a thin contract like BSE Sensex futures, LTT can freeze at the last trade while quote packets keep arriving. Each of those packets refreshes _last_tick_time, so the watchdog sees fresh ticks. But BarAggregator.add_tick keeps receiving the same old minute, so no bar completes and save_bar is never called. on_tick only checks for gaps when a bar completes, so that check never runs. The silence poll sees fresh ticks and a live aggregator and treats the tip as owned. When a forced resync does run, sync_live_session builds a new aggregator and the next frozen-LTT tick pins it to an old minute again. Each attempt then counts as no progress, which pushes the instrument into the long unhealable cooldown. Meanwhile the cockpit keeps showing a tape whose ticks look fresh even though the bars stopped at 12:39. That breaks the fail-loud invariant. This is a hypothesis. Before merging, confirm it from the session logs: look for sentinel.silence_resync and sentinel.tape_unhealable events for SENSEX-FUT after 12:39, and for LTT values that stay the same while packets keep arriving.
-- Fix plan: In sentinel/feed/live.py, change _normalize_tick_time so a normalized LTT more than about one minute behind now_ist falls back to now_ist, matching the existing future-time clamp. Keep the trade/OI-only distinction as it is. In on_tick, refresh _last_tick_time only when the LTT moved forward compared with the last LTT seen for that instrument, or when cumulative volume rose. A quote with a frozen LTT and no volume change then counts as silence, not a live trade, and the existing silence watchdog heals the tape and flags it. Do not add new thresholds beyond the single staleness tolerance. Do not change resync cooldowns.
-- Test plan: Add tests in tests/test_sentinel_live_tape.py (new file, or extend the existing sentinel live tests). Test A: build a LiveSentinelManager with writes allowed and save_bar patched to record calls. Patch datetime.now and time.time to step wall clock across several minutes. Call on_tick with SENSEX packets whose ltt stays fixed at the first minute and whose volume does not change. Assert that a completed 1m bar is saved for each wall-clock minute boundary crossed. Before the fix no bar completes, so the test fails. Test B: with the same frozen-LTT, flat-volume packets, assert _last_tick_time does not advance. Advance the clock past the tick-silence window with a trailing gap at least the trail limit, run _poll_silent_instruments, and assert _schedule_gap_resync is called. Before the fix the fresh tick clock suppresses the call, so the test fails. Test C (guard): packets with an advancing LTT still bucket by LTT and produce exactly one bar per minute, with no duplicate or missing minutes.
-- Target files: `sentinel/feed/live.py`
-- Success metric: SENSEX-FUT in-session 1m bar count per session (bars out of 376 expected) (baseline 205, expect up, min sample 5)
-- Plan hash: `ef171716cfb5`
+- Workflow: topology; category: latency
+- Seen 11 time(s), first 2026-11-26, last 2026-12-24
+- Fingerprint: `ed5b41d44d1b751f`
 
 ### CI-0050 [P2] /api/session-commentary logged 1362 slow responses in one session
 
@@ -649,42 +708,6 @@ Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
 - Success metric: sessions in which the commentary workflow verdict is ERROR (auditor-crash-commentary finding emitted) (baseline 1, expect down, min sample 5)
 - Plan hash: `bbc2252e85e7`
 
-### CI-0066 [P2] /api/strike-heatmap logged 254 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 5 time(s), first 2026-12-17, last 2026-12-24
-- Fingerprint: `35ce552319c605c2`
-- Root cause: Every cockpit refresh calls /api/strike-heatmap, and the handler rebuilds the Strike × Expiry grid from scratch. build_strike_heatmap_expiry walks each strike with its own pandas filter, and get_strike_heatmap then queues that work as three separate jobs on the shared thread pool (dashboard read, term-book read, grid build) with no shared result. Overlapping polls each wait for a pool thread, so each one is logged slow. E1 recorded 254 slow responses on this route, above the limit of 200.
-- Fix plan: In analytics/strike_heatmap.py, replace the per-strike boolean filters inside build_strike_heatmap_expiry with one groupby on strike and type for call and put OI and one mean of positive finite IV per expiry. Keep per_strike_gex, per_strike_dex, and the book dealer sign (core.SIGN_MODEL, short_call_short_put). Keep the cell formulas: net_gex is -call_gex + put_gex, gross is the sum of absolutes, net_oi is call_oi - put_oi, and nearest-expiry ΔOI stays on the first expiry only. In web_server.get_strike_heatmap, cache a successful payload keyed by exact index_key symbol, mode, metric, band_steps, and window, and single-flight overlapping polls onto one build. Return a hit as a shallow copy on the event loop only when live_fetcher.latest for that same symbol and window still has the same fetched_at, is_degraded, and oi_stale as the cached stamp. When latest() has no book, run the loader; expiry mode with no dashboard stays HTTP 503 and is not cached. A miss runs the dashboard read, the term-book or time-slice load, and the build in one call on a one-thread executor owned by this route, so the poll does not wait on the shared pool. Do not restamp fetched_at. Off-market and a missing in-memory book keep using the loader.
-- Test plan: tests/test_strike_heatmap.py::test_strike_heatmap_repeat_poll_builds_once patches live_fetcher.latest to a stable NIFTY book and asserts two identical GETs call build_strike_heatmap_expiry once; flipping that book's is_degraded flag must build again and the payload must say degraded. It fails today because each GET rebuilds. tests/test_strike_heatmap.py::test_expiry_heatmap_thousand_contracts_builds_quickly builds a two-expiry 1000-contract NIFTY book and asserts the build finishes in under 250ms with dealer_sign_model short_call_short_put and lot_size 65. It fails on the current per-strike loop and passes after the vectorized aggregation. Existing sign, ΔOI, and 503 cases in test_api_strike_heatmap_endpoint stay green; reset the new cache at the start of that test.
-- Target files: `analytics/strike_heatmap.py`, `tests/test_strike_heatmap.py`, `web_server.py`
-- Success metric: slow /api/strike-heatmap responses in one session (baseline 254, expect down, min sample 1)
-- Plan hash: `4ae53d608a28`
-
-### CI-0067 [P2] /api/orderflow-insights logged 204 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 5 time(s), first 2026-12-17, last 2026-12-24
-- Fingerprint: `f76cc4cd5a89334a`
-- Root cause: The earlier latency fix for this route does not work for the main caller, and E2 shows the problem getting worse after it shipped (E2 count is above E1, and both are above the auditor limit). In `web_server.py`, `get_orderflow_insights` caches results for `_OF_INSIGHTS_TTL_S` and makes concurrent requests share one build. That only helps requests that land inside the TTL window. The browser's `loadCockpit()` in `app/static/js/cockpit.js` calls `/api/orderflow-insights?all_symbols=1&refresh=1` once per cockpit poll, and the poll interval is longer than the TTL. So almost every poll misses the cache and runs a full synchronous rebuild inside the request. In `app/orderflow_insights.py`, `get_insights_payload` with no symbol loops over NIFTY, BANKNIFTY and SENSEX. For each one, `compute_and_persist_insights` loads the whole session's footprint bars and depth slices, recomputes footprint, heatmap and cross insights, then `_replace_session_insights` deletes and re-inserts that symbol's rows under `_WRITE_LOCK` and `_read_persisted` reads them back. Because this work grows with the session, nearly every call crosses the slow threshold in `app/obs/http.py`, and the per-session slow count keeps rising (E1, E2). The single-flight lock only merges stampedes; it does nothing for regular polls spaced further apart than the TTL. I inferred this from reading the code; I have not profiled it.
-- Fix plan: Make the HTTP request stop paying for the three-symbol rebuild, using stale-while-revalidate with a hard age limit, all inside `get_orderflow_insights` in `web_server.py`. (1) Keep the current fresh-hit path: an entry younger than `_OF_INSIGHTS_TTL_S` is returned as it is today. (2) Add `_OF_INSIGHTS_MAX_STALE_S`, set just above one cockpit poll interval. If the cached entry is older than the TTL but younger than this limit, return the cached payload right away with `served_from_cache: true`, `stale: true` and `cache_age_s`. Then start one background rebuild through the existing `_OF_INSIGHTS_INFLIGHT` leader logic, using `asyncio.create_task` with `asyncio.to_thread`, only if no rebuild for that key is already running. (3) If there is no entry, or it is older than `_OF_INSIGHTS_MAX_STALE_S`, keep today's synchronous build so the user never gets old data silently. (4) Failed builds still return the existing HTTP 500 error payload and are never cached, so the old payload must not be served past `_OF_INSIGHTS_MAX_STALE_S`. (5) In `refreshOrderflowInsights` in `cockpit.js`, when `data.stale` is true, show the payload's existing `generated_at` (or `cache_age_s`) as an 'as of' label on the insights card so cached data is not shown as live. No change to `app/orderflow_insights.py`, the GEX sign convention, lot sizes or the symbol loop.
-- Test plan: Add `test_orderflow_insights_poll_after_ttl_serves_cache_without_sync_rebuild` to `tests/test_web_server_endpoints.py`, alongside `test_orderflow_insights_polls_share_one_build`. Call `web_server._reset_of_insights_cache()`, monkeypatch `app.orderflow_insights.get_insights_payload` with a counter, and monkeypatch `web_server.time.time` with a controllable clock. Step 1: call `get_orderflow_insights(all_symbols=True, refresh=True)` once; expect one build. Step 2: move the clock past `_OF_INSIGHTS_TTL_S` but below `_OF_INSIGHTS_MAX_STALE_S`. Assert the call returns the cached payload with `stale is True` and a `cache_age_s` greater than the TTL. Assert the synchronous build count is still one before the background task is allowed to run; gate the background rebuild with an `Event` in the fake so the order is deterministic. This fails today because a call after the TTL always rebuilds synchronously, so the count reaches two and there is no `stale` field. Step 3 (guards transparency): move the clock past `_OF_INSIGHTS_MAX_STALE_S` and assert a synchronous rebuild happens with no `stale` flag. Step 4: when the fake raises, assert the response is a 500 and the old payload is not served past the max age. The existing `test_orderflow_insights_polls_share_one_build` and `tests/test_orderflow_insights.py` must keep passing.
-- Target files: `app/static/js/cockpit.js`, `tests/test_web_server_endpoints.py`, `web_server.py`
-- Success metric: count of slow responses logged for route /api/orderflow-insights per session (topology auditor HTTP slow-route count) (baseline 233, expect down, min sample 2)
-- Plan hash: `bfc1ef999cbf`
-
-### CI-0071 [P2] SENSEX expiry-day tick capture is partial (18 ticks, 15:29-15:29)
-
-- Workflow: gamma_blast; category: completeness
-- Seen 1 time(s), first 2026-12-24, last 2026-12-24
-- Fingerprint: `3e627772d833adac`
-- Root cause: E1 shows the SENSEX expiry-day archive on 2026-12-24 has only 18 rows, and the first and last rows are both stamped 15:29. A 0-DTE anchor plus its two walls should produce a continuous tape from the 13:00 freeze to the F&O close, so tick capture was effectively absent for the whole blast window. E1 cannot tell us which of two things happened: the driver started late, or it was subscribed and archived nothing until 15:29. The run log `data/journal/blast_ticks_run.log` and the log `blast_ticks_logs/blast-2026-12-24.log` are not in this checkout, so neither has been confirmed. The code does contain a fail-silent path that matches E1. In `BlastTickCollector.run`, once `connect()` succeeds, `status.connected` is set True and `status.error` is cleared. If the socket then stays open but delivers no Full (code 4/8) packets for our security_ids, the loop only hits `WebSocketTimeoutException` and runs `_flush()` forever. Some ways that can happen: a BSE_FNO subscription the server dropped without telling us, packets with `ltp` None, or every packet carrying a different security_id. Nothing reconnects, nothing raises an error, and the driver heartbeat prints 'live · 0 ticks', so stale or absent data is shown as live. This breaks the 'fail loud, not silent' invariant. Two side effects follow. The write-lock is only refreshed on a flush that writes rows, so it also goes stale during the silence. The per-minute `blast_ticks.count` event reports the same unchanged count with no warning.
-- Fix plan: Add a no-tick watchdog in `app/blast_ticks.py` and change nothing else. (1) Add the module constant `_STALL_S = 120.0`. (2) Inside the receive loop, keep `last_rx = time.monotonic()`. Reset it when the connection opens and on every archived tick, meaning a tick that passes the code/ltp filter and maps to a subscribed contract. (3) When the socket times out, the market is open (`config.is_market_open()`), and `time.monotonic() - last_rx >= _STALL_S`: set `status.error = 'stalled: no ticks for Ns on a connected socket'`, set `status.connected = False`, and emit `blast_ticks.stalled` at level WARNING with the symbol, the subscribed security_ids, and `n_ticks`. Throttle the event the same way as `_FAIL_THROTTLE_S`. Then break out so the existing reconnect and backoff path resubscribes. Treat a stall as a fast drop, so repeated stalls back off through the existing (2, 5, 12, 30) s ladder instead of hammering Dhan. (4) Have `Status` expose `stalled: bool`, so the driver heartbeat in `scripts/run_blast_ticks.py` prints the error text instead of 'live'. It already prints `s.error` when `connected` is False, so no driver change is needed. Sign model, lot sizes, expiry selection and the anchor/roll logic are untouched. No execution path is added.
-- Test plan: In `tests/test_blast_ticks.py`, add `test_connected_socket_with_no_ticks_is_flagged_stalled_and_resubscribes`. Monkeypatch `app.blast_ticks.connect` with a fake that counts calls. Its first socket raises `websocket.WebSocketTimeoutException` on every `recv_data()`. Its second socket returns one valid Full packet for a subscribed security_id and then stays quiet. Monkeypatch `config.is_market_open` to return True. Point `RAW_DIR` at `tmp_path`. Shrink `_STALL_S` to a tiny value via monkeypatch, or patch `time.monotonic` with a controllable clock. Capture `app.obs.event` calls. Run the collector on a thread for a bounded time, then stop it. Assert: (a) a `blast_ticks.stalled` event was emitted with `level='WARNING'`; (b) `connect` was called at least twice, meaning it resubscribed; (c) while the first socket was silent, `status.connected` was observed False or `status.error` started with 'stalled' (never connected=True with error None); (d) the CSV contains the tick from the second socket. Before the fix, the first socket loops on timeouts forever: no stalled event, `connect` is called once, and the status stays connected=True with error None, so the test fails. After the fix, it passes. Also add a negative test. If ticks keep arriving more often than `_STALL_S`, no stalled event is emitted and `connect` is called exactly once, which guards against reconnect churn.
-- Target files: `app/blast_ticks.py`, `tests/test_blast_ticks.py`
-- Success metric: SENSEX expiry-day blast tick rows in blast_ticks/SENSEX/<date>.csv (gamma_blast auditor 'ticks') (baseline 18, expect up, min sample 2)
-- Plan hash: `a36d1845ba4f`
-
 ### CI-0017 [P3] BANKNIFTY tape carries 1 rows flagged stale
 
 - Workflow: market_data; category: data-quality
@@ -708,20 +731,6 @@ Status counts: REGRESSION 20, PLANNED 35, DEFERRED 2, VERIFIED 14
 - Target files: `scripts/log_timeseries.py`
 - Success metric: stale_rows per SENSEX session, as in the E1 tape evaluation; the fix adds attribution, so a drop depends on the next fix targeting the attributed reason (baseline 1, expect down, min sample 5)
 - Plan hash: `1d54986df7fc`
-
-## DEFERRED
-
-### CI-0001 [P2] Spot was held on 7.04% of chain publishes
-
-- Workflow: topology; category: data-quality
-- Seen 2 time(s), first 2026-11-26, last 2026-12-14
-- Fingerprint: `7c6931d3aa14ccf6`
-
-### CI-0005 [P2] /api/cockpit-data logged 536 slow responses in one session
-
-- Workflow: topology; category: latency
-- Seen 11 time(s), first 2026-11-26, last 2026-12-24
-- Fingerprint: `ed5b41d44d1b751f`
 
 ## VERIFIED
 

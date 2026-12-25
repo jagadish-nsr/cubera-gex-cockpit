@@ -210,13 +210,31 @@ def test_topology_unknown_and_version_drift_are_p2_and_not_observed_when_not_pro
 def test_log_signals_watchdog_book_stale_only_in_session_and_slow_gate():
     lg = sm.LogDigest(watchdog_restart=1, watchdog_stall=2, http_error=3,
                       book_stale=[{"symbol": "NIFTY", "lag_s": 300.0}],
-                      chain_timing_slow=[{"symbol": "BANKNIFTY", "gate_ms": 21717.0}])
+                      chain_timing_slow=[{"symbol": "BANKNIFTY", "gate_ms": 21717.0}] * 3)
     det = sm.detect(obs(health(), logs=lg))
     assert fps(det, "P0") == {"LIVE|logs.watchdog-restart"}
     assert {"LIVE|logs.watchdog-stall", "LIVE|logs.book-stale|NIFTY"} <= fps(det, "P1")
     assert {"LIVE|logs.http-error-burst", "LIVE|logs.chain-gate-slow|BANKNIFTY"} <= fps(det, "P2")
     off = sm.detect(obs(health(market_open=False), logs=lg))
     assert "LIVE|logs.book-stale|NIFTY" not in fps(off)
+
+
+def test_lone_slow_gate_fetches_need_a_repeat_inside_30_min():
+    """22-24 Dec: 2-6 lone slow fetches a day while publishes kept a 35 s cadence.
+
+    Hand check: slow at 09:30, 10:20, 10:45. At 10:45 the 09:30 one is 75 min old and drops,
+    leaving 10:20 and 10:45: no signal. 10:50 is the third inside 30 min of 10:20: signal.
+    """
+    one = lambda: sm.LogDigest(chain_timing_slow=[{"symbol": "NIFTY", "gate_ms": 18000.0}])
+    st = {}
+    at = lambda hh, mm: THU.replace(hour=hh, minute=mm, second=0)
+    for hh, mm in ((9, 30), (10, 20), (10, 45)):
+        det = sm.detect(obs(health(), logs=one(), state=st, now=at(hh, mm)))
+        assert "LIVE|logs.chain-gate-slow|NIFTY" not in fps(det)
+    assert len(st["gate_slow"]["NIFTY"]) == 2
+    det = sm.detect(obs(health(), logs=one(), state=st, now=at(10, 50)))
+    assert "LIVE|logs.chain-gate-slow|NIFTY" in fps(det, "P2")
+    assert len(st["gate_slow"]["NIFTY"]) == 3
 
 
 # --- log tail ---------------------------------------------------------------------------------

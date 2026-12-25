@@ -281,8 +281,9 @@ def capture_futures_from_ws(symbol: str = "NIFTY", now_utc: datetime | None = No
         _rec = _spot_store.get(symbol)
         _ws_at = (_rec or {}).get("ws_at") or 0
         _at = (_rec or {}).get("at") or 0
+        _fut_at = (_rec or {}).get("fut_at") or 0
         _fut = (_rec or {}).get("fut")
-        _fresh = (_t.time() - max(_ws_at, _at)) < _stale
+        _fresh = (_t.time() - max(_ws_at, _at, _fut_at)) < _stale
         if _fut and _fresh:
             # In-memory store is fresh — write the snapshot without touching the network
             now = now_utc or datetime.now(timezone.utc)
