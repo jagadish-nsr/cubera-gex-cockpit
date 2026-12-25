@@ -1343,3 +1343,32 @@ def test_conviction_tier_caps_high_on_nse_scrape_and_soft_tape():
     assert conviction_tier_from_score(70, source="nse-fallback") == "LOW"
 
 
+
+
+def test_target_engine_scenarios_run_on_a_normal_chain(monkeypatch):
+    """The scenario engine gets a dated expiry, not the yearless '13 OCT' display tag."""
+    import datetime as _dt
+    import target_engine.features as tef
+    import target_engine.scenarios as tes
+
+    seen = {}
+    real_extract = tef.extract_features
+    real_score = tes.score_scenarios
+
+    def spy_extract(*args, **kwargs):
+        seen["expiry"] = kwargs.get("expiry")
+        return real_extract(*args, **kwargs)
+
+    def spy_score(fv):
+        seen["scenarios"] = real_score(fv)
+        return seen["scenarios"]
+
+    monkeypatch.setattr(tef, "extract_features", spy_extract)
+    monkeypatch.setattr(tes, "score_scenarios", spy_score)
+
+    data = MockDashboardData(spot=24500.0, symbol="NIFTY")
+    data.contracts["expiry"] = "2026-12-29"
+    generate_trade_recommendations(data, min_score=75)
+
+    assert seen["expiry"] == _dt.date(2026, 12, 29)
+    assert seen["scenarios"] is not None
