@@ -177,6 +177,10 @@
           <input type="password" id="dhan-token-input" class="form-control" placeholder="Paste Dhan Access Token..."
             style="font-size:0.75rem">
           <button id="btn-save-token" class="btn btn-primary btn-block" style="font-size:0.76rem">💾 Save Token</button>
+          <label style="display:flex;align-items:center;gap:6px;font-size:.7rem;color:var(--ink-mute);cursor:pointer"
+            title="When on, an active token is extended by 24h through Dhan RenewToken once it is inside 4h of expiry. An expired token still needs a fresh paste.">
+            <input type="checkbox" id="dhan-auto-renew-toggle"> Auto-renew token (24h)
+          </label>
         </div>
 
         <hr style="border:none;border-top:1px solid var(--line);margin:4px 0">
@@ -3726,7 +3730,7 @@
   <!-- Client Application Script -->
   <script src="/static/js/admin.js?v=6"></script>
   <script src="/static/js/ci_admin.js?v=3"></script>
-  <script src="/static/js/cockpit.js?v=7.21"></script>
+  <script src="/static/js/cockpit.js?v=7.22"></script>
 </body>
 
 </html>

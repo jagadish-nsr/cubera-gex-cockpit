@@ -109,6 +109,12 @@ def evaluate_alerts(
     root = Path(root) if root is not None else ROOT
     stamp = _iso(now)
     if token_fn is None:
+        if owns_sentinel_wal():
+            try:
+                from data.dhan import maybe_auto_renew_token
+                maybe_auto_renew_token()
+            except Exception:
+                log.exception("dhan auto-renew check failed")
         from data.dhan import token_status as token_fn
     if feed_fn is None:
         from app.ws_spot_feed import get_status as feed_fn
