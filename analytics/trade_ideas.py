@@ -3392,25 +3392,26 @@ def generate_trade_recommendations(
 
     # Extract Target Engine Scenario Set (Dirichlet distribution over Bull, Base, Bear)
     scenario_set = None
-    try:
-        from target_engine.features import extract_features
-        from target_engine.scenarios import score_scenarios
-        raw_fut = getattr(data, "fut_price", None) if data else None
-        fut_val = float(raw_fut if raw_fut is not None else spot)
-        raw_mp = getattr(levels, "max_pain", None) if levels else None
-        max_pain_val = float(raw_mp if raw_mp is not None else spot)
-        fv = extract_features(
-            spot=spot,
-            fut=fut_val,
-            atm_iv=atm_iv,
-            expiry=expiry_tag or "2026-10-15",
-            contracts_df=contracts_df,
-            vwap=session_vwap,
-            max_pain=max_pain_val,
-        )
-        scenario_set = score_scenarios(fv)
-    except Exception:
-        scenario_set = None
+    if expiry_tag:
+        try:
+            from target_engine.features import extract_features
+            from target_engine.scenarios import score_scenarios
+            raw_fut = getattr(data, "fut_price", None) if data else None
+            fut_val = float(raw_fut if raw_fut is not None else spot)
+            raw_mp = getattr(levels, "max_pain", None) if levels else None
+            max_pain_val = float(raw_mp if raw_mp is not None else spot)
+            fv = extract_features(
+                spot=spot,
+                fut=fut_val,
+                atm_iv=atm_iv,
+                expiry=expiry_tag,
+                contracts_df=contracts_df,
+                vwap=session_vwap,
+                max_pain=max_pain_val,
+            )
+            scenario_set = score_scenarios(fv)
+        except Exception:
+            scenario_set = None
 
     # Resolve Trend Context (EMA-9, EMA-21 cross, 5m ATR, ADX, CVD divergence, Lunch chop)
     bars_for_trend = sentinel_bars if sentinel_bars else ([latest_bar] if latest_bar else None)
