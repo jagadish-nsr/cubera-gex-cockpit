@@ -81,6 +81,63 @@ def _expiry_entitlement_probe(
     }
 
 
+def _chain_yield_reason(now: datetime) -> str:
+    """Non-empty when this process must not spend the /optionchain quota (serve in session)."""
+    try:
+        import config
+        from data.dhan_live import chain_yield_reason
+
+        return chain_yield_reason(session_open=bool(config.is_chain_ingest_open(now)))
+    except Exception:  # noqa: BLE001 — checklist must not raise
+        return ""
+
+
+def _owner_book_entitlement(
+    readiness: dict[str, Any],
+    yield_reason: str,
+    symbols: tuple[str, ...] = _ENTITLEMENT_SYMBOLS,
+) -> dict[str, Any]:
+    """Entitlement from the quota owner's published books, for a process that must yield.
+
+    22 Dec: the serve process yielded every live probe in session and reported
+    all three indices as "no expiries". Only a fresh, non-degraded, Dhan-sourced
+    book counts; an NSE scrape or an unknown source is not a pass.
+    """
+    chains = ((readiness or {}).get("probes") or {}).get("chains") or {}
+    per: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for sym in symbols:
+        ch = chains.get(sym) or {}
+        src = str(ch.get("data_source") or "")
+        if not ch.get("ok"):
+            err = ch.get("reason") or "no_published_chain"
+        elif ch.get("degraded"):
+            err = ch.get("reason") or "lkgs_degraded"
+        elif not src.lower().startswith("dhan"):
+            err = f"book_source={src or 'unknown'}"
+        else:
+            err = ""
+        per[sym] = {
+            "ok": not err,
+            "n": None,
+            "error": err,
+            "evidence": "owner_book",
+            "age_s": ch.get("age_s"),
+            "data_source": src,
+        }
+        if err:
+            missing.append(sym)
+    detail = ",".join(f"{s}({per[s]['error']})" for s in missing)
+    return {
+        "ok": not missing,
+        "missing": missing,
+        "per_symbol": per,
+        "mode": "owner_book",
+        "yield_reason": yield_reason,
+        "reason": "" if not missing else f"owner_book_not_fresh_dhan:{detail}",
+    }
+
+
 def _futures_map_probe(*, warm: bool = True) -> dict[str, Any]:
     """Scrip-master futures map — empty map means Full FUT / orderbook / footprint dark."""
     try:
@@ -153,11 +210,14 @@ def build_session_checklist(
     })
 
     # Token hours ≠ Data API entitlement. Probe live expiry lists pre-open / session.
-    entitlement = (
-        _expiry_entitlement_probe()
-        if token_gate_active
-        else {"ok": True, "missing": [], "per_symbol": {}, "reason": "off_gate"}
-    )
+    # A process that must yield the chain quota reads the owner's books instead.
+    yield_reason = _chain_yield_reason(now) if token_gate_active else ""
+    if not token_gate_active:
+        entitlement = {"ok": True, "missing": [], "per_symbol": {}, "reason": "off_gate"}
+    elif yield_reason:
+        entitlement = _owner_book_entitlement(readiness, yield_reason)
+    else:
+        entitlement = _expiry_entitlement_probe()
     checks.append({
         "id": "dhan_expiries",
         "label": "Dhan expiry entitlement (NIFTY/BN/SX)",
@@ -165,7 +225,10 @@ def build_session_checklist(
         "detail": (
             "off_gate"
             if not token_gate_active
-            else (entitlement.get("reason") or "expiries_ok")
+            else (
+                entitlement.get("reason")
+                or ("owner_book_fresh_dhan" if entitlement.get("mode") == "owner_book" else "expiries_ok")
+            )
         ),
         "skipped": not token_gate_active,
     })

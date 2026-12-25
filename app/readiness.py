@@ -66,6 +66,7 @@ def _chain_from_meta(symbol: str, out: dict[str, Any]) -> dict[str, Any]:
     out["age_s"] = round(age, 1) if age is not None else None
     out["degraded"] = bool(meta.get("degraded"))
     out["source"] = meta.get("source") or "snap_meta"
+    out["data_source"] = str(meta.get("data_source") or "")
     if age is not None and age > CHAIN_STALE_S:
         out["reason"] = f"chain_age_{int(age)}s"
         return out
@@ -107,6 +108,7 @@ def _chain_probe(symbol: str) -> dict[str, Any]:
             out["age_s"] = round(age, 1) if age is not None else None
             out["source"] = "memory"
             data = rec["data"]
+            out["data_source"] = str(getattr(data, "source", "") or "")
             degraded = bool(getattr(data, "is_degraded", False))
             out["degraded"] = degraded
             if age is not None and age > CHAIN_STALE_S:
