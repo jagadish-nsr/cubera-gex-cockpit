@@ -90,9 +90,12 @@ _STATUS: dict = {
     "ws_error": None,
     "ws_symbol_ticks": {},     # symbol → int tick count
     "last_tick_epoch": None,
+    "last_idx_tick_epoch": None,
     "started_at": None,
     "silent_reconnects": 0,    # sockets dropped by the frame-silence watchdog this process
     "last_silent_reconnect_epoch": None,
+    "idx_silent_reconnects": 0,  # sockets dropped because IDX_I went silent while FUT/OPT kept ticking
+    "last_idx_silent_reconnect_epoch": None,
     # Tick-age watchdog (connected but no ticks) — distinct from frame-silence reconnects.
     "stale_feed_reconnects": 0,
     "last_stale_feed_reconnect_epoch": None,
@@ -106,6 +109,11 @@ _STATUS: dict = {
 # raises, so the read loop would sit on its 1 s timeout forever. In the continuous session the
 # three index spots alone tick many times a second, so a minute of silence is a dead feed.
 FRAME_SILENCE_RECONNECT_S = 60.0
+# 24-Dec: IDX_I cash ticks stopped at 12:39 while FUT/OPT kept ticking, so the
+# global frame-silence watchdog never fired and all 3 cash 1m bar streams went
+# dark for the rest of the day. Reconnect if IDX_I is silent for 45s in session.
+IDX_SILENCE_RECONNECT_S = 45.0
+_LAST_IDX_MONO: float = 0.0
 # Connected-but-silent tick watchdog (CI-0030). Above FEED_STALE_S (30s) so brief gaps
 # do not churn; cooldown stops reconnect storms while readiness stays fail-loud.
 STALE_FEED_SILENCE_S = 60.0
@@ -558,9 +566,12 @@ def _handle_spot_tick(pkt: dict, spot_ids: dict[str, int]) -> None:
     if existing_ohlc.get("vix"):
         ohlc["vix"] = existing_ohlc["vix"]
 
+    global _LAST_IDX_MONO
     _st.push_ws_tick(sym, ohlc=ohlc)
     _STATUS["ws_symbol_ticks"][sym] = _STATUS["ws_symbol_ticks"].get(sym, 0) + 1
     _STATUS["last_tick_epoch"] = int(time.time())
+    _STATUS["last_idx_tick_epoch"] = int(time.time())
+    _LAST_IDX_MONO = time.monotonic()
 
     # Cash-index bars for strike S/R (never futures tape).
     try:
@@ -735,6 +746,21 @@ def frame_silence_exceeded(
     return bool(session_open) and (now_mono - last_frame_mono) >= float(limit_s)
 
 
+def idx_silence_exceeded(
+    last_idx_mono: float,
+    now_mono: float,
+    *,
+    session_open: bool,
+    limit_s: float = IDX_SILENCE_RECONNECT_S,
+) -> bool:
+    """True when the continuous session is open and no IDX_I cash tick arrived for ``limit_s``.
+
+    Catches partial upstream stalls where FNO futures/options keep ticking on the
+    same socket while cash index spots (NIFTY/BANKNIFTY/SENSEX) go dark (24-Dec).
+    """
+    return bool(session_open) and (now_mono - last_idx_mono) >= float(limit_s)
+
+
 # ── Main WS run loop ─────────────────────────────────────────────────────────────────────────────
 
 def _run(symbols: tuple[str, ...]) -> None:
@@ -869,6 +895,7 @@ def _run(symbols: tuple[str, ...]) -> None:
         ws.settimeout(1.0)
 
         spot_sec_set = set(spot_ids.values()) | {_VIX_SCRIP}
+        conn_mono = time.monotonic()
 
         try:
             while not _STOP.is_set():
@@ -884,17 +911,32 @@ def _run(symbols: tuple[str, ...]) -> None:
                 session_open = config.is_market_open()
                 if session_open and open_since_mono is None:
                     open_since_mono = time.monotonic()
+                now_mono = time.monotonic()
                 silence_from = max(last_frame_mono, open_since_mono or 0.0)
                 if frame_silence_exceeded(
-                    silence_from, time.monotonic(), session_open=session_open,
+                    silence_from, now_mono, session_open=session_open,
                 ):
-                    quiet_s = time.monotonic() - silence_from
+                    quiet_s = now_mono - silence_from
                     _STATUS["silent_reconnects"] = int(_STATUS.get("silent_reconnects") or 0) + 1
                     _STATUS["last_silent_reconnect_epoch"] = int(time.time())
                     _STATUS["ws_error"] = f"Silent socket: no frames for {quiet_s:.0f}s, reconnecting"
                     log.warning(
                         "Dhan feed silent for %.0fs in the continuous session (reconnect #%d)",
                         quiet_s, _STATUS["silent_reconnects"],
+                    )
+                    break
+
+                idx_silence_from = max(_LAST_IDX_MONO, conn_mono, open_since_mono or 0.0)
+                if idx_silence_exceeded(
+                    idx_silence_from, now_mono, session_open=session_open,
+                ):
+                    idx_quiet_s = now_mono - idx_silence_from
+                    _STATUS["idx_silent_reconnects"] = int(_STATUS.get("idx_silent_reconnects") or 0) + 1
+                    _STATUS["last_idx_silent_reconnect_epoch"] = int(time.time())
+                    _STATUS["ws_error"] = f"Silent IDX_I: no cash index ticks for {idx_quiet_s:.0f}s, reconnecting"
+                    log.warning(
+                        "Dhan IDX_I cash feed silent for %.0fs while socket open (reconnect #%d)",
+                        idx_quiet_s, _STATUS["idx_silent_reconnects"],
                     )
                     break
 
@@ -1301,6 +1343,9 @@ def get_status() -> dict:
         "is_live": is_ws_live(),
         "silent_reconnects": int(_STATUS.get("silent_reconnects") or 0),
         "last_silent_reconnect_epoch": _STATUS.get("last_silent_reconnect_epoch"),
+        "idx_silent_reconnects": int(_STATUS.get("idx_silent_reconnects") or 0),
+        "last_idx_silent_reconnect_epoch": _STATUS.get("last_idx_silent_reconnect_epoch"),
+        "last_idx_tick_epoch": _STATUS.get("last_idx_tick_epoch"),
         "stale_feed_reconnects": int(_STATUS.get("stale_feed_reconnects") or 0),
         "last_stale_feed_reconnect_epoch": _STATUS.get("last_stale_feed_reconnect_epoch"),
         "feed_recovery_armed": bool(_STATUS.get("feed_recovery_armed")),
