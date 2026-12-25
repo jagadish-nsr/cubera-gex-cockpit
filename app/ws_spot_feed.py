@@ -113,7 +113,11 @@ FRAME_SILENCE_RECONNECT_S = 60.0
 # global frame-silence watchdog never fired and all 3 cash 1m bar streams went
 # dark for the rest of the day. Reconnect if IDX_I is silent for 45s in session.
 IDX_SILENCE_RECONNECT_S = 45.0
+# Each reconnect also drops the FUT/OPT ticks Sentinel bars on. If Dhan's cash feed stays dark,
+# one reconnect per 5 min bounds the churn; readiness keeps the stale spot loud meanwhile.
+IDX_SILENCE_COOLDOWN_S = 300.0
 _LAST_IDX_MONO: float = 0.0
+_LAST_IDX_RECONNECT_MONO: float | None = None
 # Connected-but-silent tick watchdog (CI-0030). Above FEED_STALE_S (30s) so brief gaps
 # do not churn; cooldown stops reconnect storms while readiness stays fail-loud.
 STALE_FEED_SILENCE_S = 60.0
@@ -752,12 +756,17 @@ def idx_silence_exceeded(
     *,
     session_open: bool,
     limit_s: float = IDX_SILENCE_RECONNECT_S,
+    last_reconnect_mono: float | None = None,
+    cooldown_s: float = IDX_SILENCE_COOLDOWN_S,
 ) -> bool:
     """True when the continuous session is open and no IDX_I cash tick arrived for ``limit_s``.
 
     Catches partial upstream stalls where FNO futures/options keep ticking on the
     same socket while cash index spots (NIFTY/BANKNIFTY/SENSEX) go dark (24-Dec).
+    Within ``cooldown_s`` of the previous IDX-silence reconnect it stays False.
     """
+    if last_reconnect_mono is not None and (now_mono - last_reconnect_mono) < float(cooldown_s):
+        return False
     return bool(session_open) and (now_mono - last_idx_mono) >= float(limit_s)
 
 
@@ -765,6 +774,7 @@ def idx_silence_exceeded(
 
 def _run(symbols: tuple[str, ...]) -> None:
     """Background daemon thread: connect → subscribe → decode → push. Reconnects on any drop."""
+    global _LAST_IDX_RECONNECT_MONO
     import websocket  # websocket-client
 
     spot_ids = {k: v for k, v in _SPOT_SCRIPS.items() if k in symbols}
@@ -929,7 +939,9 @@ def _run(symbols: tuple[str, ...]) -> None:
                 idx_silence_from = max(_LAST_IDX_MONO, conn_mono, open_since_mono or 0.0)
                 if idx_silence_exceeded(
                     idx_silence_from, now_mono, session_open=session_open,
+                    last_reconnect_mono=_LAST_IDX_RECONNECT_MONO,
                 ):
+                    _LAST_IDX_RECONNECT_MONO = now_mono
                     idx_quiet_s = now_mono - idx_silence_from
                     _STATUS["idx_silent_reconnects"] = int(_STATUS.get("idx_silent_reconnects") or 0) + 1
                     _STATUS["last_idx_silent_reconnect_epoch"] = int(time.time())

@@ -54,9 +54,24 @@ def test_idx_silence_trips_at_45s_in_session_and_never_off_session():
     assert not feed.idx_silence_exceeded(0.0, 3600.0, session_open=False)
 
 
+def test_idx_silence_waits_out_the_cooldown_after_a_reconnect():
+    """A dark upstream cash feed reconnects once per 5 min, not every 45 s.
+
+    Hand check: reconnected at t=1000. The new socket stays silent: t=1045 is 45 s of silence
+    but only 45 s since the reconnect, so no trip; t=1300 is 300 s since the reconnect, trip.
+    """
+    assert feed.IDX_SILENCE_COOLDOWN_S == 300.0
+    assert not feed.idx_silence_exceeded(1000.0, 1045.0, session_open=True, last_reconnect_mono=1000.0)
+    assert not feed.idx_silence_exceeded(1000.0, 1299.9, session_open=True, last_reconnect_mono=1000.0)
+    assert feed.idx_silence_exceeded(1000.0, 1300.0, session_open=True, last_reconnect_mono=1000.0)
+    assert feed.idx_silence_exceeded(100.0, 145.0, session_open=True, last_reconnect_mono=None)
+
+
 def test_run_loop_wires_idx_silence_watchdog():
     src = inspect.getsource(feed._run)
     assert "idx_silence_exceeded(" in src
     assert "idx_silent_reconnects" in src
     assert "_LAST_IDX_MONO" in src
+    assert "last_reconnect_mono=_LAST_IDX_RECONNECT_MONO" in src
+    assert "_LAST_IDX_RECONNECT_MONO = now_mono" in src
 

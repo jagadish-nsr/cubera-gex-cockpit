@@ -37,6 +37,10 @@ NOT_READY_STREAK_CRIT = 3  # same as app/slo_monitor.py
 CHAIN_STALE_S = 120.0
 SPOT_STALE_S = 45.0
 GATE_WAIT_P95_WARN_MS = 15_000.0
+# One slow chain.timing is a lone tail fetch: 22-24 Dec logged 2-6 a day at 5-min tape ticks while
+# publishes kept a 35 s cadence. A repeat inside the window is a congested gate.
+GATE_SLOW_REPEAT = 3
+GATE_SLOW_WINDOW_S = 1800.0
 LOOP_LAG_P95_WARN_MS = 5_000.0
 WAL_WARN_MB = 25.0
 HTTP_5XX_P1_COUNT = 5
@@ -536,13 +540,20 @@ def detect(obs: Observation) -> Detection:
                 f"book.stale lag_s={item.get('lag_s')}.",
                 "Confirm the cockpit shows the degraded banner for this index.",
                 {"symbol": sym, "lag_s": item.get("lag_s")}))
+    now_s = obs.now.timestamp()
+    slow = st.setdefault("gate_slow", {})
     for item in lg.chain_timing_slow:
-        sym = item.get("symbol") or "UNKNOWN"
-        sigs.append(Signal(
-            f"LIVE|logs.chain-gate-slow|{sym}", "P2", "PERFORMANCE", "market_data",
-            f"{sym} chain waited over {int(GATE_WAIT_P95_WARN_MS / 1000)}s at the Dhan gate",
-            f"gate_ms={item.get('gate_ms')}.", "Check for competing /optionchain callers.",
-            {"symbol": sym, "gate_ms": item.get("gate_ms")}))
+        slow.setdefault(item.get("symbol") or "UNKNOWN", []).append([now_s, item.get("gate_ms")])
+    for sym in sorted(slow):
+        slow[sym] = [e for e in slow[sym] if now_s - e[0] <= GATE_SLOW_WINDOW_S]
+        if len(slow[sym]) >= GATE_SLOW_REPEAT:
+            waits = [e[1] for e in slow[sym]]
+            sigs.append(Signal(
+                f"LIVE|logs.chain-gate-slow|{sym}", "P2", "PERFORMANCE", "market_data",
+                f"{sym} chain waited over {int(GATE_WAIT_P95_WARN_MS / 1000)}s at the Dhan gate",
+                f"{len(waits)} slow fetches in {int(GATE_SLOW_WINDOW_S / 60)} min, gate_ms={waits}.",
+                "Check for competing /optionchain callers.",
+                {"symbol": sym, "slow_fetches": len(waits), "gate_ms": max(waits)}))
 
     return Detection(signals=sigs, observed=observed)
 

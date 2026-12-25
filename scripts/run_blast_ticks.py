@@ -44,9 +44,35 @@ def _print(s: str = "") -> None:
     print(s, flush=True)
     if _LOGF is not None:
         try:
-            _LOGF.write(s + "\n"); _LOGF.flush()
+            _LOGF.write(f"{datetime.now(IST):%H:%M:%S} {s}\n"); _LOGF.flush()
         except Exception:  # noqa: BLE001
             pass
+
+
+# 24-Dec: started 12:55, connected 15:37 with no log line in between. If setup has not finished this
+# long after the freeze, every thread's stack goes to the day log (repeating) so the block is named.
+_SETUP_STALL_S = 300.0
+
+
+def _expiry_symbols(symbols: tuple[str, ...], today: str, nearest=None) -> tuple[str, ...]:
+    """Symbols whose nearest listed option expiry is ``today``. Scrip master only, no Dhan calls,
+    so a non-expiry index never spends a quote or chain call before the expiry one."""
+    if nearest is None:
+        from data.dhan_feed import nearest_option_expiry as nearest
+    due = []
+    for sym in symbols:
+        exp = nearest(sym)
+        if exp == today:
+            due.append(sym)
+        else:
+            _print(f"  {sym}: not an expiry day (nearest expiry {exp}) — skipping. Use --any-day to force.")
+    return tuple(due)
+
+
+def _sleep_until(epoch: float, step_s: float = 15.0) -> None:
+    """Wait for wall-clock ``epoch`` in steps of at most ``step_s``, re-reading the clock each step."""
+    while (left := epoch - time.time()) > 0:
+        time.sleep(min(left, step_s))
 
 
 def _spot_from_chain(symbol: str):
@@ -150,6 +176,13 @@ def main() -> None:
     freeze_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
     close_dt = now.replace(hour=CLOSE_MIN // 60, minute=CLOSE_MIN % 60, second=0, microsecond=0)
 
+    if not args.any_day:
+        symbols = _expiry_symbols(symbols, now.strftime("%Y-%m-%d"))
+        if not symbols:
+            _print("Nothing to capture (no index expires today).")
+            shutdown(ok=True, message="no expiry today")
+            return
+
     if args.market_hours:
         if time.time() >= close_dt.timestamp():
             close_hm = f"{CLOSE_MIN // 60:02d}:{CLOSE_MIN % 60:02d}"
@@ -165,11 +198,14 @@ def main() -> None:
                 f"Waiting {(wait - warm_s) / 60:.0f} min, then pre-warming WS "
                 f"{warm_s:.0f}s before the {args.freeze} freeze (now {now:%H:%M} IST) …"
             )
-            time.sleep(wait - warm_s)
+            _sleep_until(freeze_dt.timestamp() - warm_s)
         elif wait > 0:
             _print(f"Waiting {wait:.0f}s for the {args.freeze} freeze (now {now:%H:%M} IST) …")
-            time.sleep(wait)
+            _sleep_until(freeze_dt.timestamp())
 
+    import faulthandler
+    if _LOGF is not None:
+        faulthandler.dump_traceback_later(_SETUP_STALL_S, repeat=True, file=_LOGF)
     today = datetime.now(IST).strftime("%Y-%m-%d")
     stop_at = (time.time() + args.seconds) if args.seconds else (close_dt.timestamp() if args.market_hours else None)
 
@@ -190,6 +226,7 @@ def main() -> None:
         wd = bset["wall_dn"]["strike"] if bset.get("wall_dn") else "—"
         _print(f"  {sym}: capturing anchor {bset['strike']:.0f} CE/PE + walls (up {wu} CE / dn {wd} PE) "
                f"exp {bset['expiry']} (spot {sp:.1f})")
+    faulthandler.cancel_dump_traceback_later()
 
     if not collectors:
         _print("Nothing to capture (no expiry symbol / no spot / no pair).")
