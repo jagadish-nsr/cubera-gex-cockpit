@@ -52,6 +52,7 @@ data/sentinel.db*
 
 *.log
 bin/
+.tools/
 
 # PyInstaller single-file build (scripts/build_executable.sh)
 dist/
