@@ -299,7 +299,10 @@ class IntradayWorkflowEngine:
             self._ib_day.evaluate(snapshot, state, phase, self.config, spec, self.log)
             self._vwap.evaluate(snapshot, state, phase, self.log)
             self._order_flow.evaluate(snapshot, state, phase, self.config, spec, self.log)
-            self._flight_plans.update_plan_statuses(snapshot, state, spec, phase, self.log, store=self.store)
+            tick_events = self.log.list_since(start_seq, symbol=snapshot.symbol)
+            self._flight_plans.update_plan_statuses(
+                snapshot, state, spec, phase, self.log, store=self.store, recent_events=tick_events
+            )
             self._exit_monitor.evaluate(snapshot, state, phase, self.config, self.log, store=self.store)
             self._check_index_divergence(snapshot, ist_ts, phase)
 

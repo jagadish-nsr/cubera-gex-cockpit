@@ -509,6 +509,7 @@ class FlightPlanEngine:
         phase: SessionPhase,
         log: NotificationLog,
         store: Any = None,
+        recent_events: Optional[List[NotificationEvent]] = None,
     ) -> None:
         """Advance Flight Plan FSM: ARMED -> VALIDATED -> TRIGGERED / INVALIDATED."""
         if not snapshot.has_valid_futures or not state.flight_plans:
@@ -516,12 +517,45 @@ class FlightPlanEngine:
         fut_px = float(snapshot.futures_price)  # type: ignore[arg-type]
         ts = to_ist_naive(snapshot.timestamp)
         s_date = ts.date().isoformat()
+        evs = recent_events or []
+        ev_keys = {e.dedupe_key: e for e in evs}
+
+        def _match_trigger(p: FlightPlan, is_bull: bool) -> Optional[str]:
+            is_break = "BREAK" in p.trigger_level_name.upper()
+            if is_bull:
+                if is_break:
+                    for k in ("ib15_retest_UP", "ib15_bo_UP", "flip_momentum_up"):
+                        if k in ev_keys:
+                            return k
+                    return None
+                if state.last_gate3_state == "THE_CATCH":
+                    return "THE_CATCH"
+                for k, ev in ev_keys.items():
+                    if k.startswith(("sweep_confirm_", "punch_")) and (ev.evidence or {}).get("direction") == "LONG":
+                        return k
+                return None
+            else:
+                if is_break:
+                    for k in ("flip_momentum_down", "ib15_retest_DOWN", "ib15_bo_DOWN"):
+                        if k in ev_keys:
+                            return k
+                    return None
+                if state.last_gate3_state == "THE_STALL":
+                    return "THE_STALL"
+                if "candle_poc_drop_trap" in ev_keys:
+                    return "candle_poc_drop_trap"
+                for k, ev in ev_keys.items():
+                    if k.startswith(("sweep_confirm_", "punch_")) and (ev.evidence or {}).get("direction") == "SHORT":
+                        return k
+                return None
+
         for p in state.flight_plans:
             if p.status in ("TRIGGERED", "INVALIDATED", "EXPIRED"):
                 continue
             prev_status = p.status
             near_trigger = abs(fut_px - p.trigger_price) <= spec.level_proximity_pts
             is_bull = p.direction == "BULLISH"
+            trig_reason = _match_trigger(p, is_bull) if p.status == "VALIDATED" else None
             # Invalidate on decisive move far past trigger without reclaim
             if is_bull and fut_px < p.trigger_price - 2.5 * spec.level_proximity_pts:
                 p.status = "INVALIDATED"
@@ -553,18 +587,20 @@ class FlightPlanEngine:
                     dedupe_key=f"fp_val_{p.plan_id}", cooldown_seconds=900,
                     flight_plan_ref=p.plan_id,
                 )
-            elif p.status == "VALIDATED" and (
-                (is_bull and state.last_gate3_state == "THE_CATCH")
-                or ((not is_bull) and state.last_gate3_state == "THE_STALL")
-            ):
+            elif p.status == "VALIDATED" and trig_reason is not None:
                 p.status = "TRIGGERED"
                 log.emit(
                     timestamp=ts, symbol=snapshot.symbol, phase=phase,
                     severity=Severity.SIGNAL, category=Category.SETUP,
                     title=f"Flight Plan {p.plan_id} -> TRIGGERED (Human Confirms)",
-                    message=f"{p.trigger_level_name} confirmed via {state.last_gate3_state}. Target: {p.target_price}.",
+                    message=f"{p.trigger_level_name} confirmed via {trig_reason}. Target: {p.target_price}.",
                     dedupe_key=f"fp_trg_{p.plan_id}", cooldown_seconds=3600,
-                    evidence={"direction": "LONG" if is_bull else "SHORT", "entry_price": fut_px, "plan_id": p.plan_id},
+                    evidence={
+                        "direction": "LONG" if is_bull else "SHORT",
+                        "entry_price": fut_px,
+                        "plan_id": p.plan_id,
+                        "trigger_reason": trig_reason,
+                    },
                     flight_plan_ref=p.plan_id,
                 )
             if store is not None and p.status != prev_status:

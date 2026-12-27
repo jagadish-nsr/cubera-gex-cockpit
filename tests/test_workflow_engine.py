@@ -1120,3 +1120,85 @@ def test_dec23_24_fixes_archetype_fp_collision_and_holiday(tmp_path: Path):
             flow=FlowState(),
         ))
         assert eng_hol.get_state(IndexSymbol.NIFTY).flight_plans == []
+
+
+def test_flight_plan_trigger_mapping_drop_trap_and_flip_break(tmp_path: Path):
+    from datetime import date
+    from workflow.models import FlightPlan
+
+    store = WorkflowStore(db_path=tmp_path / "wf_fpt.db")
+
+    # 1. FP3 (BEARISH reversal) triggers on candle_poc_drop_trap with trigger_reason logged
+    eng = IntradayWorkflowEngine(store=store)
+    st = eng.get_state(IndexSymbol.NIFTY)
+    st.session_date = date(2026, 12, 28)
+    st.pre_market_completed = True
+    st.flight_plans = [
+        FlightPlan("NF-FP3", "BEARISH", "PD VAH", 25600.0, "Drop trap or Stall", 25450.0, "Close > 25620", status="VALIDATED"),
+        FlightPlan("NF-FP1", "BULLISH", "PD VAL", 25400.0, "Catch or Sweep", 25550.0, "Close < 25380", status="VALIDATED"),
+    ]
+    ts0 = datetime(2026, 12, 28, 10, 30)
+    eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts0, spot_price=25595.0, futures_price=25595.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0),
+        profile=ProfileLevels(pd_vah=25600.0, pd_val=25400.0),
+        flow=FlowState(vwap=25550.0, relative_volume=1.3),
+        latest_footprint=FootprintBar(
+            timestamp=ts0, open=25585.0, high=25610.0, low=25580.0, close=25602.0,
+            total_volume=4000.0, bid_volume=1800.0, ask_volume=2200.0, bar_delta=400.0,
+            candle_poc=25598.0, top_ratio=12.0, heavy_ask_at_high=True, is_closed=True,
+        ),
+    ))
+    ts1 = datetime(2026, 12, 28, 10, 35)
+    ev1 = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=25590.0, futures_price=25590.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0),
+        profile=ProfileLevels(pd_vah=25600.0, pd_val=25400.0),
+        flow=FlowState(vwap=25550.0, relative_volume=1.3),
+        latest_footprint=FootprintBar(
+            timestamp=ts1, open=25602.0, high=25604.0, low=25582.0, close=25588.0,
+            total_volume=5000.0, bid_volume=3400.0, ask_volume=1600.0, bar_delta=-1800.0,
+            candle_poc=25592.0, is_closed=True,
+        ),
+    ))
+    fp3_ev = [e for e in ev1 if e.dedupe_key == "fp_trg_NF-FP3"]
+    assert fp3_ev and fp3_ev[0].evidence["trigger_reason"] == "candle_poc_drop_trap"
+    # FP1 (BULLISH) must NOT trigger on bearish candle_poc_drop_trap
+    assert not any(e.dedupe_key == "fp_trg_NF-FP1" for e in ev1)
+
+    # 2. FP4 (BEARISH breakdown) triggers on flip_momentum_down
+    eng2 = IntradayWorkflowEngine(store=store)
+    st2 = eng2.get_state(IndexSymbol.NIFTY)
+    st2.session_date = date(2026, 12, 28)
+    st2.pre_market_completed = True
+    st2.flight_plans = [
+        FlightPlan("NF-FP4", "BEARISH", "Balance Flip Break", 25500.0, "Flip break", 25400.0, "Reclaim 25500", status="VALIDATED"),
+    ]
+    ts2 = datetime(2026, 12, 28, 11, 0)
+    eng2.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts2, spot_price=25510.0, futures_price=25510.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, gamma_flip=25500.0, put_wall=25400.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.3),
+        latest_footprint=FootprintBar(
+            timestamp=ts2, open=25508.0, high=25515.0, low=25505.0, close=25510.0,
+            total_volume=3000.0, bid_volume=1500.0, ask_volume=1500.0, bar_delta=0.0,
+            candle_poc=25510.0, is_closed=True,
+        ),
+    ))
+    ts3 = datetime(2026, 12, 28, 11, 5)
+    ev3 = eng2.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts3, spot_price=25485.0, futures_price=25485.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, gamma_flip=25500.0, put_wall=25400.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.5),
+        latest_footprint=FootprintBar(
+            timestamp=ts3, open=25510.0, high=25512.0, low=25480.0, close=25485.0,
+            total_volume=6000.0, bid_volume=4500.0, ask_volume=1500.0, bar_delta=-3000.0,
+            candle_poc=25490.0, is_closed=True,
+        ),
+    ))
+    fp4_ev = [e for e in ev3 if e.dedupe_key == "fp_trg_NF-FP4"]
+    assert fp4_ev and fp4_ev[0].evidence["trigger_reason"] == "flip_momentum_down"
