@@ -420,14 +420,32 @@ class FlightPlanEngine:
             cw_f = snapshot.spot_to_futures(opts.call_wall) if opts.call_wall else None
             pw_f = snapshot.spot_to_futures(opts.put_wall) if opts.put_wall else None
             fl_f = snapshot.spot_to_futures(opts.gamma_flip) if opts.gamma_flip else None
+            # Guard same-strike Call/Put Wall collapse (e.g. both on ATM strike)
+            walls_collapsed = (
+                cw_f is not None
+                and pw_f is not None
+                and abs(cw_f - pw_f) <= 0.5 * spec.level_proximity_pts
+            )
+            fp1_lvl = prof.pd_val if (walls_collapsed and prof.pd_val) else (pw_f or prof.pd_val)
+            fp1_lbl = (
+                "PD VAL"
+                if (walls_collapsed and prof.pd_val)
+                else ("Put Wall / PD VAL" if (pw_f and prof.pd_val) else ("Put Wall" if pw_f else "PD VAL"))
+            )
+            fp3_lvl = prof.pd_vah if (walls_collapsed and prof.pd_vah) else (cw_f or prof.pd_vah)
+            fp3_lbl = (
+                "PD VAH"
+                if (walls_collapsed and prof.pd_vah)
+                else ("Call Wall / PD VAH" if (cw_f and prof.pd_vah) else ("Call Wall" if cw_f else "PD VAH"))
+            )
             plans: List[FlightPlan] = []
-            if pw_f or prof.pd_val:
-                lvl = pw_f or prof.pd_val or 0.0
+            if fp1_lvl:
+                lvl = fp1_lvl
                 plans.append(
                     FlightPlan(
                         plan_id=f"{snapshot.symbol.value}-FP1",
                         direction="BULLISH",
-                        trigger_level_name="Put Wall / PD VAL" if (pw_f and prof.pd_val) else ("Put Wall" if pw_f else "PD VAL"),
+                        trigger_level_name=fp1_lbl,
                         trigger_price=round(lvl, 1),
                         required_confirmation="Catch (absorption) + 3× buy imb + 5m close reclaim",
                         target_price=prof.pd_poc,
@@ -442,17 +460,17 @@ class FlightPlanEngine:
                         trigger_level_name="PD VAH Break & Hold",
                         trigger_price=round(prof.pd_vah, 1),
                         required_confirmation="2 closes above + RelVol ≥1.2× + light retest (<0.85×)",
-                        target_price=round(cw_f, 1) if cw_f else None,
+                        target_price=round(cw_f, 1) if (cw_f and not walls_collapsed) else None,
                         invalidation="Return inside Value Area with volume",
                     )
                 )
-            if cw_f or prof.pd_vah:
-                lvl = cw_f or prof.pd_vah or 0.0
+            if fp3_lvl and (fp1_lvl is None or abs(fp3_lvl - fp1_lvl) > 0.5 * spec.level_proximity_pts):
+                lvl = fp3_lvl
                 plans.append(
                     FlightPlan(
                         plan_id=f"{snapshot.symbol.value}-FP3",
                         direction="BEARISH",
-                        trigger_level_name="Call Wall / PD VAH" if (cw_f and prof.pd_vah) else ("Call Wall" if cw_f else "PD VAH"),
+                        trigger_level_name=fp3_lbl,
                         trigger_price=round(lvl, 1),
                         required_confirmation="Stall ratio ≥10 / candle POC drop + 5m close back inside",
                         target_price=prof.pd_poc,
@@ -963,13 +981,20 @@ class OrderFlowAndWallEngine:
             and (fp.high - fp.low) > 1.2 * max(0.01, prev_fp.high - prev_fp.low)
         ):
             if snapshot.options.net_gex < 0 and prev_fp.close >= fl_fut and fp.close < fl_fut:
+                pw_fut_ev = snapshot.spot_to_futures(snapshot.options.put_wall) if snapshot.options.put_wall else None
                 log.emit(
                     timestamp=ts, symbol=snapshot.symbol, phase=phase,
                     severity=Severity.SIGNAL, category=Category.SETUP,
                     title="Zero-Gamma Flip Breakdown Momentum",
                     message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
                     dedupe_key="flip_momentum_down", cooldown_seconds=600,
-                    evidence={"direction": "SHORT", "entry_price": fp.close, "flip": fl_fut},
+                    evidence={
+                        "direction": "SHORT",
+                        "entry_price": fp.close,
+                        "flip": fl_fut,
+                        "dist_from_flip_pts": round(fp.close - fl_fut, 2),
+                        "dist_to_put_wall_pts": round(fp.close - pw_fut_ev, 2) if pw_fut_ev is not None else None,
+                    },
                     kb_source="vT3javtAde8",
                 )
             elif prev_fp.close <= fl_fut and fp.close > fl_fut and fp.bar_delta > 0:

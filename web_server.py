@@ -12941,7 +12941,7 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
             _wf_ist = _wf_tz(_wf_td(hours=5, minutes=30))
             _wf_was_open = False
             _wf_final_done_date = None
-            _wf_last_warn = 0.0
+            _wf_last_warn: dict[str, float] = {}
             _wf_boot_checked = False
             while True:
                 _wf_time.sleep(60)
@@ -12969,12 +12969,14 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
                         try:
                             _wf_adapter.refresh_symbol(_sym)
                         except Exception as _sym_exc:
-                            if _wf_time.time() - _wf_last_warn >= 300.0:
-                                _wf_last_warn = _wf_time.time()
+                            _now_t = _wf_time.time()
+                            if _now_t - _wf_last_warn.get(_sym, 0.0) >= 300.0:
+                                _wf_last_warn[_sym] = _now_t
                                 log.warning("Workflow refresh failed for %s: %s", _sym, _sym_exc)
                 except Exception as _loop_exc:
-                    if _wf_time.time() - _wf_last_warn >= 300.0:
-                        _wf_last_warn = _wf_time.time()
+                    _now_t = _wf_time.time()
+                    if _now_t - _wf_last_warn.get("_loop", 0.0) >= 300.0:
+                        _wf_last_warn["_loop"] = _now_t
                         log.warning("Workflow bg loop error: %s", _loop_exc)
 
         @app.on_event("startup")

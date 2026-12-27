@@ -771,15 +771,34 @@ class CockpitWorkflowAdapter:
                 prior_val=pd_val,
             )
             profile = merge_tpo_into_profile(profile, tpo_sum)
-            # Wire classify_customer_archetype at developing POC
+            # Wire classify_customer_archetype at developing POC using real TPO & VP histograms
             if tpo_sum.poc is not None and dev_vpoc is not None:
                 from dataclasses import replace as _dc_replace
-                from .tpo30_and_ib import classify_customer_archetype
-                poc_aligned = abs(tpo_sum.poc - dev_vpoc) <= max(bin_pts_fp * 2.0, spec.strike_step * 0.5)
+                from .tpo30_and_ib import bucket_to_30m_bars, classify_customer_archetype
+                step_b = max(0.5, float(bin_pts_fp))
+                poc_bin = round(tpo_sum.poc / step_b)
+                tpo_hist: Dict[int, int] = {}
+                for tb in bucket_to_30m_bars(recent_5m):
+                    lo_k = int(tb.low // step_b)
+                    hi_k = int(tb.high // step_b)
+                    for k_b in range(lo_k, hi_k + 1):
+                        tpo_hist[k_b] = tpo_hist.get(k_b, 0) + 1
+                vp_hist: Dict[int, float] = {}
+                for b5 in recent_5m:
+                    if not b5.is_closed:
+                        continue
+                    k_b = int(round(b5.close / step_b))
+                    vp_hist[k_b] = vp_hist.get(k_b, 0.0) + max(0.0, float(b5.volume))
+                tpo_peak = float(max(tpo_hist.values())) if tpo_hist else 0.0
+                vp_peak = float(max(vp_hist.values())) if vp_hist else 0.0
+                # Allow ±1 bin tolerance around TPO POC
+                tpo_at = float(max(tpo_hist.get(poc_bin + d, 0) for d in (-1, 0, 1)))
+                vp_at = float(sum(vp_hist.get(poc_bin + d, 0.0) for d in (-1, 0, 1)))
                 arch = classify_customer_archetype(
-                    high_tpo=True,
-                    high_volume=poc_aligned,
-                    single_print=bool(tpo_sum.single_print_zones),
+                    tpo_count_at_level=tpo_at,
+                    tpo_peak=tpo_peak,
+                    vp_at_level=vp_at,
+                    vp_peak=vp_peak,
                 )
                 profile = _dc_replace(profile, archetype_poc=arch)
 

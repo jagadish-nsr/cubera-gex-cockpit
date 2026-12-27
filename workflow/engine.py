@@ -207,7 +207,15 @@ class IntradayWorkflowEngine:
                 cooldown_seconds=3600,
             )
 
-        if phase in (SessionPhase.PRE_MARKET, SessionPhase.PRE_OPEN_AUCTION) or not state.pre_market_completed:
+        # Skip pre-market Flight Plan seeding on exchange holidays (e.g. Christmas 2026-12-25)
+        is_trading_today = True
+        try:
+            from data.holidays import is_trading_day
+            is_trading_today = bool(is_trading_day(ist_ts.date()))
+        except Exception:
+            is_trading_today = True
+
+        if is_trading_today and (phase in (SessionPhase.PRE_MARKET, SessionPhase.PRE_OPEN_AUCTION) or not state.pre_market_completed):
             self._flight_plans.run_pre_market(snapshot, state, self.config, spec, self.log, store=self.store)
 
         if phase == SessionPhase.PRE_OPEN_AUCTION and not state.pre_open_logged:

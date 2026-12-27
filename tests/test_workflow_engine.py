@@ -1054,3 +1054,69 @@ def test_unblocked_prod_feeds_and_missing_detectors(tmp_path: Path):
     assert "iv_unit_stretch_ABOVE" in keys
     assert "ib15_retest_UP" in keys
     assert eng.get_state(IndexSymbol.NIFTY).last_exit_verdict == "OPT_HEADWIND_CAUTION"
+
+
+def test_dec23_24_fixes_archetype_fp_collision_and_holiday(tmp_path: Path):
+    from datetime import date
+    from workflow.tpo30_and_ib import analyze_tpo_30m, bucket_to_30m_bars, classify_customer_archetype
+
+    # 1. classify_customer_archetype called with exact keyword args (matches adapter.py!)
+    bars = [
+        _c("2026-12-24T09:15:00", 25400, 25440, 25390, 25420),
+        _c("2026-12-24T09:45:00", 25420, 25450, 25410, 25430),
+        _c("2026-12-24T10:15:00", 25430, 25460, 25415, 25425),
+        _c("2026-12-24T10:45:00", 25425, 25445, 25410, 25435),
+    ]
+    tpo_sum = analyze_tpo_30m(bars, bin_pts=5.0, expected_daily_move=180.0)
+    assert tpo_sum.poc is not None
+    step_b = 5.0
+    poc_bin = round(tpo_sum.poc / step_b)
+    tpo_hist: dict[int, int] = {}
+    for tb in bucket_to_30m_bars(bars):
+        for k_b in range(int(tb.low // step_b), int(tb.high // step_b) + 1):
+            tpo_hist[k_b] = tpo_hist.get(k_b, 0) + 1
+    vp_hist: dict[int, float] = {}
+    for b5 in bars:
+        k_b = int(round(b5.close / step_b))
+        vp_hist[k_b] = vp_hist.get(k_b, 0.0) + b5.volume
+    arch = classify_customer_archetype(
+        tpo_count_at_level=float(max(tpo_hist.get(poc_bin + d, 0) for d in (-1, 0, 1))),
+        tpo_peak=float(max(tpo_hist.values())),
+        vp_at_level=float(sum(vp_hist.get(poc_bin + d, 0.0) for d in (-1, 0, 1))),
+        vp_peak=float(max(vp_hist.values())),
+    )
+    assert arch in ("REGULARS", "RUSH", "CAMPER", "BIG_SPENDER")
+
+    # 2. Same-strike Call Wall == Put Wall collision -> FP1 falls back to PD VAL, FP3 to PD VAH
+    store = WorkflowStore(db_path=tmp_path / "wf_col.db")
+    eng = IntradayWorkflowEngine(store=store)
+    eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY,
+        timestamp=datetime(2026, 12, 24, 8, 50),
+        spot_price=62640.0,
+        futures_price=62640.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, call_wall=62640.0, put_wall=62640.0, gamma_flip=62400.0, atm_iv=13.5),
+        profile=ProfileLevels(pd_val=62300.0, pd_vah=62980.0, pd_poc=62600.0),
+        flow=FlowState(),
+    ))
+    fps = {p.plan_id: p for p in eng.get_state(IndexSymbol.BANKNIFTY).flight_plans}
+    assert fps["BANKNIFTY-FP1"].trigger_price == 62300.0
+    assert fps["BANKNIFTY-FP3"].trigger_price == 62980.0
+    assert fps["BANKNIFTY-FP1"].trigger_price != fps["BANKNIFTY-FP3"].trigger_price
+
+    # 3. Exchange holiday (2026-12-25 Christmas) skips PRE_MARKET Flight Plan seeding
+    from data.holidays import is_trading_day
+    if not is_trading_day(date(2026, 12, 25)):
+        eng_hol = IntradayWorkflowEngine(store=store)
+        eng_hol.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY,
+            timestamp=datetime(2026, 12, 25, 8, 50),
+            spot_price=25300.0,
+            futures_price=25300.0,
+            futures_feed_age_sec=1.0,
+            options=OptionsContext(net_gex=1e9, call_wall=25500.0, put_wall=25100.0, atm_iv=11.0),
+            profile=ProfileLevels(pd_val=25200.0, pd_vah=25400.0),
+            flow=FlowState(),
+        ))
+        assert eng_hol.get_state(IndexSymbol.NIFTY).flight_plans == []
