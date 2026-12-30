@@ -63,7 +63,7 @@ class WorkflowStore:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS workflow_flight_plans (
-                        plan_id TEXT PRIMARY KEY,
+                        plan_id TEXT NOT NULL,
                         symbol TEXT NOT NULL,
                         session_date TEXT NOT NULL,
                         direction TEXT NOT NULL,
@@ -71,9 +71,49 @@ class WorkflowStore:
                         trigger_price REAL NOT NULL,
                         status TEXT NOT NULL,
                         payload_json TEXT NOT NULL,
-                        updated_ts TEXT NOT NULL
+                        updated_ts TEXT NOT NULL,
+                        PRIMARY KEY (plan_id, session_date)
                     )
                     """
+                )
+                # Safe one-time migration from legacy single-column PK (plan_id) -> (plan_id, session_date)
+                pk_cols = [
+                    r["name"]
+                    for r in sorted(
+                        (r for r in conn.execute("PRAGMA table_info(workflow_flight_plans)").fetchall() if r["pk"] > 0),
+                        key=lambda x: x["pk"],
+                    )
+                ]
+                if pk_cols == ["plan_id"]:
+                    conn.execute(
+                        """
+                        CREATE TABLE workflow_flight_plans_new (
+                            plan_id TEXT NOT NULL,
+                            symbol TEXT NOT NULL,
+                            session_date TEXT NOT NULL,
+                            direction TEXT NOT NULL,
+                            trigger_level_name TEXT NOT NULL,
+                            trigger_price REAL NOT NULL,
+                            status TEXT NOT NULL,
+                            payload_json TEXT NOT NULL,
+                            updated_ts TEXT NOT NULL,
+                            PRIMARY KEY (plan_id, session_date)
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO workflow_flight_plans_new
+                        SELECT plan_id, symbol, session_date, direction, trigger_level_name,
+                               trigger_price, status, payload_json, updated_ts
+                        FROM workflow_flight_plans
+                        """
+                    )
+                    conn.execute("DROP TABLE workflow_flight_plans")
+                    conn.execute("ALTER TABLE workflow_flight_plans_new RENAME TO workflow_flight_plans")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_wf_fp_sym_date "
+                    "ON workflow_flight_plans(symbol, session_date)"
                 )
                 conn.execute(
                     """

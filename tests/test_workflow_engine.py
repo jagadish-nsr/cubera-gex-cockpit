@@ -1202,3 +1202,91 @@ def test_flight_plan_trigger_mapping_drop_trap_and_flip_break(tmp_path: Path):
     ))
     fp4_ev = [e for e in ev3 if e.dedupe_key == "fp_trg_NF-FP4"]
     assert fp4_ev and fp4_ev[0].evidence["trigger_reason"] == "flip_momentum_down"
+
+
+def test_flight_plan_composite_pk_migration_and_flip_wall_room_guard(tmp_path: Path):
+    import sqlite3
+    from workflow.models import FlightPlan
+
+    # 1. Legacy single-PK table migrates safely preserving rows & allowing same plan_id across dates
+    dbp = tmp_path / "legacy_fp.db"
+    with sqlite3.connect(str(dbp)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE workflow_flight_plans (
+                plan_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                trigger_level_name TEXT NOT NULL,
+                trigger_price REAL NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_ts TEXT NOT NULL
+            )
+            """
+        )
+        p_old = FlightPlan("NIFTY-FP1", "BULLISH", "PD VAL", 25300.0, "Catch", 25400.0, "Below 25285", status="EXPIRED")
+        conn.execute(
+            "INSERT INTO workflow_flight_plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("NIFTY-FP1", "NIFTY", "2026-12-30", "BULLISH", "PD VAL", 25300.0, "EXPIRED", __import__("json").dumps(p_old.to_dict()), "2026-12-30T15:30:00+00:00"),
+        )
+        conn.commit()
+
+    store = WorkflowStore(db_path=dbp)
+    p_new = FlightPlan("NIFTY-FP1", "BULLISH", "PD VAL", 25450.0, "Catch", 25550.0, "Below 25435", status="ARMED")
+    store.upsert_flight_plan(IndexSymbol.NIFTY, "2026-12-31", p_new)
+    d30 = store.load_flight_plans(IndexSymbol.NIFTY, "2026-12-30")
+    d31 = store.load_flight_plans(IndexSymbol.NIFTY, "2026-12-31")
+    assert len(d30) == 1 and d30[0].status == "EXPIRED" and d30[0].trigger_price == 25300.0
+    assert len(d31) == 1 and d31[0].status == "ARMED" and d31[0].trigger_price == 25450.0
+
+    # 2. flip_momentum_down MUST NOT fire when already below/at Put Wall
+    eng = IntradayWorkflowEngine(store=store)
+    ts0 = datetime(2026, 12, 31, 10, 0)
+    eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts0, spot_price=25510.0, futures_price=25510.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, gamma_flip=25500.0, put_wall=25495.0, call_wall=25520.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.3),
+        latest_footprint=FootprintBar(
+            timestamp=ts0, open=25508.0, high=25515.0, low=25505.0, close=25510.0,
+            total_volume=3000.0, bid_volume=1500.0, ask_volume=1500.0, bar_delta=0.0, candle_poc=25510.0, is_closed=True,
+        ),
+    ))
+    ts1 = datetime(2026, 12, 31, 10, 5)
+    ev_blk = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=25490.0, futures_price=25490.0,  # BELOW Put Wall 25495!
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, gamma_flip=25500.0, put_wall=25495.0, call_wall=25520.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.5),
+        latest_footprint=FootprintBar(
+            timestamp=ts1, open=25510.0, high=25512.0, low=25485.0, close=25490.0,
+            total_volume=6000.0, bid_volume=4500.0, ask_volume=1500.0, bar_delta=-3000.0, candle_poc=25495.0, is_closed=True,
+        ),
+    ))
+    assert not any(e.dedupe_key == "flip_momentum_down" for e in ev_blk)
+
+    # 3. flip_momentum_up MUST NOT fire when already at/above Call Wall
+    eng_u = IntradayWorkflowEngine(store=store)
+    eng_u.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts0, spot_price=25490.0, futures_price=25490.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, call_wall=25515.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.3),
+        latest_footprint=FootprintBar(
+            timestamp=ts0, open=25488.0, high=25495.0, low=25485.0, close=25490.0,
+            total_volume=3000.0, bid_volume=1500.0, ask_volume=1500.0, bar_delta=0.0, candle_poc=25490.0, is_closed=True,
+        ),
+    ))
+    ev_u_blk = eng_u.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=25520.0, futures_price=25520.0,  # ABOVE Call Wall 25515!
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, call_wall=25515.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.5),
+        latest_footprint=FootprintBar(
+            timestamp=ts1, open=25490.0, high=25525.0, low=25488.0, close=25520.0,
+            total_volume=6000.0, bid_volume=1500.0, ask_volume=4500.0, bar_delta=3000.0, candle_poc=25510.0, is_closed=True,
+        ),
+    ))
+    assert not any(e.dedupe_key == "flip_momentum_up" for e in ev_u_blk)

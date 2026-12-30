@@ -1018,31 +1018,44 @@ class OrderFlowAndWallEngine:
         ):
             if snapshot.options.net_gex < 0 and prev_fp.close >= fl_fut and fp.close < fl_fut:
                 pw_fut_ev = snapshot.spot_to_futures(snapshot.options.put_wall) if snapshot.options.put_wall else None
-                log.emit(
-                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                    severity=Severity.SIGNAL, category=Category.SETUP,
-                    title="Zero-Gamma Flip Breakdown Momentum",
-                    message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
-                    dedupe_key="flip_momentum_down", cooldown_seconds=600,
-                    evidence={
-                        "direction": "SHORT",
-                        "entry_price": fp.close,
-                        "flip": fl_fut,
-                        "dist_from_flip_pts": round(fp.close - fl_fut, 2),
-                        "dist_to_put_wall_pts": round(fp.close - pw_fut_ev, 2) if pw_fut_ev is not None else None,
-                    },
-                    kb_source="vT3javtAde8",
-                )
+                dist_pw = (fp.close - pw_fut_ev) if pw_fut_ev is not None else None
+                # Room-to-target guard: do NOT fire a short breakdown already at/below the Put Wall
+                if dist_pw is None or dist_pw >= 0.5 * spec.level_proximity_pts:
+                    log.emit(
+                        timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                        severity=Severity.SIGNAL, category=Category.SETUP,
+                        title="Zero-Gamma Flip Breakdown Momentum",
+                        message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
+                        dedupe_key="flip_momentum_down", cooldown_seconds=600,
+                        evidence={
+                            "direction": "SHORT",
+                            "entry_price": fp.close,
+                            "flip": fl_fut,
+                            "dist_from_flip_pts": round(fp.close - fl_fut, 2),
+                            "dist_to_put_wall_pts": round(dist_pw, 2) if dist_pw is not None else None,
+                        },
+                        kb_source="vT3javtAde8",
+                    )
             elif prev_fp.close <= fl_fut and fp.close > fl_fut and fp.bar_delta > 0:
-                log.emit(
-                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                    severity=Severity.SIGNAL, category=Category.SETUP,
-                    title="Zero-Gamma Flip Upside Reclaim Momentum",
-                    message=f"Expanding-range break above Flip {fl_fut:.1f} with positive delta. Target Call Wall; invalidate on close back below Flip.",
-                    dedupe_key="flip_momentum_up", cooldown_seconds=600,
-                    evidence={"direction": "LONG", "entry_price": fp.close, "flip": fl_fut},
-                    kb_source="vT3javtAde8",
-                )
+                cw_fut_ev = snapshot.spot_to_futures(snapshot.options.call_wall) if snapshot.options.call_wall else None
+                dist_cw = (cw_fut_ev - fp.close) if cw_fut_ev is not None else None
+                # Symmetric room-to-target guard: do NOT fire a long breakout already at/above the Call Wall
+                if dist_cw is None or dist_cw >= 0.5 * spec.level_proximity_pts:
+                    log.emit(
+                        timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                        severity=Severity.SIGNAL, category=Category.SETUP,
+                        title="Zero-Gamma Flip Upside Reclaim Momentum",
+                        message=f"Expanding-range break above Flip {fl_fut:.1f} with positive delta. Target Call Wall; invalidate on close back below Flip.",
+                        dedupe_key="flip_momentum_up", cooldown_seconds=600,
+                        evidence={
+                            "direction": "LONG",
+                            "entry_price": fp.close,
+                            "flip": fl_fut,
+                            "dist_from_flip_pts": round(fp.close - fl_fut, 2),
+                            "dist_to_call_wall_pts": round(dist_cw, 2) if dist_cw is not None else None,
+                        },
+                        kb_source="vT3javtAde8",
+                    )
 
         # 3 Judges: 1.15 IV-Unit Stretch Reversion & Iceberg Break ("The Ice Broke")
         if state.iv_unit and state.iv_unit > 0 and snapshot.flow.vwap is not None:
