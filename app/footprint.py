@@ -696,7 +696,13 @@ def get_footprint_payload(
     }
 
 
-def prune_old_footprints(retain_days: int = RETAIN_DAYS) -> int:
+def prune_old_footprints(
+    retain_days: int = RETAIN_DAYS,
+    *,
+    archive: bool = True,
+    archive_root: Path | None = None,
+) -> int:
+    """Archive and drop 5m footprint candles older than ``retain_days`` trading dates."""
     ensure_schema()
     with _WRITE_LOCK:
         with _conn() as conn:
@@ -709,10 +715,24 @@ def prune_old_footprints(retain_days: int = RETAIN_DAYS) -> int:
             drop = days[retain_days:]
             if not drop:
                 return 0
-            qm = ",".join("?" * len(drop))
-            cur = conn.execute(
-                f"DELETE FROM footprint_bars_5m WHERE session_date IN ({qm})",
-                drop,
-            )
-            conn.commit()
-            return cur.rowcount
+            total_deleted = 0
+            for day in drop:
+                if archive:
+                    from app.archive_manager import archive_query_by_date
+
+                    archive_query_by_date(
+                        conn,
+                        category="footprint_5m",
+                        table="footprint_bars_5m",
+                        date_col="session_date",
+                        where_sql="session_date = ?",
+                        params=(day,),
+                        archive_root=archive_root,
+                    )
+                cur = conn.execute(
+                    "DELETE FROM footprint_bars_5m WHERE session_date = ?",
+                    (day,),
+                )
+                conn.commit()
+                total_deleted += cur.rowcount
+            return total_deleted

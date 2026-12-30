@@ -440,17 +440,26 @@ def evaluate_symbol_cash_sr(
             log.debug("strike_sr idea mint failed", exc_info=True)
 
     try:
-        store.prune_old_sessions()
-    except Exception:
-        log.debug("strike_sr prune failed", exc_info=True)
-    try:
-        from app.orderbook_tape import prune_old_tape
-        from app.footprint import prune_old_footprints
+        from app.archive_manager import daily_archive_prune_lock
 
-        prune_old_tape()
-        prune_old_footprints()
+        with daily_archive_prune_lock(blocking=False) as acquired:
+            if not acquired:
+                log.info("strike_sr/orderflow prune skipped — daily archive lock busy")
+            else:
+                try:
+                    store.prune_old_sessions()
+                except Exception:
+                    log.warning("strike_sr prune failed", exc_info=True)
+                try:
+                    from app.orderbook_tape import prune_old_tape
+                    from app.footprint import prune_old_footprints
+
+                    prune_old_tape()
+                    prune_old_footprints()
+                except Exception:
+                    log.warning("orderflow tape/footprint prune failed", exc_info=True)
     except Exception:
-        log.debug("orderflow tape/footprint prune failed", exc_info=True)
+        log.warning("strike_sr/orderflow prune gate failed", exc_info=True)
 
     return {
         "symbol": sym,
