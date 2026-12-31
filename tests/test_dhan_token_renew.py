@@ -2,174 +2,237 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import json
-import time
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 import pytest
+import requests
 
 import data.dhan as dhan_mod
+import data.dhan_renew as renew
+
+IST = timezone(timedelta(hours=5, minutes=30))
+IN_SESSION = datetime(2026, 12, 30, 11, 0, tzinfo=IST)    # Wednesday
+OFF_SESSION = datetime(2026, 12, 30, 18, 0, tzinfo=IST)
 
 
-def _make_jwt(hours_from_now: float) -> str:
+def _make_jwt(hours_from_now: float, client: str = "1000000001") -> str:
     exp = int((datetime.now(timezone.utc) + timedelta(hours=hours_from_now)).timestamp())
     header = base64.urlsafe_b64encode(json.dumps({"alg": "HS512", "typ": "JWT"}).encode()).rstrip(b"=").decode()
-    payload = base64.urlsafe_b64encode(json.dumps({"iss": "dhan", "exp": exp}).encode()).rstrip(b"=").decode()
+    claims = {"iss": "dhan", "exp": exp, "dhanClientId": client}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
     return f"{header}.{payload}.sig"
 
 
+class _Resp:
+    def __init__(self, body, status=200):
+        self._body, self.status_code = body, status
+
+    def json(self):
+        return self._body
+
+
+def _use(monkeypatch, root: Path) -> Path:
+    (root / "data").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dhan_mod, "ROOT", root)
+    monkeypatch.setattr(dhan_mod, "TOKEN_FILE", root / "data" / ".dhan_token")
+    return root
+
+
+def _hold(monkeypatch, token: str) -> str:
+    dhan_mod.TOKEN_FILE.write_text(token, encoding="utf-8")
+    monkeypatch.setenv("DHAN_ACCESS_TOKEN", token)
+    return token
+
+
+def _current() -> str:
+    return dhan_mod._secret("DHAN_ACCESS_TOKEN", ".dhan_token")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_token_state(monkeypatch, tmp_path):
-    monkeypatch.setattr(dhan_mod, "TOKEN_FILE", tmp_path / ".dhan_token")
-    monkeypatch.setattr(dhan_mod, "ROOT", tmp_path)
-    monkeypatch.setattr(dhan_mod, "AUTO_RENEW_FILE", tmp_path / ".dhan_auto_renew")
-    monkeypatch.setattr(dhan_mod, "_LAST_RENEW_ATTEMPT_TS", 0.0)
-    monkeypatch.setattr(dhan_mod, "after_token_refresh", lambda: {"ws_reconnect": True, "error": None})
+def _isolate(monkeypatch, tmp_path):
+    import config
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setattr(config, "DHAN_ACCESS_TOKEN", None, raising=False)
+    monkeypatch.delenv("CUBERA_PROD_DIR", raising=False)
+    monkeypatch.delenv("DHAN_AUTO_RENEW_HOURS", raising=False)
     monkeypatch.delenv("DHAN_ACCESS_TOKEN", raising=False)
-    monkeypatch.delenv("DHAN_CLIENT_ID", raising=False)
-
-
-def test_auto_renew_mode_defaults_off_and_persists():
-    assert dhan_mod.get_auto_renew_mode() is False
-    assert dhan_mod.set_auto_renew_mode(True) is True
-    assert dhan_mod.get_auto_renew_mode() is True
-    assert dhan_mod.AUTO_RENEW_FILE.read_text(encoding="utf-8") == "1"
-    dhan_mod.set_auto_renew_mode(False)
-    assert dhan_mod.get_auto_renew_mode() is False
-
-
-def test_auto_renew_toggle_endpoint():
-    from fastapi import HTTPException
-
-    from web_server import get_dhan_auto_renew, set_dhan_auto_renew
-
-    assert get_dhan_auto_renew() == {"enabled": False}
-    assert set_dhan_auto_renew({"enabled": True})["enabled"] is True
-    assert get_dhan_auto_renew() == {"enabled": True}
-    assert set_dhan_auto_renew({"enabled": False})["enabled"] is False
-    with pytest.raises(HTTPException) as bad:
-        set_dhan_auto_renew({"enabled": "yes"})
-    assert bad.value.status_code == 400
-
-
-def test_maybe_auto_renew_never_calls_dhan_when_toggle_off(monkeypatch):
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(1.0))
     monkeypatch.setenv("DHAN_CLIENT_ID", "1000000001")
+    monkeypatch.setattr(renew, "_seen_token", None)
+    monkeypatch.setattr(dhan_mod, "after_token_refresh", mock.Mock(return_value={}))
+    _use(monkeypatch, tmp_path / "cubera-gex-cockpit")
+    yield tmp_path
+    os.environ.pop("DHAN_ACCESS_TOKEN", None)
+
+
+@pytest.fixture
+def prod(_isolate):
+    (tmp := _isolate / "cubera-gex-cockpit-prod" / "data").mkdir(parents=True)
+    return tmp
+
+
+@pytest.mark.parametrize("shape", [
+    lambda t: {"accessToken": t, "expiryTime": "2027-01-01T09:00:00.000"},
+    lambda t: {"token": t},
+    lambda t: {"data": {"accessToken": t}},
+])
+def test_renew_accepts_known_response_shapes(monkeypatch, shape):
+    old, new = _hold(monkeypatch, _make_jwt(2)), _make_jwt(24)
+    with mock.patch("requests.get", return_value=_Resp(shape(new))) as get:
+        res = renew.renew_token()
+    assert get.call_args.args[0] == "https://api.dhan.co/v2/RenewToken"
+    assert get.call_args.kwargs["headers"]["access-token"] == old
+    assert get.call_args.kwargs["headers"]["dhanClientId"] == "1000000001"
+    assert res["status"] == "renewed" and res["hours_left"] > 23
+    assert _current() == new
+    assert dhan_mod.TOKEN_FILE.stat().st_mode & 0o077 == 0
+    assert new not in json.dumps(res) + renew._file(renew.STATE_FILE).read_text()
+
+
+def test_renew_rejects_missing_and_expired(monkeypatch):
+    with pytest.raises(RuntimeError, match="No Dhan access token"):
+        renew.renew_token()
+    _hold(monkeypatch, _make_jwt(-1))
+    with pytest.raises(RuntimeError, match="already expired"):
+        renew.renew_token()
+
+
+@pytest.mark.parametrize("resp,match", [
+    (_Resp({"errorMessage": "Invalid token"}, 401), "HTTP 401.*Invalid token"),
+    (_Resp({"mystery": "x"}), "fields: mystery"),
+    (_Resp({"token": "not-a-jwt"}), "unreadable"),
+    (_Resp({"token": _make_jwt(24, client="999")}), "different client"),
+])
+def test_bad_responses_keep_old_token_and_show_on_card(monkeypatch, resp, match):
+    old = _hold(monkeypatch, _make_jwt(2))
+    renew.set_auto_renew_mode(True)
+    with mock.patch("requests.get", return_value=resp):
+        res = renew.maybe_auto_renew_token(OFF_SESSION)
+    assert res["status"] == "error"
+    assert __import__("re").search(match, res["error"])
+    assert _current() == old
+    card = renew.public_status()
+    assert card["auto_renew_error"] and "Renewal failed" in card["auto_renew_note"]
+    _hold(monkeypatch, _make_jwt(24))  # a fresh paste clears the error
+    assert not renew.public_status()["auto_renew_error"]
+
+
+def test_error_text_never_leaks_token(monkeypatch):
+    old = _hold(monkeypatch, _make_jwt(2))
+    with mock.patch("requests.get", return_value=_Resp({"errorMessage": f"bad {old}"}, 400)):
+        with pytest.raises(RuntimeError) as err:
+            renew.renew_token()
+    assert old not in str(err.value)
+
+
+def test_toggle_defaults_off_and_blocks_calls(monkeypatch):
+    _hold(monkeypatch, _make_jwt(1))
+    assert renew.get_auto_renew_mode() is False
     with mock.patch("requests.get") as get:
-        res = dhan_mod.maybe_auto_renew_token(threshold_hours=4.0)
-    assert res == {"status": "skipped", "reason": "disabled"}
+        assert renew.maybe_auto_renew_token(OFF_SESSION)["reason"] == "disabled"
     get.assert_not_called()
 
 
-def test_renew_token_success(monkeypatch):
-    old_tok = _make_jwt(2.0)
-    new_tok = _make_jwt(24.0)
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", old_tok)
-    monkeypatch.setenv("DHAN_CLIENT_ID", "1000000001")
-
-    captured = {}
-
-    class _Resp:
-        status_code = 200
-
-        def json(self):
-            return {
-                "dhanClientId": "1000000001",
-                "accessToken": new_tok,
-                "expiryTime": "2026-12-26T19:00:00.000",
-            }
-
-    def _fake_get(url, headers=None, timeout=None):
-        captured["url"] = url
-        captured["headers"] = headers
-        captured["timeout"] = timeout
-        return _Resp()
-
-    with mock.patch("requests.get", side_effect=_fake_get):
-        res = dhan_mod.renew_token()
-
-    assert captured["url"] == "https://api.dhan.co/v2/RenewToken"
-    assert captured["headers"]["access-token"] == old_tok
-    assert captured["headers"]["dhanClientId"] == "1000000001"
-    assert res["status"] == "renewed"
-    assert res["expiry_time"] == "2026-12-26T19:00:00.000"
-    assert res["hours_left"] > 23.0
-    # Never leak the token in the return value
-    assert new_tok not in json.dumps(res)
-    # Persisted to file and env
-    assert dhan_mod.TOKEN_FILE.read_text(encoding="utf-8") == new_tok
-    assert dhan_mod._secret("DHAN_ACCESS_TOKEN", ".dhan_token") == new_tok
+@pytest.mark.parametrize("hours,when,due", [
+    (13, OFF_SESSION, False),
+    (11, OFF_SESSION, True),
+    (11, IN_SESSION, False),
+    (5, IN_SESSION, False),
+    (3, IN_SESSION, True),
+])
+def test_schedule(monkeypatch, hours, when, due):
+    _hold(monkeypatch, _make_jwt(hours))
+    renew.set_auto_renew_mode(True)
+    with mock.patch("requests.get", return_value=_Resp({"token": _make_jwt(24)})):
+        res = renew.maybe_auto_renew_token(when)
+    assert (res["status"] == "renewed") is due
 
 
-def test_renew_token_rejects_expired_and_missing(monkeypatch):
-    with pytest.raises(RuntimeError, match="No Dhan access token"):
-        dhan_mod.renew_token()
-
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(-1.0))
-    monkeypatch.setenv("DHAN_CLIENT_ID", "1000000001")
-    with pytest.raises(RuntimeError, match="already expired"):
-        dhan_mod.renew_token()
-
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(2.0))
-    monkeypatch.delenv("DHAN_CLIENT_ID", raising=False)
-    with pytest.raises(RuntimeError, match="DHAN_CLIENT_ID"):
-        dhan_mod.renew_token()
+def test_retry_uses_wall_clock(monkeypatch):
+    _hold(monkeypatch, _make_jwt(2))
+    renew.set_auto_renew_mode(True)
+    with mock.patch("requests.get", side_effect=requests.ConnectionError("down")) as get:
+        assert renew.maybe_auto_renew_token(OFF_SESSION)["status"] == "error"
+        assert renew.maybe_auto_renew_token(OFF_SESSION)["reason"] == "cooldown"
+        later = renew.time.time() + renew.RETRY_SECONDS + 1
+        with mock.patch.object(renew.time, "time", return_value=later):
+            assert renew.maybe_auto_renew_token(OFF_SESSION)["status"] == "error"
+    assert get.call_count == 2
 
 
-def test_renew_token_raises_on_http_error(monkeypatch):
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(2.0))
-    monkeypatch.setenv("DHAN_CLIENT_ID", "1000000001")
-
-    class _ErrResp:
-        status_code = 401
-        text = "Unauthorized"
-
-        def json(self):
-            return {"errorMessage": "Invalid token"}
-
-    with mock.patch("requests.get", return_value=_ErrResp()):
-        with pytest.raises(RuntimeError, match="HTTP 401.*Invalid token"):
-            dhan_mod.renew_token()
-
-
-def test_maybe_auto_renew_skips_above_threshold(monkeypatch):
-    dhan_mod.set_auto_renew_mode(True)
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(10.0))
-    monkeypatch.setenv("DHAN_CLIENT_ID", "1000000001")
-
-    res = dhan_mod.maybe_auto_renew_token(threshold_hours=4.0)
-    assert res["status"] == "skipped"
-    assert res["reason"] == "above_threshold"
+def test_dev_follows_prod_and_never_renews(monkeypatch, prod):
+    _hold(monkeypatch, _make_jwt(2))
+    new = _make_jwt(24)
+    (prod / ".dhan_token").write_text(new)
+    with mock.patch("requests.get") as get:
+        with pytest.raises(RuntimeError, match="Only the production"):
+            renew.renew_token()
+        assert renew.maybe_auto_renew_token(OFF_SESSION)["reason"] == "disabled"
+        renew.set_auto_renew_mode(True)
+        assert (prod / renew.MODE_FILE).read_text() == "1"
+        assert renew.maybe_auto_renew_token(OFF_SESSION)["status"] == "synced"
+        assert renew.maybe_auto_renew_token(OFF_SESSION)["reason"] == "in_sync"
+    get.assert_not_called()
+    assert _current() == new
+    assert renew.public_status()["auto_renew_role"] == "follower"
+    assert "promoted" in renew.public_status()["auto_renew_note"]
+    (prod / "dhan_renew.py").write_text("")
+    assert "Production renews" in renew.public_status()["auto_renew_note"]
 
 
-def test_maybe_auto_renew_triggers_and_respects_cooldown(monkeypatch):
-    dhan_mod.set_auto_renew_mode(True)
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(2.0))
-    monkeypatch.setenv("DHAN_CLIENT_ID", "1000000001")
-    new_tok = _make_jwt(24.0)
+def test_dev_keeps_newer_or_other_client_token(monkeypatch, prod):
+    mine = _hold(monkeypatch, _make_jwt(20))
+    (prod / ".dhan_token").write_text(_make_jwt(10))
+    assert renew.sync_from_prod()["reason"] == "local_token_newer"
+    (prod / ".dhan_token").write_text(_make_jwt(24, client="999"))
+    assert renew.sync_from_prod()["reason"] == "different_client"
+    assert _current() == mine
 
-    class _OkResp:
-        status_code = 200
 
-        def json(self):
-            return {"accessToken": new_tok, "expiryTime": "2026-12-26T19:00:00.000"}
+def test_prod_checkout_is_owner(monkeypatch, prod):
+    _use(monkeypatch, prod.parent)
+    assert not renew.is_follower()
 
-    with mock.patch("requests.get", return_value=_OkResp()):
-        res = dhan_mod.maybe_auto_renew_token(threshold_hours=4.0)
-    assert res["status"] == "renewed"
-    assert res["hours_left"] > 23.0
 
-    # Simulate failure + cooldown
-    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _make_jwt(1.5))
-    dhan_mod.TOKEN_FILE.write_text(_make_jwt(1.5), encoding="utf-8")
-    monkeypatch.setattr(dhan_mod, "_LAST_RENEW_ATTEMPT_TS", 0.0)
+def test_other_process_adopts_newer_file_token(monkeypatch):
+    _hold(monkeypatch, _make_jwt(3))
+    renew.tick()
+    new = _make_jwt(24)
+    dhan_mod.TOKEN_FILE.write_text(new)
+    renew.tick()
+    assert os.environ["DHAN_ACCESS_TOKEN"] == new
+    dhan_mod.after_token_refresh.assert_called_once()
 
-    with mock.patch("requests.get", side_effect=RuntimeError("network down")):
-        err = dhan_mod.maybe_auto_renew_token(threshold_hours=4.0, cooldown_seconds=600.0)
-        assert err["status"] == "error"
-        # Immediate second call should hit cooldown without calling requests.get
-        skipped = dhan_mod.maybe_auto_renew_token(threshold_hours=4.0, cooldown_seconds=600.0)
-        assert skipped["status"] == "skipped"
-        assert skipped["reason"] == "cooldown"
+
+def test_checker_starts_with_broker_lanes():
+    import web_server
+    assert '"dhan.renew"' in inspect.getsource(web_server.boot_broker_ingest_lanes)
+    src = (Path(web_server.__file__).parent / "scripts" / "run_ingest.py").read_text()
+    assert "boot_broker_ingest_lanes()" in src
+
+
+def test_toggle_round_trips_through_status_endpoint(monkeypatch):
+    from fastapi import HTTPException
+
+    import web_server
+    _hold(monkeypatch, _make_jwt(20))
+
+    def card():
+        return asyncio.run(web_server.get_status(symbol="NIFTY"))["dhan_token"]
+
+    assert card()["auto_renew"] is False
+    assert web_server.set_dhan_auto_renew({"enabled": True})["enabled"] is True
+    assert web_server.get_dhan_auto_renew() == {"enabled": True}
+    assert card()["auto_renew"] is True
+    assert card()["auto_renew_note"]
+    web_server.set_dhan_auto_renew({"enabled": False})
+    assert card()["auto_renew"] is False
+    with pytest.raises(HTTPException) as bad:
+        web_server.set_dhan_auto_renew({"enabled": "yes"})
+    assert bad.value.status_code == 400

@@ -32,7 +32,9 @@ data/sentinel.db*
 # Dhan API credentials (never commit)
 data/.dhan_token
 data/.dhan_client_id
-data/.dhan_auto_renew
+data/.dhan_auto_renew*
+data/.dhan_renew_*
+data/.dhan_token.*
 .dhan_token
 
 .DS_Store

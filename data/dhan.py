@@ -16,7 +16,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -86,18 +85,26 @@ _DHAN_EXCHANGE_SEGMENT: dict[str, str] = {
 
 
 
-def _jwt_exp(token: str):
-    """Best-effort: read the unverified ``exp`` (unix seconds) from a Dhan JWT access token.
-    We do NOT verify the signature — this is only to show the user how long the token is still
-    valid. Returns an aware UTC datetime or None if the token isn't a decodable JWT."""
+def _jwt_claims(token: str) -> dict:
+    """Unverified JWT claims, or {} when the token is not a decodable JWT."""
     import base64
     import json as _json
-    from datetime import datetime, timezone
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)                      # pad base64url
         claims = _json.loads(base64.urlsafe_b64decode(payload))
-        exp = claims.get("exp")
+        return claims if isinstance(claims, dict) else {}
+    except Exception:  # noqa: BLE001 - malformed / non-JWT token
+        return {}
+
+
+def _jwt_exp(token: str):
+    """Best-effort: read the unverified ``exp`` (unix seconds) from a Dhan JWT access token.
+    We do NOT verify the signature — this is only to show the user how long the token is still
+    valid. Returns an aware UTC datetime or None if the token isn't a decodable JWT."""
+    from datetime import datetime, timezone
+    try:
+        exp = _jwt_claims(token).get("exp")
         return datetime.fromtimestamp(int(exp), tz=timezone.utc) if exp else None
     except Exception:  # noqa: BLE001 - malformed / non-JWT token
         return None
@@ -136,6 +143,12 @@ def _secret(env: str, fname: str) -> str | None:
             os.environ[env] = file_v
             return file_v
 
+        # Another process renewed or replaced the token. Dhan revokes the old one on
+        # renewal, so a later-expiring file token wins over this process's env copy.
+        if exp_env and exp_file and exp_file > exp_env and exp_file > now:
+            os.environ[env] = file_v
+            return file_v
+
         # If env is valid, respect env
         if exp_env and exp_env > now:
             return env_v
@@ -164,6 +177,24 @@ def _headers() -> dict:
 TOKEN_FILE = ROOT / "data" / ".dhan_token"          # gitignored secret; never commit / log
 
 
+def _atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    """Replace ``path`` in one step so another process never reads a half-written file."""
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_token(token: str) -> None:
     """Persist a pasted Dhan access token to the gitignored ``data/.dhan_token``,
     update in-memory environment, and update ``.env`` if present. The token is
@@ -175,8 +206,7 @@ def write_token(token: str) -> None:
     parts = tok.split(".")
     if len(parts) != 3 or not all(parts):
         raise ValueError("Invalid JWT token format. Dhan access token must have 3 parts separated by dots.")
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(tok, encoding="utf-8")
+    _atomic_write(TOKEN_FILE, tok)
 
     # Update in-memory environment and config immediately
     os.environ["DHAN_ACCESS_TOKEN"] = tok
@@ -196,8 +226,8 @@ def write_token(token: str) -> None:
             else:
                 content += f"\nDHAN_ACCESS_TOKEN={tok}\n"
             dotenv_path.write_text(content, encoding="utf-8")
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Could not update DHAN_ACCESS_TOKEN in .env: %s", type(exc).__name__)
 
     after_token_refresh()
 
@@ -257,127 +287,6 @@ def token_status() -> dict:
         "expired": expired,
         "malformed": False,
     }
-
-
-_RENEW_LOCK = threading.Lock()
-_LAST_RENEW_ATTEMPT_TS: float = 0.0
-_AUTO_RENEW_THRESHOLD_HOURS = float(os.environ.get("DHAN_AUTO_RENEW_HOURS", "4.0"))
-_AUTO_RENEW_COOLDOWN_S = 900.0
-AUTO_RENEW_FILE = ROOT / "data" / ".dhan_auto_renew"   # user toggle from the token card; default off
-
-
-def get_auto_renew_mode() -> bool:
-    """True only when the user switched auto-renew on from the Dhan token card."""
-    try:
-        return AUTO_RENEW_FILE.read_text(encoding="utf-8").strip() == "1"
-    except OSError:
-        return False
-
-
-def set_auto_renew_mode(enabled: bool) -> bool:
-    AUTO_RENEW_FILE.parent.mkdir(parents=True, exist_ok=True)
-    AUTO_RENEW_FILE.write_text("1" if enabled else "0", encoding="utf-8")
-    log.info("Dhan token auto-renew mode set to %s", "ON" if enabled else "OFF")
-    return bool(enabled)
-
-
-def renew_token(timeout: int = 15) -> dict:
-    """Renew an active Dhan Web access token for another 24 hours via GET /v2/RenewToken.
-
-    Docs: https://docs.dhanhq.co/api/v2/authentication/renew-token
-    Only active (non-expired) tokens can be renewed. Uses ``dhanClientId`` header
-    (not ``client-id``). Persists the new token via ``write_token()`` and never
-    logs or returns the token itself.
-    """
-    import requests
-
-    token = _secret("DHAN_ACCESS_TOKEN", ".dhan_token")
-    if not token:
-        raise RuntimeError("No Dhan access token present to renew.")
-
-    exp = _jwt_exp(token)
-    if exp is None:
-        raise RuntimeError("Current Dhan access token is malformed; cannot renew.")
-    if exp <= datetime.now(timezone.utc):
-        raise RuntimeError("Current Dhan access token is already expired; generate a new token from Dhan Web.")
-
-    client_id = _secret("DHAN_CLIENT_ID", ".dhan_client_id")
-    if not client_id:
-        raise RuntimeError("No DHAN_CLIENT_ID configured; required by Dhan RenewToken API.")
-
-    url = f"{DHAN_BASE}/RenewToken"
-    headers = {
-        "access-token": token,
-        "dhanClientId": client_id,
-        "Accept": "application/json",
-    }
-
-    resp = requests.get(url, headers=headers, timeout=timeout)
-    if resp.status_code != 200:
-        detail = ""
-        try:
-            body = resp.json()
-            detail = body.get("errorMessage") or body.get("remarks") or str(body)
-        except Exception:
-            detail = resp.text[:200]
-        raise RuntimeError(f"Dhan RenewToken failed (HTTP {resp.status_code}): {detail}")
-
-    data = resp.json()
-    new_token = (data.get("accessToken") or "").strip()
-    if not new_token:
-        raise RuntimeError("Dhan RenewToken succeeded but response did not include accessToken.")
-
-    write_token(new_token)
-    st = token_status()
-    log.info(
-        "Dhan access token renewed successfully (hours_left=%.1f, expiryTime=%s)",
-        st.get("hours_left") or 0.0,
-        data.get("expiryTime"),
-    )
-    return {
-        "status": "renewed",
-        "expiry_time": data.get("expiryTime"),
-        "exp": st.get("exp"),
-        "hours_left": st.get("hours_left"),
-    }
-
-
-def maybe_auto_renew_token(
-    threshold_hours: float | None = None,
-    cooldown_seconds: float = _AUTO_RENEW_COOLDOWN_S,
-) -> dict:
-    """Auto-renew the Dhan token when active and within ``threshold_hours`` of expiry.
-
-    Safe to call periodically (e.g. every minute from the health daemon).
-    Does nothing unless the user turned auto-renew on from the token card.
-    """
-    import time as _time
-
-    global _LAST_RENEW_ATTEMPT_TS
-
-    if not get_auto_renew_mode():
-        return {"status": "skipped", "reason": "disabled"}
-
-    thresh = _AUTO_RENEW_THRESHOLD_HOURS if threshold_hours is None else float(threshold_hours)
-    st = token_status()
-    if not st.get("present") or st.get("expired") or st.get("hours_left") is None:
-        return {"status": "skipped", "reason": "no_active_token"}
-
-    hours_left = float(st["hours_left"])
-    if hours_left >= thresh:
-        return {"status": "skipped", "reason": "above_threshold", "hours_left": hours_left}
-
-    with _RENEW_LOCK:
-        now_mono = _time.monotonic()
-        if _LAST_RENEW_ATTEMPT_TS and (now_mono - _LAST_RENEW_ATTEMPT_TS) < cooldown_seconds:
-            return {"status": "skipped", "reason": "cooldown", "hours_left": hours_left}
-        _LAST_RENEW_ATTEMPT_TS = now_mono
-
-        try:
-            return renew_token()
-        except Exception as exc:
-            log.warning("Dhan auto-renew failed (%.1fh left): %s", hours_left, exc)
-            return {"status": "error", "error": str(exc), "hours_left": hours_left}
 
 
 
