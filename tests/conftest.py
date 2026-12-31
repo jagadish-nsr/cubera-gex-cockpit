@@ -60,6 +60,16 @@ def guard_live_dhan_http(monkeypatch):
 
     monkeypatch.setattr(requests, "post", _post)
 
+    real_get = requests.get
+
+    def _get(url, *a, **k):
+        # A live renewal would revoke the token production is using.
+        if "RenewToken" in str(url):
+            raise AssertionError(f"unit test tried a live Dhan renewal: {url}")
+        return real_get(url, *a, **k)
+
+    monkeypatch.setattr(requests, "get", _get)
+
 
 @pytest.fixture(autouse=True)
 def guard_live_sentinel_db(tmp_path, monkeypatch):

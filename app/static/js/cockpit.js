@@ -4338,10 +4338,7 @@
         }
       }
       const autoRenew = document.getElementById("dhan-auto-renew-toggle");
-      if (autoRenew && data.dhan_token && typeof data.dhan_token.auto_renew === "boolean"
-          && !autoRenew.disabled) {
-        autoRenew.checked = data.dhan_token.auto_renew;
-      }
+      if (autoRenew && !autoRenew.disabled) paintAutoRenew(data.dhan_token);
     } catch (e) {
       console.error("Error loading status:", e);
     } finally {
@@ -4350,6 +4347,18 @@
         _pendingReload.status = false;
         queueMicrotask(() => loadStatus());
       }
+    }
+  }
+
+  function paintAutoRenew(tok) {
+    const box = document.getElementById("dhan-auto-renew-toggle");
+    if (!box || !tok || typeof tok.auto_renew !== "boolean") return;
+    box.checked = tok.auto_renew;
+    const note = document.getElementById("dhan-auto-renew-note");
+    if (note) {
+      note.textContent = tok.auto_renew_note || "";
+      note.hidden = !tok.auto_renew_note;
+      note.style.color = tok.auto_renew_error ? "var(--stop)" : "var(--ink-mute)";
     }
   }
 
@@ -15767,6 +15776,7 @@
           const data = await res.json();
           if (!res.ok) throw new Error(data.detail || "Failed to update auto-renew");
           autoRenewToggle.checked = !!data.enabled;
+          paintAutoRenew(data);
           showToast(data.message, "🔑");
         } catch (e) {
           autoRenewToggle.checked = !want;

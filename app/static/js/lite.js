@@ -409,8 +409,18 @@
       pill.className = "sentinel-chip warn";
     }
     const autoRenew = document.getElementById("lite-dhan-auto-renew-toggle");
-    if (autoRenew && typeof tok.auto_renew === "boolean" && !autoRenew.disabled) {
-      autoRenew.checked = tok.auto_renew;
+    if (autoRenew && !autoRenew.disabled) paintAutoRenew(tok);
+  }
+
+  function paintAutoRenew(tok) {
+    const box = document.getElementById("lite-dhan-auto-renew-toggle");
+    if (!box || !tok || typeof tok.auto_renew !== "boolean") return;
+    box.checked = tok.auto_renew;
+    const note = document.getElementById("lite-dhan-auto-renew-note");
+    if (note) {
+      note.textContent = tok.auto_renew_note || "";
+      note.hidden = !tok.auto_renew_note;
+      note.style.color = tok.auto_renew_error ? "var(--stop)" : "";
     }
   }
 
@@ -427,6 +437,7 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Update failed");
       box.checked = !!data.enabled;
+          paintAutoRenew(data);
       toast(data.message || "Auto-renew updated.");
     } catch (err) {
       box.checked = !want;

@@ -416,7 +416,9 @@ def test_sensex_rate_limit_is_not_retried_outside_fetch_chain(monkeypatch):
     assert calls["n"] == 1
 
 
-def test_jwt_exp_and_token_status(monkeypatch):
+def test_jwt_exp_and_token_status(monkeypatch, tmp_path):
+    monkeypatch.setattr("data.dhan.TOKEN_FILE", tmp_path / ".dhan_token")
+    monkeypatch.setattr("data.dhan.ROOT", tmp_path)
     exp = int(datetime.now(timezone.utc).timestamp()) + 3600
     payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).rstrip(b"=").decode()
     tok = f"aGRy.{payload}.sig"
@@ -429,6 +431,7 @@ def test_jwt_exp_and_token_status(monkeypatch):
 def test_write_token_writes_secret(monkeypatch, tmp_path):
     f = tmp_path / ".dhan_token"
     monkeypatch.setattr("data.dhan.TOKEN_FILE", f)
+    monkeypatch.setattr("data.dhan.ROOT", tmp_path)  # keep the dummy out of the real .env
     write_token("  abc.def.ghi  ")
     assert f.read_text(encoding="utf-8") == "abc.def.ghi"
     assert os.environ.get("DHAN_ACCESS_TOKEN") == "abc.def.ghi"
