@@ -452,3 +452,50 @@ def is_spot_ingest_open(now: datetime | None = None) -> bool:
     except Exception:
         pass
     return preopen_min <= t_min < close_min
+
+
+# --- Workflow Engine parameters (per-index, explicit VERIFY/CALIBRATE) -------
+# Lot sizes, expiry rules, exchange, and strike step are NEVER duplicated here;
+# always read them from INDICES[index_key(symbol)].
+WORKFLOW_ENGINE_ENABLED: bool = os.getenv("WORKFLOW_ENGINE_ENABLED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+WORKFLOW_INR_RISK_FREE_RATE: float = 0.068  # VERIFY periodically against T-bill / RBI curve.
+WORKFLOW_INDEX_PARAMS: dict[str, dict[str, float | int]] = {
+    "NIFTY": {
+        "freeze_qty": 1755,               # 27 x 65 lots (NSE cap <=1800, rounded to lot multiple); VERIFY circular
+        "tick_size": 0.05,
+        "level_proximity_pts": 15.0,      # CALIBRATE from live history
+        "flip_hysteresis_pts": 10.0,
+        "iceberg_min_qty": 15000,
+        "stoprun_min_qty": 10000,
+        "pos_gex_median_range_pts": 140.0,  # CALIBRATE rolling 100-session median
+        "neg_gex_median_range_pts": 220.0,
+        "roundtrip_cost_per_lot": 120.0,  # VERIFY brokerage + STT + exchange + SEBI + GST + stamp
+    },
+    "BANKNIFTY": {
+        "freeze_qty": 600,                # 20 x 30 lots (NSE/FAOP/77683 effective 2026-12-01); VERIFY circular
+        "tick_size": 0.05,
+        "level_proximity_pts": 35.0,      # CALIBRATE
+        "flip_hysteresis_pts": 25.0,
+        "iceberg_min_qty": 7500,
+        "stoprun_min_qty": 5000,
+        "pos_gex_median_range_pts": 320.0,
+        "neg_gex_median_range_pts": 520.0,
+        "roundtrip_cost_per_lot": 150.0,
+    },
+    "SENSEX": {
+        "freeze_qty": 1000,               # VERIFY against current BSE circular
+        "tick_size": 0.05,
+        "level_proximity_pts": 45.0,      # CALIBRATE
+        "flip_hysteresis_pts": 30.0,
+        "iceberg_min_qty": 6000,
+        "stoprun_min_qty": 4000,
+        "pos_gex_median_range_pts": 420.0,
+        "neg_gex_median_range_pts": 680.0,
+        "roundtrip_cost_per_lot": 140.0,
+    },
+}

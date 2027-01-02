@@ -33,6 +33,7 @@
 
   const TITLES = {
     "tab-cockpit": { useIndex: true, first: "", serif: "desk" },
+    "tab-workflow": { useIndex: false, first: "Workflow", serif: "engine" },
     "tab-recommendations": { useIndex: false, first: "GO", serif: "desk" },
     "tab-sentinel": { useIndex: false, first: "Order", serif: "tape" },
     "tab-target-engine": { useIndex: false, first: "Target", serif: "engine" },
@@ -49,6 +50,7 @@
 
   const EYE = {
     "tab-cockpit": "01 · Desk · book first · short_call_short_put",
+    "tab-workflow": "01B · Workflow · 4-gate decision support · you confirm",
     "tab-recommendations": "02 · GO Desk · paper only · you confirm",
     "tab-sentinel": "03 · Flow · microstructure",
     "tab-target-engine": "04 · Targets · horizon and path, not a GO",
@@ -651,6 +653,7 @@
   function paletteActions() {
     return [
       { label: "Desk", run: () => window.switchTab("tab-cockpit") },
+      { label: "Workflow", run: () => window.switchTab("tab-workflow") },
       { label: "GO Desk", run: () => window.switchTab("tab-recommendations") },
       { label: "Flow", run: () => window.switchTab("tab-sentinel") },
       { label: "Targets", run: () => window.switchTab("tab-target-engine") },

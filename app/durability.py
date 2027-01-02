@@ -30,6 +30,7 @@ BACKUP_DB_RELS = (
     "data/journal/market_snapshot.db",
     "data/journal/go_efficiency.db",
     "data/journal/commentary.db",
+    "data/journal/workflow_engine.db",
 )
 
 SNAP_GLOB = "latest_snap_*.pkl"
