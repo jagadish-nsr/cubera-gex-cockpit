@@ -154,12 +154,14 @@ class IntradayWorkflowEngine:
             self._last_refresh_ts[symbol] = stamp
 
     def get_state(self, symbol: IndexSymbol) -> SymbolSessionState:
-        if symbol not in self._states:
-            self._states[symbol] = SymbolSessionState()
-        return self._states[symbol]
+        with self._symbol_lock(symbol):
+            if symbol not in self._states:
+                self._states[symbol] = SymbolSessionState()
+            return self._states[symbol]
 
     def get_latest_snapshot(self, symbol: IndexSymbol) -> Optional[MarketSnapshot]:
-        return self._latest_snapshots.get(symbol)
+        with self._symbol_lock(symbol):
+            return self._latest_snapshots.get(symbol)
 
     def register_flight_plan(self, symbol: IndexSymbol, plan: FlightPlan, session_date: str) -> FlightPlan:
         with self._symbol_lock(symbol):
@@ -477,7 +479,7 @@ class IntradayWorkflowEngine:
         except Exception:
             pass
 
-        if not state.afternoon_charm_warned and cur_min >= charm_start_min and phase == SessionPhase.AFTERNOON_CHARM_AND_CLOSE:
+        if (not opts.is_stale) and (not state.afternoon_charm_warned) and cur_min >= charm_start_min and phase == SessionPhase.AFTERNOON_CHARM_AND_CLOSE:
             state.afternoon_charm_warned = True
             expiry_note = "EXPIRY DAY (0DTE concentration / higher swing risk)! " if opts.is_expiry_day else ""
             self.log.emit(
@@ -493,7 +495,7 @@ class IntradayWorkflowEngine:
                 kb_source="bPtuMpO7rDU",
             )
 
-        if not state.carryover_logged and cur_min >= carry_min and opts.all_minus_0dte_gex is not None:
+        if (not opts.is_stale) and (not state.carryover_logged) and cur_min >= carry_min and opts.all_minus_0dte_gex is not None:
             state.carryover_logged = True
             carry_dir = "CALL_HEAVY" if opts.all_minus_0dte_gex >= 0 else "PUT_HEAVY"
             self.log.emit(
@@ -552,6 +554,10 @@ class IntradayWorkflowEngine:
             )
 
     def build_state_payload(self, symbol: IndexSymbol) -> Dict[str, Any]:
+        with self._symbol_lock(symbol):
+            return self._build_state_payload_locked(symbol)
+
+    def _build_state_payload_locked(self, symbol: IndexSymbol) -> Dict[str, Any]:
         """Serialize the complete UI state for ``GET /api/workflow/state``."""
         spec = self.config.spec_for(symbol)
         state = self.get_state(symbol)
@@ -624,6 +630,7 @@ class IntradayWorkflowEngine:
                     "gex_dex_conflict": snap.options.gex_dex_conflict,
                     "is_stale": snap.options.is_stale,
                     "age_seconds": snap.options.age_seconds,
+                    "oi_timestamp": snap.options.oi_timestamp,
                     "options_window": snap.options.options_window,
                     "charm_quadrant": state.charm_quadrant,
                     "vanna_quadrant": state.vanna_quadrant,

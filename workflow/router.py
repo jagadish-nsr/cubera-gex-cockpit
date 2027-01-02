@@ -210,7 +210,12 @@ def create_workflow_router(
             eid = str(row.get("event_id") or "")
             if eid:
                 merged[eid] = row
-        payload = sorted(merged.values(), key=lambda r: (str(r.get("ts") or ""), int(r.get("seq") or 0)), reverse=True)[:limit]
+        # Sort using canonical event payload key "timestamp" (fallback "ts") then seq
+        payload = sorted(
+            merged.values(),
+            key=lambda r: (str(r.get("timestamp") or r.get("ts") or ""), int(r.get("seq") or 0)),
+            reverse=True,
+        )[:limit]
         return {"count": len(payload), "events": payload}
 
     @router.get("/stream")

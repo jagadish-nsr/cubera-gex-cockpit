@@ -26,9 +26,9 @@
     ["Archetype", "Who Built the Level", "Regulars = range; Rush = fast; Camper = weak/breaks; Big Spender = defended."],
     ["Staircase Radar", "1M / 1W / 1D Trend Alignment", "Clear Sky = favor longs; Storm = favor shorts; Mixed = half size at edges only."],
     ["Basis (Fut − Spot)", "Futures Minus Cash Index", "Options sit on Spot; volume sits on Futures. All walls auto-shift by +basis."],
-    ["short_call_short_put / GEX", "Options Positioning Map", "Call−Put gamma (+ Call-heavy calmer, − Put-heavy jumpy). Hedging is unmeasured & OI lags."],
+    ["short_call_short_put / GEX", "Options Positioning Map", "Call−Put gamma concentration (+ Call-heavy, − Put-heavy). Sign is book mix only; absolute GEX rank is vol context. Hedging is unmeasured & OI lags."],
     ["0DTE / All − 0DTE", "Today's Expiry vs Later Expiries", "On Tue NIFTY / Thu SENSEX, today's contracts dominate; All−0DTE previews tomorrow."],
-    ["Charm Support / Suppress", "Time-Decay Drift Estimate", "Support opposes downside breaks; Suppress opposes upside breaks (unmeasured estimate)."],
+    ["Charm Positive / Negative", "Model Charm Sign (Unmeasured)", "Context tag only alongside book mix — NSE hedging is unmeasured and OI lags."],
     ["Vanna × IV", "Reaction to Volatility Change", "+Vanna + falling IV can squeeze shorts; −Vanna + rising IV = snap-back watch."],
     ["Rule of 16 / 1 IV Unit", "Expected Day Move / Noise Step", "Spot × IV% ÷ 16 = expected daily range; ÷ 9 = 1 normal noise step for stops."],
     ["25d Skew / Front vs Back IV", "Fear Balance & Near vs Next IV", "Positive skew = puts cost more than calls. Front > Back = stressed market."],
@@ -55,8 +55,8 @@
     INITIATIVE_BLOCK: "Fast sell drive — skip",
     THE_CATCH: "Buyers absorbing!",
     THE_STALL: "Rally stalling!",
-    CALL_HEAVY_CALM: "Calm / Range-Friendly",
-    PUT_HEAVY_EXPAND: "Jumpy / Big-Move Risk",
+    CALL_HEAVY: "Call-Heavy Book (+)",
+    PUT_HEAVY: "Put-Heavy Book (−)",
     CONFLICT_DESIZE: "Mixed — Cut Size",
     MIXED_WAIT: "Mixed / Neutral",
     DEGRADED: "Options data paused",
@@ -323,7 +323,7 @@
             <ol style="margin:4px 0 0 18px;padding:0;line-height:1.6">
               <li><strong>Read the top Headline.</strong> If it says <strong>WAIT</strong>, stay hands-off.</li>
               <li><strong>1. Where?</strong> Only act at a marked level (never middle of range).</li>
-              <li><strong>2. Backdrop?</strong> Calm = range fades ok; Jumpy = bigger swings; Mixed = half size.</li>
+              <li><strong>2. Book?</strong> Call-heavy (+), put-heavy (−), or conflicting (sign is concentration mix only, not a calm/jumpy forecast).</li>
               <li><strong>3. Proof?</strong> Wait for a <em>closed</em> 5m bar confirming buyers/sellers acted.</li>
               <li><strong>4. Safe?</strong> Stop beyond the level/strike, ≤ ₹DD/5 budget, max 2 trades/day.</li>
             </ol>
@@ -359,10 +359,8 @@
     const mapCls = futBad ? "err" : g.map && g.map.startsWith("AT_") ? "ok" : "";
     const wxCls = optStale
       ? "warn"
-      : g.weather_label === "CALL_HEAVY_CALM"
-      ? "ok"
-      : g.weather_label === "PUT_HEAVY_EXPAND"
-      ? "err"
+      : (g.weather_label === "CALL_HEAVY" || g.weather_label === "PUT_HEAVY")
+      ? "info"
       : "warn";
     const trCls = g.trigger === "THE_CATCH" || g.trigger === "THE_STALL" ? "ok" : futBad ? "err" : "";
     const rkCls = g.mc_drift || g.exit === "LOUD_ROOM_EXIT" ? "err" : "ok";
@@ -971,7 +969,28 @@
       };
     }
     const rbtn = document.getElementById("wf-refresh-btn");
-    if (rbtn) rbtn.onclick = () => loadAll();
+    if (rbtn) {
+      rbtn.onclick = async () => {
+        rbtn.disabled = true;
+        try {
+          const rr = await fetch(`/api/workflow/refresh?symbol=${encodeURIComponent(st.symbol)}`, { method: "POST" });
+          const body = await rr.json().catch(() => null);
+          if (body && body.state) {
+            st.data = body.state;
+          }
+          if (!rr.ok) {
+            st.postErr = (body && body.error) || `Refresh failed (HTTP ${rr.status})`;
+          } else {
+            st.postErr = null;
+          }
+        } catch (err) {
+          st.postErr = `Refresh failed: ${err && err.message ? err.message : err}`;
+        } finally {
+          rbtn.disabled = false;
+        }
+        await loadAll();
+      };
+    }
     const sf = document.getElementById("wf-sev-filter");
     const cf = document.getElementById("wf-cat-filter");
     if (sf) sf.onchange = () => { st.sevFilter = sf.value; renderNotifications(); };

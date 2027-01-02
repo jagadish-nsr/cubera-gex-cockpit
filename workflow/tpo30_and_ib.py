@@ -144,7 +144,8 @@ def analyze_tpo_30m(
     """Compute 30-min TPO structure, tails (excl. 15:00-15:30), poor extremes & day type."""
     bp = max(0.5, float(bin_pts))
     ib15_h, ib15_l, ib60_h, ib60_l = compute_ib_levels(bars)
-    tpo_bars = bucket_to_30m_bars(bars)
+    # Exclude unfinished trailing 30m stubs (<6 closed 5m bars) from POC/VA/tails/day-type
+    tpo_bars = [b for b in bucket_to_30m_bars(bars) if b.is_closed]
     if not tpo_bars:
         return TPO30Summary(0, None, None, None, ib15_h, ib15_l, ib60_h, ib60_l, False, False)
 

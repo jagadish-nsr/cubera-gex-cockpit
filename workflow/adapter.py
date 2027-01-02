@@ -116,8 +116,34 @@ def _compute_signed_bs_greeks(
         today_d = now_tz.date()
         gex_scale = float(spot) * float(spot) * 0.01 * float(lot_size)
 
-        # A2: Compute per-expiry median IV so missing-IV rows are filled (never silently dropped,
-        # which can invert 0DTE book balance when one side has an IV hole).
+        # Match production gex/levels.py flagged-fit policy:
+        #   * If a parity fit exists and is flagged, drop that expiry (unless EVERY fit failed -> r=0.0).
+        all_fits_flagged = bool(pfits) and all(
+            bool(pf.get("flagged") if isinstance(pf, dict) else getattr(pf, "flagged", False))
+            for pf in pfits.values()
+        )
+
+        # Match production gex/levels.py missing-IV rule: back out IV from mid price when DataFrame has mid/T.
+        if hasattr(contracts, "columns") and {"iv", "mid", "strike", "type", "T"}.issubset(set(contracts.columns)):
+            try:
+                import pandas as pd
+                from gex.levels import _fill_missing_iv
+                df = contracts.copy()
+                df["r"] = 0.0 if all_fits_flagged else default_r
+                df["q"] = 0.0
+                for ek_raw, pf in pfits.items():
+                    pf_flagged = bool(pf.get("flagged") if isinstance(pf, dict) else getattr(pf, "flagged", False))
+                    pf_fwd = _safe_float(pf.get("forward") if isinstance(pf, dict) else getattr(pf, "forward", None))
+                    if not pf_flagged and pf_fwd is not None and pf_fwd > 0 and spot > 0:
+                        m = df["expiry"].astype(str).str[:10] == str(ek_raw)[:10]
+                        t_s = pd.to_numeric(df.loc[m, "T"], errors="coerce").clip(lower=1e-6)
+                        df.loc[m, "r"] = np.log(pf_fwd / float(spot)) / t_s
+                df = _fill_missing_iv(df, float(spot))
+                rows = df.to_dict("records")
+            except Exception as exc:
+                log.debug("_fill_missing_iv fallback skipped: %s", exc)
+
+        # Expiry-median fallback only when vendor/synthetic rows lack mid prices
         exp_ivs: Dict[str, List[float]] = {}
         for row in rows:
             iv_c = _norm_iv_decimal(_safe_float(row.get("iv") if row.get("iv") is not None else row.get("implied_volatility")))
@@ -151,7 +177,7 @@ def _compute_signed_bs_greeks(
             if not k or not iv:
                 continue
 
-            # Resolve fractional T to 15:30 IST expiry close (NO 60s post-close floor!)
+            # Prefer contract T frozen at fetched_at (matches gex/levels.py); compute from now_ist only if absent.
             t_years: Optional[float] = None
             is_0dte_row = False
             exp_date_obj = None
@@ -162,30 +188,34 @@ def _compute_signed_bs_greeks(
                     exp_date = datetime.fromisoformat(exp_key).date()
                     exp_date_obj = exp_date
                     is_0dte_row = (exp_date == today_d)
-                    close_dt = datetime(exp_date.year, exp_date.month, exp_date.day, 15, 30, tzinfo=IST)
-                    secs = (close_dt - now_tz).total_seconds()
-                    if secs <= 0:
-                        # Contract has expired -> zero gamma/charm/vanna (fail-soft, never blow up)
-                        continue
-                    t_years = secs / (365.25 * 86400.0)
-                    dte_d = secs / 86400.0
-                    min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
                 except Exception:
-                    t_years = None
-            if not t_years or t_years <= 0:
-                t_col = _safe_float(row.get("T"))
-                if t_col and t_col > 0:
-                    t_years = t_col
-                    dte_d = t_col * 365.25
-                    is_0dte_row = (dte_d <= 0.75)
-                    min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
-                else:
-                    continue
+                    exp_date_obj = None
 
-            # A1: Match production gex/levels.py carry EXACTLY:
-            # parity_fits is keyed by datetime.date (fallback to str), and carry r = ln(forward / spot) / T with q=0
-            # (NO clamping to [-0.25, 0.50] and NO slope fit.r!).
-            r_rate = default_r
+            t_col = _safe_float(row.get("T"))
+            if t_col is not None and t_col > 0:
+                if exp_date_obj is not None:
+                    close_dt = datetime(exp_date_obj.year, exp_date_obj.month, exp_date_obj.day, 15, 30, tzinfo=IST)
+                    if (close_dt - now_tz).total_seconds() <= 0:
+                        continue
+                t_years = t_col
+                dte_d = t_col * 365.25
+                if exp_date_obj is None:
+                    is_0dte_row = (dte_d <= 0.75)
+                min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
+            elif exp_date_obj is not None:
+                close_dt = datetime(exp_date_obj.year, exp_date_obj.month, exp_date_obj.day, 15, 30, tzinfo=IST)
+                secs = (close_dt - now_tz).total_seconds()
+                if secs <= 0:
+                    continue
+                t_years = secs / (365.25 * 86400.0)
+                dte_d = secs / 86400.0
+                min_dte_days = dte_d if min_dte_days is None else min(min_dte_days, dte_d)
+            if not t_years or t_years <= 0:
+                continue
+
+            # Match production gex/levels.py carry & flagged-fit rule:
+            # drop flagged expiry unless EVERY fit failed (then r=0.0, NEVER 0.068).
+            r_rate = 0.0 if all_fits_flagged else default_r
             pf = None
             if exp_date_obj is not None and exp_date_obj in pfits:
                 pf = pfits[exp_date_obj]
@@ -194,7 +224,11 @@ def _compute_signed_bs_greeks(
             if pf is not None:
                 pf_flagged = bool(pf.get("flagged") if isinstance(pf, dict) else getattr(pf, "flagged", False))
                 pf_fwd = _safe_float(pf.get("forward") if isinstance(pf, dict) else getattr(pf, "forward", None))
-                if not pf_flagged and pf_fwd is not None and pf_fwd > 0 and spot > 0:
+                if pf_flagged:
+                    if not all_fits_flagged:
+                        continue
+                    r_rate = 0.0
+                elif pf_fwd is not None and pf_fwd > 0 and spot > 0:
                     r_rate = _math.log(pf_fwd / float(spot)) / max(t_years, 1e-6)
 
             d = abs(k - spot)

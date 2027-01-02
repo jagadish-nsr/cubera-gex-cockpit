@@ -17,19 +17,19 @@
 - **UI (Paper/Ink Ledger Lattice aligned):**
   - Left-rail nav button `#tab-btn-workflow` (`Workflow`) immediately below `Desk`.
   - Registered in `desk_chrome.js` (`TITLES`, `EYE`, `⌘K` palette).
-  - `app/static/css/workflow.css?v=5` (loaded after `ledger.css?v=18`), `app/static/js/workflow.js?v=10` (loaded before `cockpit.js?v=7.43` for direct `/#workflow` boot), `desk_chrome.js?v=13`.
+  - `app/static/css/workflow.css?v=5` (loaded after `ledger.css?v=18`), `app/static/js/workflow.js?v=13` (loaded before `cockpit.js?v=7.43` for direct `/#workflow` boot), `desk_chrome.js?v=13`.
   - Plain-English `Simple` / `Pro` toggle (default `Simple`), 1-sentence "Right Now" headline, `?` tooltips, `Important Only` alert filter, searchable `? Quick Guide` drawer, embedded `Guide & Glossary` sub-tab, and standalone `/workflow/guide` (`app/static/workflow_guide.html`).
 - **Scripts & Tests:**
   - `scripts/eval_workflow_efficiency.py` — read-only evaluator (alert hygiene, net-of-cost bps vs mirror placebo, filter ablation, risk ledger).
   - `scripts/sync_workflow_data.py` — read-only SQLite backup/copy from prod/dev (`--include-orderflow` optional).
-  - `tests/test_workflow_engine.py` — 20 comprehensive tests covering detectors, migrations, holiday silence, stale debounce, sweep drift, flip guards, and outcomes.
+  - `tests/test_workflow_engine.py` — 23 comprehensive tests covering detectors, migrations, holiday silence, elapsed stale debounce, sweep drift, flip guards, WAL real-print LTP age, frozen `T`/carry parity, and outcomes.
 
 ### Key Fixes Landed During Sandbox Evaluation (`2026-12-21` → `2027-01-02`)
 - **P0/P1 & audit fixes:** split-brain bg thread fix, explicit `evidence["direction"]` on all signals, frozen-LTP guard, `POST_MARKET` `ret_eod` freeze, `classify_customer_archetype` kwargs fix, per-symbol warning throttle, `FP1`/`FP3` same-strike collision fallback, `0DTE` post-close `T=0`, multi-trade highest-severity exit verdict, UI race guards.
 - **Composite PK migration (`6376bb3`):** `workflow_flight_plans` migrated safely from `(plan_id)` → **`(plan_id, session_date)`** + `idx_wf_fp_sym_date` (automatic one-time rebuild on startup preserving existing rows).
 - **Room-to-target wall guard (`6376bb3` → `08b701a`):** `flip_momentum_down/up` now require `>= 1.0 × level_proximity_pts` room to Put/Call Wall (`15 / 35 / 45 pts`), block flip-level jumps (`> 2.0 × flip_hysteresis_pts`), and cap chase distance (`max(2.5 × flip_hysteresis_pts, 1.5 × level_proximity_pts)` = `25 / 62.5 / 75 pts`).
 - **Weekend/holiday silence (`08b701a`):** `is_trading_day()` early-returns before phase, feed-stale, and charm alerts.
-- **2-tick stale debounce (`08b701a`):** Safety halting (`FUT_STALE` / `HALTED`) is still **immediate on tick 1**; `CRITICAL futures_feed_stale` waits for 2 consecutive stale checks (or missing futures), cutting single-poll flap noise (`66/86` flaps on `2026-12-31` lasted `≤ 120s`).
+- **Elapsed-time stale debounce (`08b701a` → `3178c3d`):** Safety halting (`FUT_STALE` / `HALTED`) is still **immediate on tick 1**; `CRITICAL futures_feed_stale` waits for `90s` elapsed stale time (`futures_stale_since`, poll-rate independent) or missing futures.
 - **True 6-bar sweep hold + drift guard + FP target-zone expiry (`08b701a`):** Eliminates bar-1 double count (`6 × 5m = 30 min`), skips late `sweep_confirm_*` signals drifting `> 2.5 × level_proximity_pts`, and expires `VALIDATED` Flight Plans once price already reached target or extended `> 2.5 × level_proximity_pts`.
 
 ## 3. Baseline Evaluation Metrics (Through `2027-01-02`, Pre-Merge on `8655`)
@@ -70,7 +70,7 @@
    - Optional: copy sandbox `data/journal/workflow_engine.db` history (`32` signal outcomes + `2026-12-30..2027-01-01` Flight Plans) to `dev` while `dev` is stopped so the `n / 100` counter continues seamlessly instead of restarting at `0`.
 4. Smoke-check HTTP endpoints on `dev`:
    - `GET /` (`200`), `GET /workflow` (`307 → /#workflow`), `GET /workflow/guide` (`200`)
-   - `GET /static/css/workflow.css?v=5` (`200`), `GET /static/js/workflow.js?v=10` (`200`), `GET /static/js/desk_chrome.js?v=13` (`200`)
+   - `GET /static/css/workflow.css?v=5` (`200`), `GET /static/js/workflow.js?v=13` (`200`), `GET /static/js/desk_chrome.js?v=13` (`200`)
    - `GET /api/workflow/state?symbol=NIFTY` (`200`)
 5. Hard-refresh browser on `/#workflow` and spot-check both Dark (Ink) and Light (Paper) Ledger Lattice themes, `⌘K → Workflow`, `Simple`/`Pro` toggle, and `Guide & Glossary` sub-tab.
 

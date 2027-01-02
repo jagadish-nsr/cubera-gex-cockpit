@@ -182,12 +182,13 @@ def analyze_timeframe(
         wall_high = active_wall_high if active_wall_high is not None else max(c.high for c in window)
         wall_low = active_wall_low if active_wall_low is not None else min(c.low for c in window)
         span = wall_high - wall_low
-        px = current_price if (current_price is not None and math.isfinite(current_price)) else closed[-1].close
-        if span <= 0:
+        if current_price is None or not math.isfinite(current_price):
+            zone = "UNKNOWN"
+        elif span <= 0:
             zone = "MIDDLE_NO_TRADE"
-        elif px >= wall_high - edge_pct * span:
+        elif current_price >= wall_high - edge_pct * span:
             zone = "NEAR_TOP_WALL"
-        elif px <= wall_low + edge_pct * span:
+        elif current_price <= wall_low + edge_pct * span:
             zone = "NEAR_BOTTOM_WALL"
         else:
             zone = "MIDDLE_NO_TRADE"

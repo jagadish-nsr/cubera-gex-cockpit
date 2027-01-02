@@ -146,8 +146,9 @@ def last_trade_ltp_with_ts(instrument_key: str) -> tuple[float, int] | None:
     """Return ``(ltp, epoch_s)`` for the latest real trade LTP, or None.
 
     Checks ingest memory first; when empty (e.g. prod serve running with
-    ``COCKPIT_INGEST_EXTERNAL=1``), falls back to the SQLite WAL
-    ``orderbook_depth_slices`` table using the real trade timestamp when present.
+    ``COCKPIT_INGEST_EXTERNAL=1``), queries the most recent SQLite WAL
+    ``orderbook_depth_slices`` row with a **non-empty ``prints_json``** so carried-forward
+    depth ticks never masquerade as fresh trades.
     """
     with _MEM_LOCK:
         rec = _LAST_TRADE_LTP.get(instrument_key)
@@ -161,7 +162,10 @@ def last_trade_ltp_with_ts(instrument_key: str) -> tuple[float, int] | None:
                 """
                 SELECT ltp, ts_epoch, prints_json
                 FROM orderbook_depth_slices
-                WHERE instrument_key = ? AND ltp IS NOT NULL AND ltp > 0
+                WHERE instrument_key = ?
+                  AND prints_json IS NOT NULL
+                  AND prints_json != ''
+                  AND prints_json != '[]'
                 ORDER BY ts_epoch DESC, id DESC
                 LIMIT 1
                 """,
@@ -169,20 +173,24 @@ def last_trade_ltp_with_ts(instrument_key: str) -> tuple[float, int] | None:
             ).fetchone()
         if not row:
             return None
-        ltp_val = float(row["ltp"])
-        trade_ts = int(row["ts_epoch"] or 0)
-        pj = row["prints_json"]
-        if pj:
-            try:
-                prints = json.loads(pj)
-                if isinstance(prints, list) and prints:
-                    last_p = prints[-1]
-                    if isinstance(last_p, dict):
-                        p_ts = last_p.get("ts_epoch") or last_p.get("ts") or last_p.get("t")
-                        if p_ts is not None:
-                            trade_ts = int(float(p_ts))
-            except Exception:
-                pass
+        prints = json.loads(row["prints_json"])
+        if not isinstance(prints, list) or not prints:
+            return None
+        last_p = prints[-1]
+        if not isinstance(last_p, dict):
+            return None
+        px_raw = last_p.get("px") if last_p.get("px") is not None else (last_p.get("price") if last_p.get("price") is not None else row["ltp"])
+        p_ts = last_p.get("ts_epoch")
+        if p_ts is None:
+            p_ts = last_p.get("ts")
+        if p_ts is None:
+            p_ts = last_p.get("t")
+        if p_ts is None:
+            p_ts = row["ts_epoch"]
+        if px_raw is None or p_ts is None:
+            return None
+        ltp_val = float(px_raw)
+        trade_ts = int(float(p_ts))
         if ltp_val > 0 and trade_ts > 0:
             return (ltp_val, trade_ts)
     except Exception:

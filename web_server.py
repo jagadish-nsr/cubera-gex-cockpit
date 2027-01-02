@@ -13011,8 +13011,12 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True) and os.environ.get("COCKPIT_
             _wf_final_done_date = None
             _wf_last_warn: dict[str, float] = {}
             _wf_boot_checked = False
+            _wf_first_pass = True
             while True:
-                _wf_time.sleep(60)
+                if _wf_first_pass:
+                    _wf_first_pass = False
+                else:
+                    _wf_time.sleep(60)
                 try:
                     _now_ist = _wf_dt.now(_wf_ist)
                     _is_open = bool(config.is_spot_ingest_open())

@@ -1437,7 +1437,7 @@ def test_pr24_review_fixes_wal_ltp_window_lock_cooldown_holiday_failclosed(tmp_p
     # 1. Missing overnight gap DB/row returns None (never 0.0 flat open)
     assert wfa._read_overnight_gap_pct("SENSEX", "2099-01-01") is None
 
-    # 2. last_trade_ltp_with_ts() falls back to SQLite WAL when _LAST_TRADE_LTP memory is empty (prod serve split)
+    # 2. last_trade_ltp_with_ts() falls back to SQLite WAL using the LAST REAL PRINT (ignoring carried-LTP ticks!)
     wal_db = tmp_path / "ob_wal.db"
     with sqlite3.connect(str(wal_db)) as conn:
         conn.execute(
@@ -1461,11 +1461,19 @@ def test_pr24_review_fixes_wal_ltp_window_lock_cooldown_holiday_failclosed(tmp_p
             )
             """
         )
+        # Real print at 1798699995, followed by a carried-LTP depth tick 180s later with empty prints_json
         conn.execute(
             """
             INSERT INTO orderbook_depth_slices
             (instrument_key, symbol, session_date, ts_epoch, time_ist, ltp, bids_json, asks_json, prints_json)
             VALUES ('NIFTY-FUT', 'NIFTY', '2026-12-31', 1798700000, '10:00', 25345.5, '[]', '[]', '[{"ts_epoch": 1798699995, "px": 25345.5, "qty": 65}]')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO orderbook_depth_slices
+            (instrument_key, symbol, session_date, ts_epoch, time_ist, ltp, bids_json, asks_json, prints_json)
+            VALUES ('NIFTY-FUT', 'NIFTY', '2026-12-31', 1798700175, '10:03', 25345.5, '[]', '[]', '[]')
             """
         )
         conn.commit()
@@ -1681,3 +1689,49 @@ def test_pr24_addendum_a1_a7_and_followups(tmp_path: Path):
     res = notif_fn(symbol="NIFTY", severity=None, category=None, limit=50)
     phases_seen = {e["dedupe_key"] for e in res["events"]}
     assert "phase_OPEN_AND_IB" in phases_seen and "phase_ACTIVE_AUCTION" in phases_seen
+    # Verify newest-first sorting uses canonical "timestamp" key (not missing "ts")
+    assert res["events"][0]["dedupe_key"] == "phase_ACTIVE_AUCTION"
+
+    # Re-review checks:
+    # (a) Flagged parity fit drops that expiry (not 0.068 fallback); all flagged uses r=0.0
+    gk_flag = _compute_signed_bs_greeks(
+        [
+            {"strike": 25500.0, "type": "C", "oi": 1000, "iv": 15.0, "expiry": "2026-12-22"},
+            {"strike": 25500.0, "type": "C", "oi": 1000, "iv": 15.0, "expiry": "2026-12-29"},
+        ],
+        25500.0, 65, now_ist,
+        parity_fits={
+            exp_d: SimpleNamespace(forward=25550.0, flagged=True, r=0.0),
+            date(2026, 12, 29): SimpleNamespace(forward=25580.0, flagged=False, r=0.05),
+        },
+    )
+    assert gk_flag["gex_0dte"] is None and gk_flag["gex_ex_0dte"] is not None
+
+    # (b) SHORT stop breach triggers STOP_BREACHED_EXIT first
+    eng_sh = IntradayWorkflowEngine(store=WorkflowStore(db_path=tmp_path / "wf_short_stop.db"))
+    tr_s = ActiveTrade("T_S_STOP", IndexSymbol.NIFTY, "SHORT", 25500.0, 25520.0, lots=1)
+    eng_sh.register_trade(tr_s, "2026-12-31")
+    evs_sh = eng_sh.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 10, 35),
+        spot_price=25515.0, futures_price=25515.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(),
+        flow=FlowState(relative_volume=0.5),
+        latest_footprint=FootprintBar(
+            timestamp=datetime(2026, 12, 31, 10, 35), open=25505.0, high=25525.0, low=25502.0, close=25515.0,
+            total_volume=1000.0, bid_volume=600.0, ask_volume=400.0, bar_delta=-200.0, candle_poc=25510.0, is_closed=True,
+        ),
+    ))
+    assert any(e.dedupe_key == "stop_hit_T_S_STOP" for e in evs_sh)
+    assert not any(e.dedupe_key == "smoke_break_T_S_STOP" for e in evs_sh)
+
+    # (c) Unfinished 30m TPO stub does NOT enter analyze_tpo_30m()
+    from workflow.tpo30_and_ib import analyze_tpo_30m
+    only_stub = [_c("2026-12-31T09:15:00", 25400, 25420, 25395, 25410)]
+    assert analyze_tpo_30m(only_stub, bin_pts=5.0).period_count == 0
+
+    # (d) Staircase balance returns zone="UNKNOWN" when current_price=None (never falls back to last daily close)
+    from workflow.staircase import analyze_timeframe
+    bal_bars = [
+        _c(f"2026-12-{10 + i:02d}T15:30:00", 25000, 25100, 24900, 25000) for i in range(6)
+    ]
+    assert analyze_timeframe(bal_bars, current_price=None).zone == "UNKNOWN"

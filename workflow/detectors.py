@@ -289,9 +289,14 @@ class RegimeMonitor:
             )
         state.last_conflict_active = conflict_now
 
-        # 0DTE vs All-Expiries divergence (only when weekly/0DTE exists)
-        if (spec.has_weekly or opts.is_expiry_day) and opts.gex_0dte is not None and opts.net_gex != 0:
-            if (opts.gex_0dte * opts.net_gex < 0) and (abs(opts.gex_0dte) > 0.25 * abs(opts.net_gex)):
+        # 0DTE vs All-Expiries divergence — compare SAME-PASS totals (never mix two engines on expiry day!)
+        all_same_pass = (
+            (opts.gex_0dte + opts.all_minus_0dte_gex)
+            if (opts.gex_0dte is not None and opts.all_minus_0dte_gex is not None)
+            else None
+        )
+        if (spec.has_weekly or opts.is_expiry_day) and opts.gex_0dte is not None and all_same_pass is not None and all_same_pass != 0:
+            if (opts.gex_0dte * all_same_pass < 0) and (abs(opts.gex_0dte) > 0.25 * abs(all_same_pass)):
                 log.emit(
                     timestamp=ts,
                     symbol=snapshot.symbol,
@@ -300,7 +305,7 @@ class RegimeMonitor:
                     category=Category.REGIME,
                     title="0DTE vs All-Expiries Book Divergence",
                     message=(
-                        f"0DTE GEX ({opts.gex_0dte:,.0f}) opposes All-Expiries ({opts.net_gex:,.0f}). "
+                        f"0DTE GEX ({opts.gex_0dte:,.0f}) opposes same-pass All-Expiries ({all_same_pass:,.0f}). "
                         "Use All-Expiries as primary context; 0DTE concentration shifts faster late-day (hedging unmeasured)."
                     ),
                     dedupe_key="0dte_regime_div",
@@ -419,9 +424,9 @@ class FlightPlanEngine:
         if not state.flight_plans:
             prof = snapshot.profile
             opts = snapshot.options
-            cw_f = snapshot.spot_to_futures(opts.call_wall) if opts.call_wall else None
-            pw_f = snapshot.spot_to_futures(opts.put_wall) if opts.put_wall else None
-            fl_f = snapshot.spot_to_futures(opts.gamma_flip) if opts.gamma_flip else None
+            cw_f = None if opts.is_stale else (snapshot.spot_to_futures(opts.call_wall) if opts.call_wall else None)
+            pw_f = None if opts.is_stale else (snapshot.spot_to_futures(opts.put_wall) if opts.put_wall else None)
+            fl_f = None if opts.is_stale else (snapshot.spot_to_futures(opts.gamma_flip) if opts.gamma_flip else None)
             # Guard same-strike Call/Put Wall collapse (e.g. both on ATM strike)
             walls_collapsed = (
                 cw_f is not None
@@ -1028,7 +1033,7 @@ class OrderFlowAndWallEngine:
         self._check_breakout_filter(snapshot, state, fp, config, spec, phase, ts, log)
 
         # Zero-Gamma Flip Momentum Setup (vT3javtAde8) — both breakdown & upside reclaim/break
-        fl_fut = snapshot.spot_to_futures(snapshot.options.gamma_flip)
+        fl_fut = None if snapshot.options.is_stale else snapshot.spot_to_futures(snapshot.options.gamma_flip)
         prev_fl_fut = state.prev_gamma_flip
         if fl_fut is not None:
             state.prev_gamma_flip = fl_fut
@@ -1194,7 +1199,7 @@ class OrderFlowAndWallEngine:
                     phase=phase,
                     severity=Severity.SIGNAL,
                     category=Category.SETUP,
-                    title=f"VAL/Support Reaction ('The Catch') @ {lvl_name}",
+                    title=f"VAL / Key Level Reaction ('The Catch') @ {lvl_name}",
                     message=(
                         f"Closed 5m reclaim above {lvl_px:.1f} with {fp.stacked_buy_imbalances} stacked buy imb "
                         f"(bot_ratio={fp.bottom_ratio}). Conditional under short_call_short_put; OI lags. Human confirms."
@@ -1221,7 +1226,7 @@ class OrderFlowAndWallEngine:
                     phase=phase,
                     severity=Severity.SIGNAL,
                     category=Category.SETUP,
-                    title=f"VAH/Resistance Exhaustion ('The Stall') @ {lvl_name}",
+                    title=f"VAH / Key Level Exhaustion ('The Stall') @ {lvl_name}",
                     message=(
                         f"Closed 5m reject below {lvl_px:.1f} with {fp.stacked_sell_imbalances} stacked sell imb "
                         f"(top_ratio={fp.top_ratio}). Conditional under short_call_short_put; OI lags. Human confirms."
@@ -1358,7 +1363,7 @@ class OrderFlowAndWallEngine:
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.WARNING, category=Category.PITFALL,
                 title="UP Breakout Tagged (Call-Heavy × +Charm Context)",
-                message="Upside IB15 break coincides with positive model charm sign (NSE hedging unmeasured) — watch for fade.",
+                message="Upside IB15 break coincides with positive model charm sign (NSE hedging unmeasured; context tag only).",
                 dedupe_key="bo_blocked_charm_up", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )
@@ -1368,7 +1373,7 @@ class OrderFlowAndWallEngine:
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.WARNING, category=Category.PITFALL,
                 title="DOWN Breakout Tagged (Put-Heavy × −Charm Context)",
-                message="Downside IB15 break coincides with negative model charm sign (NSE hedging unmeasured) — watch for snap-back.",
+                message="Downside IB15 break coincides with negative model charm sign (NSE hedging unmeasured; context tag only).",
                 dedupe_key="bo_blocked_charm_dn", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )
@@ -1507,14 +1512,14 @@ class TradeExitMonitor:
                 trade.best_favorable_price = curr_ext
                 made_new_ext = True
 
-            # Symmetric Options Headwind Override (Charm OR +Vanna vol-crush squeeze against SHORT)
+            # Symmetric Options Headwind Override (skip when options context is stale/degraded!)
             opt_headwind = False
-            if opts.net_gex is not None and opts.net_gex < 0 and opts.charm_net is not None:
+            if (not opts.is_stale) and opts.net_gex is not None and opts.net_gex < 0 and opts.charm_net is not None:
                 if is_long and opts.charm_net > 0:
                     opt_headwind = True
                 elif (not is_long) and opts.charm_net < 0:
                     opt_headwind = True
-            if (not is_long) and opts.vanna_net is not None and opts.vanna_net > 0 and opts.iv_change_since_open <= -1.5:
+            if (not opts.is_stale) and (not is_long) and opts.vanna_net is not None and opts.vanna_net > 0 and opts.iv_change_since_open <= -1.5:
                 opt_headwind = True
 
             # Trap 1: Smoke Break (low volume, aligned delta -> HOLD)
