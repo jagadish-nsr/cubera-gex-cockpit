@@ -78,12 +78,14 @@ class SymbolSessionState:
     last_fp_ts: Optional[datetime] = None
     last_exit_fp_ts: Optional[datetime] = None
     prev_footprint: Optional[FootprintBar] = None
+    prev_gamma_flip: Optional[float] = None
     trades_triggered_today: int = 0
     flip_side: Optional[str] = None  # "ABOVE" | "BELOW"
     bridge_fill_bars: int = 0
     bridge_fill_zone: Optional[Tuple[float, float]] = None
     futures_was_stale: bool = False
     futures_stale_emitted: bool = False
+    futures_stale_streak: int = 0
     options_was_stale: bool = False
     last_conflict_active: bool = False
     last_emitted_day_type: Optional[str] = None
@@ -587,7 +589,20 @@ class FlightPlanEngine:
                     dedupe_key=f"fp_val_{p.plan_id}", cooldown_seconds=900,
                     flight_plan_ref=p.plan_id,
                 )
-            elif p.status == "VALIDATED" and trig_reason is not None:
+            elif p.status == "VALIDATED" and (
+                (is_bull and (fut_px > p.trigger_price + 2.5 * spec.level_proximity_pts or (p.target_price is not None and fut_px >= p.target_price)))
+                or ((not is_bull) and (fut_px < p.trigger_price - 2.5 * spec.level_proximity_pts or (p.target_price is not None and fut_px <= p.target_price)))
+            ):
+                p.status = "EXPIRED"
+                log.emit(
+                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                    severity=Severity.INFO, category=Category.SETUP,
+                    title=f"Flight Plan {p.plan_id} -> EXPIRED (Move Extended Past Target)",
+                    message=f"Futures {fut_px:.1f} already extended past trigger {p.trigger_price:.1f} / target {p.target_price} before confirmation.",
+                    dedupe_key=f"fp_ext_{p.plan_id}", cooldown_seconds=3600,
+                    flight_plan_ref=p.plan_id,
+                )
+            elif p.status == "VALIDATED" and trig_reason is not None and abs(fut_px - p.trigger_price) <= 2.5 * spec.level_proximity_pts:
                 p.status = "TRIGGERED"
                 log.emit(
                     timestamp=ts, symbol=snapshot.symbol, phase=phase,
@@ -1010,17 +1025,28 @@ class OrderFlowAndWallEngine:
 
         # Zero-Gamma Flip Momentum Setup (vT3javtAde8) — both breakdown & upside reclaim/break
         fl_fut = snapshot.spot_to_futures(snapshot.options.gamma_flip)
+        prev_fl_fut = state.prev_gamma_flip
+        if fl_fut is not None:
+            state.prev_gamma_flip = fl_fut
+        flip_jumped = (
+            prev_fl_fut is not None
+            and fl_fut is not None
+            and abs(fl_fut - prev_fl_fut) > 2.0 * spec.flip_hysteresis_pts
+        )
+        max_flip_chase = max(2.5 * spec.flip_hysteresis_pts, 1.5 * spec.level_proximity_pts)
         if (
             fl_fut is not None
+            and not flip_jumped
             and snapshot.options.net_gex is not None
             and prev_fp is not None
             and (fp.high - fp.low) > 1.2 * max(0.01, prev_fp.high - prev_fp.low)
+            and abs(fp.close - fl_fut) <= max_flip_chase
         ):
             if snapshot.options.net_gex < 0 and prev_fp.close >= fl_fut and fp.close < fl_fut:
                 pw_fut_ev = snapshot.spot_to_futures(snapshot.options.put_wall) if snapshot.options.put_wall else None
                 dist_pw = (fp.close - pw_fut_ev) if pw_fut_ev is not None else None
-                # Room-to-target guard: do NOT fire a short breakdown already at/below the Put Wall
-                if dist_pw is None or dist_pw >= 0.5 * spec.level_proximity_pts:
+                # Room-to-target guard: require at least 1.0x level_proximity_pts room to Put Wall
+                if dist_pw is None or dist_pw >= spec.level_proximity_pts:
                     log.emit(
                         timestamp=ts, symbol=snapshot.symbol, phase=phase,
                         severity=Severity.SIGNAL, category=Category.SETUP,
@@ -1039,8 +1065,8 @@ class OrderFlowAndWallEngine:
             elif prev_fp.close <= fl_fut and fp.close > fl_fut and fp.bar_delta > 0:
                 cw_fut_ev = snapshot.spot_to_futures(snapshot.options.call_wall) if snapshot.options.call_wall else None
                 dist_cw = (cw_fut_ev - fp.close) if cw_fut_ev is not None else None
-                # Symmetric room-to-target guard: do NOT fire a long breakout already at/above the Call Wall
-                if dist_cw is None or dist_cw >= 0.5 * spec.level_proximity_pts:
+                # Symmetric room-to-target guard: require at least 1.0x level_proximity_pts room to Call Wall
+                if dist_cw is None or dist_cw >= spec.level_proximity_pts:
                     log.emit(
                         timestamp=ts, symbol=snapshot.symbol, phase=phase,
                         severity=Severity.SIGNAL, category=Category.SETUP,
@@ -1228,20 +1254,10 @@ class OrderFlowAndWallEngine:
             sweep_lvls.append(("EQL", eq_px, "LOW"))
         for eq_px in (prof.equal_highs or []):
             sweep_lvls.append(("EQH", eq_px, "HIGH"))
-        # Start watch when bar pokes beyond key level & rejects back inside with absorption
-        pulled_nearby = any(e.status == "PULLED" and not e.low_confidence for e in snapshot.heatmap_events)
-        for nm, px, side in sweep_lvls:
-            if px is None:
-                continue
-            already = any(w.level_name == nm and not w.failed for w in state.sweep_watches)
-            if already or pulled_nearby:
-                continue
-            if side == "LOW" and fp.low < px < fp.close and fp.bar_delta > 0:
-                state.sweep_watches.append(SweepWatch(nm, float(px), "LOW", ts, reclaimed_bars=1))
-            elif side == "HIGH" and fp.high > px > fp.close and fp.bar_delta < 0:
-                state.sweep_watches.append(SweepWatch(nm, float(px), "HIGH", ts, reclaimed_bars=1))
-
+        # Age existing watches first so a newly created watch is NOT double-counted on bar 1
+        # (reclaimed_bars=1 on creation bar, confirming on bar 6 truly equals 6x5m = 30 min).
         active: List[SweepWatch] = []
+        max_sweep_drift = 2.5 * spec.level_proximity_pts
         for w in state.sweep_watches:
             held = (fp.close > w.level_price) if w.side == "LOW" else (fp.close < w.level_price)
             if not held:
@@ -1258,17 +1274,49 @@ class OrderFlowAndWallEngine:
             w.reclaimed_bars += 1
             if w.reclaimed_bars == config.sweep_reclaim_hold_bars:
                 sweep_dir = "LONG" if w.side == "LOW" else "SHORT"
-                log.emit(
-                    timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                    severity=Severity.SIGNAL, category=Category.SETUP,
-                    title=f"Liquidity Sweep 3/3 Confirmed @ {w.level_name}",
-                    message=f"Location + Non-pulled + Reclaim held {w.reclaimed_bars}×5m (30 min).",
-                    dedupe_key=f"sweep_confirm_{w.level_name}", cooldown_seconds=1800,
-                    evidence={"direction": sweep_dir, "entry_price": fp.close, "level": w.level_name, "sweep_side": w.side},
-                    kb_source="3Vxgq_wnH8E",
-                )
+                drift_pts = abs(fp.close - w.level_price)
+                if drift_pts > max_sweep_drift:
+                    log.emit(
+                        timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                        severity=Severity.INFO, category=Category.PITFALL,
+                        title=f"Sweep Hold Extended @ {w.level_name} (Skipped Late Signal)",
+                        message=f"Reclaim held {w.reclaimed_bars}×5m, but close {fp.close:.1f} drifted {drift_pts:.1f} pts from {w.level_price:.1f} (max {max_sweep_drift:.1f}).",
+                        dedupe_key=f"sweep_extended_{w.level_name}", cooldown_seconds=1800,
+                        evidence={"level": w.level_name, "drift_pts": round(drift_pts, 2), "max_drift_pts": max_sweep_drift},
+                        kb_source="3Vxgq_wnH8E",
+                    )
+                else:
+                    log.emit(
+                        timestamp=ts, symbol=snapshot.symbol, phase=phase,
+                        severity=Severity.SIGNAL, category=Category.SETUP,
+                        title=f"Liquidity Sweep 3/3 Confirmed @ {w.level_name}",
+                        message=f"Location + Non-pulled + Reclaim held {w.reclaimed_bars}×5m (30 min).",
+                        dedupe_key=f"sweep_confirm_{w.level_name}", cooldown_seconds=1800,
+                        evidence={
+                            "direction": sweep_dir,
+                            "entry_price": fp.close,
+                            "level": w.level_name,
+                            "level_price": w.level_price,
+                            "drift_pts": round(drift_pts, 2),
+                            "sweep_side": w.side,
+                        },
+                        kb_source="3Vxgq_wnH8E",
+                    )
             else:
                 active.append(w)
+
+        # Start new watch on bar 1 when bar pokes beyond key level & rejects back inside with absorption
+        pulled_nearby = any(e.status == "PULLED" and not e.low_confidence for e in snapshot.heatmap_events)
+        for nm, px, side in sweep_lvls:
+            if px is None:
+                continue
+            already = any(w.level_name == nm and not w.failed for w in active)
+            if already or pulled_nearby:
+                continue
+            if side == "LOW" and fp.low < px < fp.close and fp.bar_delta > 0:
+                active.append(SweepWatch(nm, float(px), "LOW", ts, reclaimed_bars=1))
+            elif side == "HIGH" and fp.high > px > fp.close and fp.bar_delta < 0:
+                active.append(SweepWatch(nm, float(px), "HIGH", ts, reclaimed_bars=1))
         state.sweep_watches = active
 
     def _check_breakout_filter(

@@ -193,6 +193,17 @@ class IntradayWorkflowEngine:
 
         self._latest_snapshots[snapshot.symbol] = snapshot
 
+        # Skip all phase/feed/signal alerts on exchange holidays and weekends
+        is_trading_today = True
+        try:
+            from data.holidays import is_trading_day
+            is_trading_today = bool(is_trading_day(ist_ts.date()))
+        except Exception:
+            is_trading_today = True
+        if not is_trading_today:
+            state.current_phase = phase
+            return self.log.list_since(start_seq, symbol=snapshot.symbol)
+
         if state.current_phase != phase:
             state.current_phase = phase
             self.log.emit(
@@ -207,15 +218,7 @@ class IntradayWorkflowEngine:
                 cooldown_seconds=3600,
             )
 
-        # Skip pre-market Flight Plan seeding on exchange holidays (e.g. Christmas 2026-12-25)
-        is_trading_today = True
-        try:
-            from data.holidays import is_trading_day
-            is_trading_today = bool(is_trading_day(ist_ts.date()))
-        except Exception:
-            is_trading_today = True
-
-        if is_trading_today and (phase in (SessionPhase.PRE_MARKET, SessionPhase.PRE_OPEN_AUCTION) or not state.pre_market_completed):
+        if phase in (SessionPhase.PRE_MARKET, SessionPhase.PRE_OPEN_AUCTION) or not state.pre_market_completed:
             self._flight_plans.run_pre_market(snapshot, state, self.config, spec, self.log, store=self.store)
 
         if phase == SessionPhase.PRE_OPEN_AUCTION and not state.pre_open_logged:
@@ -250,10 +253,13 @@ class IntradayWorkflowEngine:
             SessionPhase.ACTIVE_AUCTION,
             SessionPhase.AFTERNOON_CHARM_AND_CLOSE,
         ):
+            # Fail-safe gating is IMMEDIATE on tick 1; CRITICAL alert debounces 2 consecutive stale checks
+            # to suppress single-poll hiccups (66/86 flaps on 2026-12-31 lasted <=120s).
             state.last_gate1_state = "FUT_STALE"
             state.last_gate3_state = "HALTED"
-            # Edge-triggered: emit ONCE per outage (never spam every 60s!)
-            if not state.futures_was_stale:
+            state.futures_stale_streak += 1
+            should_alert = (not snapshot.has_valid_futures) or (state.futures_stale_streak >= 2)
+            if should_alert and not state.futures_was_stale:
                 state.futures_was_stale = True
                 ev_stale = self.log.emit(
                     timestamp=ist_ts,
@@ -264,32 +270,34 @@ class IntradayWorkflowEngine:
                     title="Futures Feed Missing/Stale — Order Flow & VWAP Halted",
                     message=(
                         f"has_futures={snapshot.has_valid_futures}, depth_age={snapshot.futures_depth_age_sec}, "
-                        f"ltp_age={snapshot.futures_feed_age_sec:.1f}s (limit {fut_limit:.1f}s / hard {ltp_hard_limit:.0f}s). "
-                        "Spot is NOT substituted."
+                        f"ltp_age={snapshot.futures_feed_age_sec:.1f}s (limit {fut_limit:.1f}s / hard {ltp_hard_limit:.0f}s, "
+                        f"streak={state.futures_stale_streak}). Spot is NOT substituted."
                     ),
                     dedupe_key="futures_feed_stale",
                     cooldown_seconds=300,
                     kb_source="jJDaP7A3dbg",
                 )
                 state.futures_stale_emitted = ev_stale is not None
-        elif futures_healthy and state.futures_was_stale:
-            state.futures_was_stale = False
-            was_emitted = state.futures_stale_emitted
-            state.futures_stale_emitted = False
+        elif futures_healthy:
+            state.futures_stale_streak = 0
             if state.last_gate3_state == "HALTED":
                 state.last_gate3_state = "WATCHING"
-            if was_emitted:
-                self.log.emit(
-                    timestamp=ist_ts,
-                    symbol=snapshot.symbol,
-                    phase=phase,
-                    severity=Severity.INFO,
-                    category=Category.HEALTH,
-                    title="Futures Feed Recovered — Order Flow & VWAP Resumed",
-                    message=f"Futures heartbeat age={eff_age:.1f}s (≤ {fut_limit:.1f}s).",
-                    dedupe_key="futures_feed_recovered",
-                    cooldown_seconds=0,
-                )
+            if state.futures_was_stale:
+                state.futures_was_stale = False
+                was_emitted = state.futures_stale_emitted
+                state.futures_stale_emitted = False
+                if was_emitted:
+                    self.log.emit(
+                        timestamp=ist_ts,
+                        symbol=snapshot.symbol,
+                        phase=phase,
+                        severity=Severity.INFO,
+                        category=Category.HEALTH,
+                        title="Futures Feed Recovered — Order Flow & VWAP Resumed",
+                        message=f"Futures heartbeat age={eff_age:.1f}s (≤ {fut_limit:.1f}s).",
+                        dedupe_key="futures_feed_recovered",
+                        cooldown_seconds=0,
+                    )
 
         if futures_healthy and phase in (
             SessionPhase.OPEN_AND_IB,

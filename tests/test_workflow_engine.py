@@ -460,18 +460,27 @@ def test_day1_p0_hygiene_fixes_and_outcomes(tmp_path: Path):
 
     s_stale_2 = MarketSnapshot(
         symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 1),
-        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=90.0,  # STALE (>60s)
+        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=90.0,  # STALE (>60s), tick 1
         options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
     )
-    ev_out = eng.process_snapshot(s_stale_2)
-    assert sum(1 for e in ev_out if e.dedupe_key == "futures_feed_stale") == 1
-    # Still stale next minute -> NO duplicate alert!
+    ev_out_1 = eng.process_snapshot(s_stale_2)
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in ev_out_1)
+    assert eng.get_state(IndexSymbol.SENSEX).last_gate3_state == "HALTED"
+    # Still stale tick 2 -> emits CRITICAL ONCE!
     s_stale_3 = MarketSnapshot(
         symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 2),
         spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=150.0,
         options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
     )
-    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng.process_snapshot(s_stale_3))
+    ev_out = eng.process_snapshot(s_stale_3)
+    assert sum(1 for e in ev_out if e.dedupe_key == "futures_feed_stale") == 1
+    # Still stale tick 3 -> NO duplicate alert!
+    s_stale_4 = MarketSnapshot(
+        symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 2, 30),
+        spot_price=83500.0, futures_price=83600.0, futures_feed_age_sec=180.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    )
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng.process_snapshot(s_stale_4))
     # Recovery emits INFO once
     ev_rec = eng.process_snapshot(s_stale_1.__class__(
         symbol=IndexSymbol.SENSEX, timestamp=datetime(2026, 12, 22, 10, 3),
@@ -540,7 +549,21 @@ def test_review2_signal_directions_ltp_guard_eod_outcomes_and_dd_zone(tmp_path: 
         profile=ProfileLevels(),
         flow=FlowState(),
     )
-    ev_frozen = eng.process_snapshot(snap_frozen)
+    ev_frozen_1 = eng.process_snapshot(snap_frozen)
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in ev_frozen_1)
+    assert eng.get_state(IndexSymbol.NIFTY).last_gate3_state == "HALTED"
+    snap_frozen_2 = MarketSnapshot(
+        symbol=IndexSymbol.NIFTY,
+        timestamp=datetime(2026, 12, 22, 10, 10, 30),
+        spot_price=24500.0,
+        futures_price=24510.0,
+        futures_feed_age_sec=150.0,
+        futures_depth_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0),
+        profile=ProfileLevels(),
+        flow=FlowState(),
+    )
+    ev_frozen = eng.process_snapshot(snap_frozen_2)
     assert any(e.dedupe_key == "futures_feed_stale" for e in ev_frozen)
     assert eng.get_state(IndexSymbol.NIFTY).last_gate3_state == "HALTED"
 
@@ -837,11 +860,14 @@ def test_stage5a_0dte_gex_offhours_options_stale_recovered_pair_and_open_drive(t
             spot_price=83000.0, futures_price=83100.0, futures_feed_age_sec=age,
             options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
         )
-    assert any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(0, 90.0)))
-    assert any(e.dedupe_key == "futures_feed_recovered" for e in eng_f.process_snapshot(_fsnap(1, 2.0)))
-    # Second outage 2 min later is within 300s stale cooldown -> neither stale nor orphan recovered fires!
-    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(2, 95.0)))
-    assert not any(e.dedupe_key == "futures_feed_recovered" for e in eng_f.process_snapshot(_fsnap(3, 2.0)))
+    # First stale tick halts immediately without alerting; second consecutive stale tick emits CRITICAL
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(0, 90.0)))
+    assert any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(1, 150.0)))
+    assert any(e.dedupe_key == "futures_feed_recovered" for e in eng_f.process_snapshot(_fsnap(2, 2.0)))
+    # Second outage 1 min later is within 300s stale cooldown -> neither stale nor orphan recovered fires!
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(3, 95.0)))
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in eng_f.process_snapshot(_fsnap(4, 155.0)))
+    assert not any(e.dedupe_key == "futures_feed_recovered" for e in eng_f.process_snapshot(_fsnap(5, 2.0)))
 
     # 4. IB15 wide fuel distinguishes OPEN_DRIVE_DOWN when open is near IB15 high with negative CVD
     eng_od = IntradayWorkflowEngine(store=store)
@@ -1290,3 +1316,108 @@ def test_flight_plan_composite_pk_migration_and_flip_wall_room_guard(tmp_path: P
         ),
     ))
     assert not any(e.dedupe_key == "flip_momentum_up" for e in ev_u_blk)
+
+
+def test_jan02_eval_fixes_weekend_silence_sweep_drift_fp_expiry_and_flip_chase(tmp_path: Path):
+    from datetime import date
+    from workflow.models import FlightPlan
+
+    store = WorkflowStore(db_path=tmp_path / "wf_jan02.db")
+
+    # 1. Weekend (Saturday 2027-01-02) emits ZERO workflow alerts across all phases
+    eng_wk = IntradayWorkflowEngine(store=store)
+    for hh, mm in ((9, 5), (9, 30), (11, 0), (14, 15)):
+        ev_wk = eng_wk.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY,
+            timestamp=datetime(2027, 1, 2, hh, mm),
+            spot_price=25350.0, futures_price=None, futures_feed_age_sec=999.0,
+            options=OptionsContext(net_gex=None, atm_iv=None),
+            profile=ProfileLevels(), flow=FlowState(),
+        ))
+        assert ev_wk == []
+
+    # 2. Single-tick transient stale hiccup halts immediately then clears silently without CRITICAL/recovered pair
+    eng_st = IntradayWorkflowEngine(store=store)
+    ev_s1 = eng_st.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 31, 9, 41),
+        spot_price=62800.0, futures_price=62850.0,
+        futures_feed_age_sec=12.0, futures_depth_age_sec=26.0,  # >20s limit, single tick
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert not any(e.dedupe_key == "futures_feed_stale" for e in ev_s1)
+    assert eng_st.get_state(IndexSymbol.BANKNIFTY).last_gate3_state == "HALTED"
+    ev_s2 = eng_st.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 31, 9, 42),
+        spot_price=62800.0, futures_price=62855.0,
+        futures_feed_age_sec=1.0, futures_depth_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert not any(e.dedupe_key == "futures_feed_recovered" for e in ev_s2)
+    assert eng_st.get_state(IndexSymbol.BANKNIFTY).last_gate3_state == "WATCHING"
+
+    # 3. Sweep hold takes truly 6 closed bars (no bar-1 double count) AND skips overextended confirmation
+    eng_sw = IntradayWorkflowEngine(store=store)
+    st_sw = eng_sw.get_state(IndexSymbol.NIFTY)
+    st_sw.session_date = date(2026, 12, 31)
+    st_sw.pre_market_completed = True
+    st_sw.flight_plans = [
+        FlightPlan("NIFTY-FP3", "BEARISH", "PD VAH", 25400.0, "Sweep", 25337.5, "Above 25437.5", status="VALIDATED"),
+    ]
+    sw_events = []
+    for i in range(6):
+        ts_b = datetime(2026, 12, 31, 13, 5 + 5 * i)
+        if i == 0:
+            fp_b = FootprintBar(
+                timestamp=ts_b, open=25395.0, high=25408.0, low=25388.0, close=25392.0,
+                total_volume=3000.0, bid_volume=2000.0, ask_volume=1000.0, bar_delta=-1000.0,
+                candle_poc=25396.0, is_closed=True,
+            )
+            px = 25392.0
+        else:
+            # Drifts down to 25303.5 (96.5 pts below PD_VAH 25400, already past target 25337.5!)
+            px = 25390.0 if i < 5 else 25303.5
+            fp_b = FootprintBar(
+                timestamp=ts_b, open=px + 2.0, high=px + 5.0, low=px - 2.0, close=px,
+                total_volume=2000.0, bid_volume=1200.0, ask_volume=800.0, bar_delta=-400.0,
+                candle_poc=px, is_closed=True,
+            )
+        ev_i = eng_sw.process_snapshot(MarketSnapshot(
+            symbol=IndexSymbol.NIFTY, timestamp=ts_b, spot_price=px, futures_price=px,
+            futures_feed_age_sec=1.0,
+            options=OptionsContext(net_gex=1e9, atm_iv=13.0),
+            profile=ProfileLevels(pd_vah=25400.0, pd_val=25315.0),
+            flow=FlowState(relative_volume=1.2), latest_footprint=fp_b,
+        ))
+        sw_events.extend(ev_i)
+        if i < 5:
+            assert not any(e.dedupe_key == "sweep_confirm_PD_VAH" for e in ev_i)
+    assert not any(e.dedupe_key == "sweep_confirm_PD_VAH" for e in sw_events)
+    assert any(e.dedupe_key == "sweep_extended_PD_VAH" for e in sw_events)
+    assert not any(e.dedupe_key == "fp_trg_NIFTY-FP3" for e in sw_events)
+    assert st_sw.flight_plans[0].status == "EXPIRED"
+
+    # 4. flip_momentum_down blocks overextended flush (>75 pts below Flip on SENSEX) & flip jumps
+    eng_fl = IntradayWorkflowEngine(store=store)
+    ts0 = datetime(2026, 12, 31, 9, 35)
+    eng_fl.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.SENSEX, timestamp=ts0, spot_price=81700.0, futures_price=81700.0,
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, gamma_flip=81690.0, put_wall=81400.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.3),
+        latest_footprint=FootprintBar(
+            timestamp=ts0, open=81695.0, high=81710.0, low=81690.0, close=81700.0,
+            total_volume=3000.0, bid_volume=1500.0, ask_volume=1500.0, bar_delta=0.0, candle_poc=81700.0, is_closed=True,
+        ),
+    ))
+    ts1 = datetime(2026, 12, 31, 9, 40)
+    ev_chase = eng_fl.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.SENSEX, timestamp=ts1, spot_price=81580.0, futures_price=81580.0,  # -110 pts below flip!
+        futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, gamma_flip=81690.0, put_wall=81400.0, atm_iv=14.0),
+        profile=ProfileLevels(), flow=FlowState(relative_volume=1.5),
+        latest_footprint=FootprintBar(
+            timestamp=ts1, open=81700.0, high=81705.0, low=81575.0, close=81580.0,
+            total_volume=6000.0, bid_volume=4500.0, ask_volume=1500.0, bar_delta=-3000.0, candle_poc=81610.0, is_closed=True,
+        ),
+    ))
+    assert not any(e.dedupe_key == "flip_momentum_down" for e in ev_chase)
