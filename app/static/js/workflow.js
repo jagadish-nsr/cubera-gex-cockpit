@@ -32,8 +32,8 @@
     ["Vanna × IV", "Reaction to Volatility Change", "+Vanna + falling IV can squeeze shorts; −Vanna + rising IV = snap-back watch."],
     ["Rule of 16 / 1 IV Unit", "Expected Day Move / Noise Step", "Spot × IV% ÷ 16 = expected daily range; ÷ 9 = 1 normal noise step for stops."],
     ["25d Skew / Front vs Back IV", "Fear Balance & Near vs Next IV", "Positive skew = puts cost more than calls. Front > Back = stressed market."],
-    ["The Catch / The Stall", "Buyers Absorbing / Rally Stalling", "Completed 5m confirmation at a marked support (Catch) or resistance (Stall)."],
-    ["Candle POC Drop Trap", "Trapped Buyers at Resistance", "Price closes back below prior bar's busiest price near a top level."],
+    ["The Catch / The Stall", "Buyers Absorbing / Rally Stalling", "Completed 5m confirmation at a marked VAL / Put Wall (Catch) or VAH / Call Wall (Stall). Walls are concentration, not floors or ceilings."],
+    ["Candle POC Drop Trap", "Trapped Buyers at a Named Level", "Price closes back below prior bar's busiest price near a top concentration level."],
     ["CVD / OI + CVD", "Who's Pushing + New Money?", "OI↑+CVD↑ New Longs; OI↑+CVD↓ New Shorts; OI↓+CVD↑ Short Covering (fade risk)."],
     ["Iceberg / Pulled Wall", "Hidden Reload / Vanished Order", "Amber 5L_MBP or THIN depth means lower confidence — treat as hint only."],
     ["Liquidity Sweep (3/3)", "Confirmed Fake-Out", "Poke past key level + not pulled + held back inside for 30 min (6×5m bars)."],
@@ -288,7 +288,7 @@
     } else if (g.trigger === "THE_CATCH" || g.trigger === "THE_STALL") {
       cls = "go";
       tag = "SETUP READY TO CHECK";
-      msg = `${g.trigger === "THE_CATCH" ? "Buyers absorbed selling at support" : "Rally stalled at resistance"} (${esc(plain(WF_PLAIN_GATE, g.map))}). Backdrop: <strong>${esc(plain(WF_PLAIN_GATE, g.weather_label))}</strong>. Check stop beyond strike & room to target — you confirm. Trades used: <strong>${trades}</strong>.`;
+      msg = `${g.trigger === "THE_CATCH" ? "Buyers absorbed selling at the marked level" : "Rally stalled at the marked level"} (${esc(plain(WF_PLAIN_GATE, g.map))}). Backdrop: <strong>${esc(plain(WF_PLAIN_GATE, g.weather_label))}</strong>. Check stop beyond strike & room to target — you confirm. Trades used: <strong>${trades}</strong>.`;
     } else if (g.map && g.map.startsWith("AT_")) {
       cls = "warn";
       tag = "WATCH CLOSELY";
@@ -369,14 +369,14 @@
     return `
       <div class="wf-gates">
         <div class="wf-gate-card">
-          <div class="wf-gate-head"><span>1. ${isSimple ? "Where? (Location)" : "Gate 1 · MAP (Location)"}${tip("Price must reach a marked support/resistance level before looking for entries.")}</span><span class="wf-badge ${mapCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.map) : (g.map || "WAIT"))}</span></div>
+          <div class="wf-gate-head"><span>1. ${isSimple ? "Where? (Location)" : "Gate 1 · MAP (Location)"}${tip("Price must reach a named concentration or value-area level before looking for entries. Walls are not floors or ceilings.")}</span><span class="wf-badge ${mapCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.map) : (g.map || "WAIT"))}</span></div>
           <div class="wf-gate-val">${futBad ? "Futures Paused" : d.profile && d.profile.day_type ? esc(isSimple ? plain(WF_PLAIN_DAY, d.profile.day_type) : d.profile.day_type) : "Checking Levels"}</div>
           <div class="wf-gate-sub">${futBad ? "Spot is NOT used as a fake substitute." : isSimple ? "Options levels auto-adjusted to Futures price." : "Basis-translated Spot walls + PD Value Area."}</div>
         </div>
         <div class="wf-gate-card">
-          <div class="wf-gate-head"><span>2. ${isSimple ? "Backdrop (Options)" : "Gate 2 · WEATHER (Book)"}${tip("Options call−put balance (short_call_short_put). Hedging is unmeasured and OI lags.")}</span><span class="wf-badge ${wxCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.weather_label) : (g.weather_label || "DEGRADED"))}</span></div>
+          <div class="wf-gate-head"><span>2. ${isSimple ? "Backdrop (Options)" : "Gate 2 · BOOK (Balance)"}${tip("Options call−put balance (short_call_short_put). Hedging is unmeasured and OI lags.")}</span><span class="wf-badge ${wxCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.weather_label) : (g.weather_label || "DEGRADED"))}</span></div>
           <div class="wf-gate-val wf-mono">${isSimple ? (d.options && d.options.expected_daily_move ? `Day Move ±${fmt(d.options.expected_daily_move, 0)}` : `Score ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}`) : `Score: ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}`}</div>
-          <div class="wf-gate-sub">${d.options && d.options.options_window ? `Window: <strong>${esc(d.options.options_window)}</strong> · ` : ""}${d.options && d.options.expected_daily_move ? (isSimple ? `Noise step ~${fmt(d.options.iv_unit, 0)} pts · map only` : `ExpMove ±${fmt(d.options.expected_daily_move, 1)} · 1 IV Unit ${fmt(d.options.iv_unit, 1)}`) : "short_call_short_put · hedging unmeasured"}</div>
+          <div class="wf-gate-sub">${d.options && d.options.options_window ? `Window: <strong>${esc(d.options.options_window)}</strong> · ` : ""}${d.options && d.options.oi_timestamp ? `OI stamp <strong>${esc(d.options.oi_timestamp)}</strong> · ` : ""}${d.options && d.options.expected_daily_move ? (isSimple ? `Noise step ~${fmt(d.options.iv_unit, 0)} pts · map only` : `ExpMove ±${fmt(d.options.expected_daily_move, 1)} · 1 IV Unit ${fmt(d.options.iv_unit, 1)}`) : "short_call_short_put · hedging unmeasured"}</div>
         </div>
         <div class="wf-gate-card">
           <div class="wf-gate-head"><span>3. ${isSimple ? "Proof (5m Flow)" : "Gate 3 · TRIGGER (Flow)"}${tip("Wait for a COMPLETED 5-minute Futures bar confirming buyers or sellers acted.")}</span><span class="wf-badge ${trCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.trigger) : (g.trigger || "WAIT"))}</span></div>

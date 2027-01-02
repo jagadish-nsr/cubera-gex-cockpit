@@ -1,8 +1,8 @@
 """All automated workflow detectors under strict 4-Gate Hierarchy & CLAUDE.md honesty rules.
 
 Sign convention: ``short_call_short_put`` (call magnitude minus put magnitude).
-  * POSITIVE = call-heavy book (calm-range tendency in sample; NOT a fade guarantee).
-  * NEGATIVE = put-heavy book (expansion-risk tendency in sample; NOT a direction call).
+  * POSITIVE = call-heavy book. NEGATIVE = put-heavy book. Sign is concentration mix only.
+  * Absolute GEX rank is the volatility context. Sign is not a direction or fade call.
   * NSE hedging is unmeasured and OI lags. Never claim unconditional dealer defense.
 """
 
@@ -1357,7 +1357,8 @@ class OrderFlowAndWallEngine:
         # Fail-closed when options weather is DEGRADED (do not silently bypass charm context)
         if state.charm_quadrant == "DEGRADED":
             return
-        # Model charm sign context tag (NSE hedging is unmeasured — not guaranteed drift):
+        # Model charm sign is a context tag only. NSE hedging is unmeasured, so it
+        # must not block the IB15 3-check watch.
         if broke_up and "Call-Heavy × Charm Positive" in state.charm_quadrant:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
@@ -1367,7 +1368,6 @@ class OrderFlowAndWallEngine:
                 dedupe_key="bo_blocked_charm_up", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )
-            return
         if broke_dn and "Put-Heavy × Charm Negative" in state.charm_quadrant:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
@@ -1377,7 +1377,6 @@ class OrderFlowAndWallEngine:
                 dedupe_key="bo_blocked_charm_dn", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )
-            return
         if fl.relative_volume >= 1.2:
             dir_s = "UP" if broke_up else "DOWN"
             log.emit(

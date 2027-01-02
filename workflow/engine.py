@@ -441,11 +441,11 @@ class IntradayWorkflowEngine:
             return
         pos_syms = [
             s.value for s, snap in self._latest_snapshots.items()
-            if snap.options.net_gex is not None and snap.options.net_gex > 0
+            if (not snap.options.is_stale) and snap.options.net_gex is not None and snap.options.net_gex > 0
         ]
         neg_syms = [
             s.value for s, snap in self._latest_snapshots.items()
-            if snap.options.net_gex is not None and snap.options.net_gex < 0
+            if (not snap.options.is_stale) and snap.options.net_gex is not None and snap.options.net_gex < 0
         ]
         if pos_syms and neg_syms:
             self.log.emit(

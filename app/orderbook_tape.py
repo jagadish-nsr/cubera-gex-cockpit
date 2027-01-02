@@ -350,8 +350,8 @@ def record_trade_print(
     ts = int(time.time() if epoch is None else epoch)
     with _MEM_LOCK:
         _LAST_TRADE_LTP[instrument_key] = (round(float(ltp), 2), ts)
-    if qty < lot:
-        return
+    # Persist every real print so serve-mode LTP age matches ingest memory.
+    # Wall / iceberg readers still apply their own lot-size floors.
     aggr = classify_aggressor(float(ltp), bid, ask) or "mid"
     ev = {
         "px": round(float(ltp), 2),

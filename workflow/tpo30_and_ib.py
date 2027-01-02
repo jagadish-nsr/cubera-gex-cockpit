@@ -55,11 +55,17 @@ def _is_final_period_ist(ts: datetime) -> bool:
     return (ist.hour, ist.minute) >= (14, 45)
 
 
+def _expected_closed_5m_bars(pidx: int) -> int:
+    """Closed 5m bars in a TPO bracket. Period 12 is the 15-minute cash close (15:15-15:30)."""
+    return 3 if int(pidx) >= 12 else 6
+
+
 def bucket_to_30m_bars(bars: Sequence[Candle]) -> List[Candle]:
     """Aggregate closed intraday Futures bars into chronological 30-min TPO brackets (09:15-15:30).
 
-    A trailing bracket with no subsequent bracket and fewer than 6 closed 5m bars is marked
-    ``is_closed=False`` so developing stubs aren't treated as completed 30m periods.
+    A trailing bracket is unfinished until it has its full closed 5m count
+    (6 bars for 30-minute periods, 3 bars for the 15:15-15:30 cash-close bracket).
+    A later bracket starting also closes the previous period.
     """
     buckets: dict[int, List[Candle]] = {}
     for b in bars:
@@ -76,7 +82,7 @@ def bucket_to_30m_bars(bars: Sequence[Candle]) -> List[Candle]:
     max_pidx = max(buckets)
     for pidx in sorted(buckets):
         grp = sorted(buckets[pidx], key=lambda c: c.timestamp)
-        is_complete = (pidx < max_pidx) or (len(grp) >= 6)
+        is_complete = (pidx < max_pidx) or (len(grp) >= _expected_closed_5m_bars(pidx))
         out.append(
             Candle(
                 timestamp=grp[0].timestamp,  # Stamp with bracket START
@@ -144,7 +150,8 @@ def analyze_tpo_30m(
     """Compute 30-min TPO structure, tails (excl. 15:00-15:30), poor extremes & day type."""
     bp = max(0.5, float(bin_pts))
     ib15_h, ib15_l, ib60_h, ib60_l = compute_ib_levels(bars)
-    # Exclude unfinished trailing 30m stubs (<6 closed 5m bars) from POC/VA/tails/day-type
+    # Exclude unfinished trailing stubs from POC/VA/tails/day-type.
+    # The 15:15-15:30 cash-close bracket completes at 3 closed 5m bars.
     tpo_bars = [b for b in bucket_to_30m_bars(bars) if b.is_closed]
     if not tpo_bars:
         return TPO30Summary(0, None, None, None, ib15_h, ib15_l, ib60_h, ib60_l, False, False)

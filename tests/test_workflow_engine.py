@@ -758,6 +758,7 @@ def test_review2_signal_directions_ltp_guard_eod_outcomes_and_dd_zone(tmp_path: 
         recent_5m_bars=[prev_dn, _c("2026-12-22T09:45:00", 24490, 24492, 24450, 24460)],
     ))
     assert any(e.dedupe_key == "bo_blocked_charm_dn" for e in ev_dn_blk)
+    assert any(e.dedupe_key == "ib15_bo_DOWN" for e in ev_dn_blk)
 
     # Call-Heavy + Charm Suppress (net_gex > 0, charm_net > 0) blocks UP breaks
     eng_call_up = IntradayWorkflowEngine(store=WorkflowStore(db_path=tmp_path / "wf_call_up.db"))
@@ -771,6 +772,7 @@ def test_review2_signal_directions_ltp_guard_eod_outcomes_and_dd_zone(tmp_path: 
         recent_5m_bars=[prev_up, _c("2026-12-22T09:45:00", 24590, 24630, 24588, 24620)],
     ))
     assert any(e.dedupe_key == "bo_blocked_charm_up" for e in ev_up_blk)
+    assert any(e.dedupe_key == "ib15_bo_UP" for e in ev_up_blk)
 
     # 6. dd_bridge_fill resets when jumping between zones or leaving DOUBLE_DISTRIBUTION
     eng_dd = IntradayWorkflowEngine(store=store_out)
@@ -822,7 +824,7 @@ def test_stage5a_0dte_gex_offhours_options_stale_recovered_pair_and_open_drive(t
     assert gk["gex_0dte"] is not None
     # Hand-verify exact gex.core scaling with 365.25 day count (matching gex.levels)
     t_yrs = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - now_ist).total_seconds() / (365.25 * 86400.0)
-    g = float(bs_gamma(spot, 25500.0, t_yrs, 0.15, r=0.068, q=0.0))
+    g = float(bs_gamma(spot, 25500.0, t_yrs, 0.15, r=0.0, q=0.0))
     expected_0dte = round((2000 - 1000) * g * (spot * spot * 0.01 * lot), 2)
     assert abs(gk["gex_0dte"] - expected_0dte) < 0.1
     assert gk["gex_0dte"] > 0  # call-heavy
@@ -1735,3 +1737,125 @@ def test_pr24_addendum_a1_a7_and_followups(tmp_path: Path):
         _c(f"2026-12-{10 + i:02d}T15:30:00", 25000, 25100, 24900, 25000) for i in range(6)
     ]
     assert analyze_timeframe(bal_bars, current_price=None).zone == "UNKNOWN"
+
+
+def test_pr24_remaining_cash_close_tpo_0dte_wal_and_stale_div(tmp_path: Path, monkeypatch):
+    import math
+    from datetime import date, timedelta, timezone
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pandas as pd
+
+    import app.orderbook_tape as obt
+    from gex.bs import bs_gamma
+    from workflow.adapter import _compute_signed_bs_greeks
+    from workflow.tpo30_and_ib import analyze_tpo_30m, bucket_to_30m_bars
+
+    # Cash-close bracket 15:15-15:30 completes at 3 closed 5m bars, including a late high.
+    day_bars = []
+    t0 = datetime(2026, 12, 18, 9, 15)
+    px = 24500.0
+    while t0 <= datetime(2026, 12, 18, 15, 25):
+        hi = 24680.0 if (t0.hour, t0.minute) >= (15, 15) else px + 20.0
+        day_bars.append(_c(t0.isoformat(), px, hi, px - 10.0, px + 5.0))
+        t0 = t0 + timedelta(minutes=5)
+    b30 = bucket_to_30m_bars(day_bars)
+    assert b30[-1].timestamp.hour == 15 and b30[-1].timestamp.minute == 15
+    assert b30[-1].is_closed is True
+    assert b30[-1].high == 24680.0
+    summ = analyze_tpo_30m(day_bars, bin_pts=5.0, expected_daily_move=120.0)
+    assert summ.period_count == 13
+    developing_close = day_bars[:-1]  # last closed bar is 15:20; cash-close still developing
+    assert bucket_to_30m_bars(developing_close)[-1].is_closed is False
+    assert analyze_tpo_30m(developing_close, bin_pts=5.0).period_count == 12
+
+    # Empty parity fits use production r=0, never 0.068.
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime(2026, 12, 22, 11, 0, tzinfo=ist)
+    t_yrs = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - now_ist).total_seconds() / (365.25 * 86400.0)
+    rows = [
+        {"strike": 25500.0, "type": "C", "oi": 1000, "iv": 0.15, "expiry": "2026-12-22"},
+        {"strike": 25500.0, "type": "P", "oi": 2000, "iv": 0.15, "expiry": "2026-12-22"},
+    ]
+    gk_empty = _compute_signed_bs_greeks(rows, 25500.0, 65, now_ist, parity_fits={})
+    g0 = float(bs_gamma(25500.0, 25500.0, t_yrs, 0.15, r=0.0, q=0.0))
+    expected_r0 = round((1000 - 2000) * g0 * (25500.0 * 25500.0 * 0.01 * 65), 2)
+    assert gk_empty["gex_0dte"] is not None
+    assert abs(gk_empty["gex_0dte"] - expected_r0) < 0.5
+    g068 = float(bs_gamma(25500.0, 25500.0, t_yrs, 0.15, r=0.068, q=0.0))
+    expected_068 = round((1000 - 2000) * g068 * (25500.0 * 25500.0 * 0.01 * 65), 2)
+    assert abs(gk_empty["gex_0dte"] - expected_068) > 1.0
+
+    # Live-shaped chain: missing IV with no mid is dropped after production fill, never median-filled.
+    fetched = now_ist - timedelta(seconds=30)
+    t_prod = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - fetched).total_seconds() / (365.25 * 86400.0)
+    live_rows = []
+    for k, coi, poi, civ, piv, cmid, pmid in [
+        (25450.0, 800.0, 1200.0, 0.16, 0.17, 80.0, 55.0),
+        (25500.0, 1000.0, 2000.0, 0.15, None, 60.0, np.nan),
+        (25550.0, 1500.0, 900.0, 0.15, 0.16, 40.0, 85.0),
+    ]:
+        live_rows.append({"expiry": date(2026, 12, 22), "strike": k, "type": "C", "oi": coi, "iv": civ, "mid": cmid, "T": t_prod})
+        live_rows.append({"expiry": date(2026, 12, 22), "strike": k, "type": "P", "oi": poi, "iv": piv, "mid": pmid, "T": t_prod})
+    df_live = pd.DataFrame(live_rows)
+    fits = {date(2026, 12, 22): SimpleNamespace(forward=25489.52, flagged=False)}
+    gk_drop = _compute_signed_bs_greeks(df_live, 25500.0, 65, now_ist, parity_fits=fits)
+    r_imp = math.log(25489.52 / 25500.0) / max(t_prod, 1e-6)
+    scale = 25500.0 * 25500.0 * 0.01 * 65
+    call_mag = 0.0
+    put_mag = 0.0
+    for rec in live_rows:
+        if rec["type"] == "P" and rec["strike"] == 25500.0:
+            continue  # missing IV and missing mid -> excluded
+        g = float(bs_gamma(25500.0, rec["strike"], rec["T"], rec["iv"], r=r_imp, q=0.0))
+        mag = rec["oi"] * g * scale
+        if rec["type"] == "C":
+            call_mag += mag
+        else:
+            put_mag += mag
+    assert gk_drop["gex_0dte"] is not None
+    assert abs(gk_drop["gex_0dte"] - round(call_mag - put_mag, 2)) < 1.0
+
+    # Serve WAL sees a sub-lot real print timestamp (same as ingest memory).
+    wal_db = tmp_path / "ob_sublot.db"
+    monkeypatch.setattr(obt, "_DB_PATH", wal_db)
+    monkeypatch.setattr(obt, "_SCHEMA_READY", False)
+    obt._LAST_TRADE_LTP.clear()
+    obt._PENDING_PRINTS.clear()
+    obt._PENDING_DB_ROWS.clear()
+    obt.ensure_schema()
+    trade_ts = 1798700000
+    obt.record_trade_print("NIFTY-FUT", "NIFTY", ltp=25300.0, ltq=10, lot_size=65, epoch=trade_ts)
+    obt.record_depth_tick(
+        "NIFTY-FUT", "NIFTY",
+        bids=[{"px": 25299.5, "qty": 65}], asks=[{"px": 25300.5, "qty": 65}],
+        ltp=25300.0, epoch=trade_ts + 1,
+    )
+    obt.flush_pending()
+    obt._LAST_TRADE_LTP.clear()
+    pair = obt.last_trade_ltp_with_ts("NIFTY-FUT")
+    assert pair == (25300.0, trade_ts)
+
+    # Cross-index divergence ignores a stale opposite-sign book.
+    eng = IntradayWorkflowEngine(store=WorkflowStore(db_path=tmp_path / "wf_div.db"))
+    eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 10, 30),
+        spot_price=25500.0, futures_price=25510.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, atm_iv=14.0, is_stale=False),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    evs = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 31, 10, 30),
+        spot_price=52000.0, futures_price=52020.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, atm_iv=14.0, is_stale=True),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert not any(e.dedupe_key == "cross_index_gex_div" for e in evs)
+    evs_live = eng.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.BANKNIFTY, timestamp=datetime(2026, 12, 31, 10, 35),
+        spot_price=52000.0, futures_price=52020.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=-5e9, atm_iv=14.0, is_stale=False),
+        profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert any(e.dedupe_key == "cross_index_gex_div" for e in evs_live)

@@ -2,7 +2,7 @@
 
 > **PR:** [#24](https://github.com/jagadish-nsr/cubera-gex-cockpit/pull/24) (`feat/kailash-workflow-engine` → `dev`)  
 > **Updated:** `2027-01-02 IST` (synced with `origin/dev` at `4f10a4c` / Paper-Ink Ledger Lattice UI)  
-> **Diff footprint vs `origin/dev`:** `27 files changed, +10,156 / -1` (isolated module; existing cockpit tabs untouched)
+> **Diff footprint vs `origin/dev`:** `31 files changed` (isolated module; existing cockpit tabs untouched)
 
 ## 1. Scope & Guardrails (Hard Rules)
 - **Decision-support only.** No auto-execution. No crypto.
@@ -17,12 +17,12 @@
 - **UI (Paper/Ink Ledger Lattice aligned):**
   - Left-rail nav button `#tab-btn-workflow` (`Workflow`) immediately below `Desk`.
   - Registered in `desk_chrome.js` (`TITLES`, `EYE`, `⌘K` palette).
-  - `app/static/css/workflow.css?v=5` (loaded after `ledger.css?v=18`), `app/static/js/workflow.js?v=13` (loaded before `cockpit.js?v=7.43` for direct `/#workflow` boot), `desk_chrome.js?v=13`.
+  - `app/static/css/workflow.css?v=5` (loaded after `ledger.css?v=18`), `app/static/js/workflow.js?v=14` (loaded before `cockpit.js?v=7.43` for direct `/#workflow` boot), `desk_chrome.js?v=13`.
   - Plain-English `Simple` / `Pro` toggle (default `Simple`), 1-sentence "Right Now" headline, `?` tooltips, `Important Only` alert filter, searchable `? Quick Guide` drawer, embedded `Guide & Glossary` sub-tab, and standalone `/workflow/guide` (`app/static/workflow_guide.html`).
 - **Scripts & Tests:**
   - `scripts/eval_workflow_efficiency.py` — read-only evaluator (alert hygiene, net-of-cost bps vs mirror placebo, filter ablation, risk ledger).
   - `scripts/sync_workflow_data.py` — read-only SQLite backup/copy from prod/dev (`--include-orderflow` optional).
-  - `tests/test_workflow_engine.py` — 23 comprehensive tests covering detectors, migrations, holiday silence, elapsed stale debounce, sweep drift, flip guards, WAL real-print LTP age, frozen `T`/carry parity, and outcomes.
+  - `tests/test_workflow_engine.py` — 23 comprehensive tests covering detectors, migrations, holiday silence, elapsed stale debounce, sweep drift, flip guards, WAL real-print LTP age, frozen `T`/carry parity, cash-close TPO, and outcomes.
 
 ### Key Fixes Landed During Sandbox Evaluation (`2026-12-21` → `2027-01-02`)
 - **P0/P1 & audit fixes:** split-brain bg thread fix, explicit `evidence["direction"]` on all signals, frozen-LTP guard, `POST_MARKET` `ret_eod` freeze, `classify_customer_archetype` kwargs fix, per-symbol warning throttle, `FP1`/`FP3` same-strike collision fallback, `0DTE` post-close `T=0`, multi-trade highest-severity exit verdict, UI race guards.
@@ -70,7 +70,7 @@
    - Optional: copy sandbox `data/journal/workflow_engine.db` history (`32` signal outcomes + `2026-12-30..2027-01-01` Flight Plans) to `dev` while `dev` is stopped so the `n / 100` counter continues seamlessly instead of restarting at `0`.
 4. Smoke-check HTTP endpoints on `dev`:
    - `GET /` (`200`), `GET /workflow` (`307 → /#workflow`), `GET /workflow/guide` (`200`)
-   - `GET /static/css/workflow.css?v=5` (`200`), `GET /static/js/workflow.js?v=13` (`200`), `GET /static/js/desk_chrome.js?v=13` (`200`)
+   - `GET /static/css/workflow.css?v=5` (`200`), `GET /static/js/workflow.js?v=14` (`200`), `GET /static/js/desk_chrome.js?v=13` (`200`)
    - `GET /api/workflow/state?symbol=NIFTY` (`200`)
 5. Hard-refresh browser on `/#workflow` and spot-check both Dark (Ink) and Light (Paper) Ledger Lattice themes, `⌘K → Workflow`, `Simple`/`Pro` toggle, and `Guide & Glossary` sub-tab.
 

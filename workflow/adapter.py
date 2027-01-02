@@ -81,8 +81,7 @@ def _compute_signed_bs_greeks(
     """Compute signed portfolio Vanna, Charm, 0DTE GEX & Ex-0DTE GEX from ``DashboardData.contracts``.
 
     Convention: ``short_call_short_put`` (both legs written -> ``-oi * greek``).
-      * ``charm_net < 0`` => dealer delta falls with time => buy-to-rehedge (supportive drift, hedging unmeasured).
-      * ``charm_net > 0`` => dealer delta rises with time => sell-to-rehedge (suppressive drag, hedging unmeasured).
+      * ``charm_net`` is a signed model inventory tag only. NSE hedging is unmeasured and OI lags.
       * ``gex_0dte`` and ``gex_ex_0dte`` are computed in the EXACT same pass with matching
         ``spot``, ``r``, ``q``, ``365.25`` day count, and ``lot_size * spot^2 * 0.01`` scale.
       * Expired contracts (``secs <= 0`` on/after ``15:30 IST``) yield ``T = 0`` -> ``0.0`` greeks (never blown up).
@@ -109,7 +108,6 @@ def _compute_signed_bs_greeks(
         )
         if not rows:
             return out
-        default_r = float(getattr(config, "WORKFLOW_INR_RISK_FREE_RATE", 0.068))
         q_yield = 0.0  # Match production gex/levels.py implied carry (r=ln(F/S)/T, q=0)
         pfits = parity_fits if isinstance(parity_fits, dict) else {}
         now_tz = now_ist.astimezone(IST) if now_ist.tzinfo else now_ist.replace(tzinfo=IST)
@@ -117,11 +115,13 @@ def _compute_signed_bs_greeks(
         gex_scale = float(spot) * float(spot) * 0.01 * float(lot_size)
 
         # Match production gex/levels.py flagged-fit policy:
-        #   * If a parity fit exists and is flagged, drop that expiry (unless EVERY fit failed -> r=0.0).
-        all_fits_flagged = bool(pfits) and all(
+        #   * Empty fits or EVERY fit failed -> r=0.0 (never 0.068).
+        #   * A flagged/missing fit drops that expiry when any other fit succeeded.
+        all_fits_flagged = (not pfits) or all(
             bool(pf.get("flagged") if isinstance(pf, dict) else getattr(pf, "flagged", False))
             for pf in pfits.values()
         )
+        mid_fill_ran = False
 
         # Match production gex/levels.py missing-IV rule: back out IV from mid price when DataFrame has mid/T.
         if hasattr(contracts, "columns") and {"iv", "mid", "strike", "type", "T"}.issubset(set(contracts.columns)):
@@ -129,7 +129,7 @@ def _compute_signed_bs_greeks(
                 import pandas as pd
                 from gex.levels import _fill_missing_iv
                 df = contracts.copy()
-                df["r"] = 0.0 if all_fits_flagged else default_r
+                df["r"] = 0.0 if all_fits_flagged else np.nan
                 df["q"] = 0.0
                 for ek_raw, pf in pfits.items():
                     pf_flagged = bool(pf.get("flagged") if isinstance(pf, dict) else getattr(pf, "flagged", False))
@@ -138,20 +138,27 @@ def _compute_signed_bs_greeks(
                         m = df["expiry"].astype(str).str[:10] == str(ek_raw)[:10]
                         t_s = pd.to_numeric(df.loc[m, "T"], errors="coerce").clip(lower=1e-6)
                         df.loc[m, "r"] = np.log(pf_fwd / float(spot)) / t_s
+                if not all_fits_flagged:
+                    df = df[df["r"].notna()].copy()
                 df = _fill_missing_iv(df, float(spot))
                 rows = df.to_dict("records")
+                mid_fill_ran = True
             except Exception as exc:
                 log.debug("_fill_missing_iv fallback skipped: %s", exc)
 
-        # Expiry-median fallback only when vendor/synthetic rows lack mid prices
+        # Expiry-median fallback only when vendor/synthetic rows lack mid prices.
+        # After production mid-fill, remaining missing IV is dropped (same as gex/levels.py).
         exp_ivs: Dict[str, List[float]] = {}
-        for row in rows:
-            iv_c = _norm_iv_decimal(_safe_float(row.get("iv") if row.get("iv") is not None else row.get("implied_volatility")))
-            if iv_c is not None:
-                ek = str(row.get("expiry") or "")[:10]
-                exp_ivs.setdefault(ek, []).append(iv_c)
-        exp_med_iv: Dict[str, float] = {ek: float(np.median(vs)) for ek, vs in exp_ivs.items() if vs}
-        global_med_iv: Optional[float] = float(np.median([v for vs in exp_ivs.values() for v in vs])) if exp_ivs else None
+        exp_med_iv: Dict[str, float] = {}
+        global_med_iv: Optional[float] = None
+        if not mid_fill_ran:
+            for row in rows:
+                iv_c = _norm_iv_decimal(_safe_float(row.get("iv") if row.get("iv") is not None else row.get("implied_volatility")))
+                if iv_c is not None:
+                    ek = str(row.get("expiry") or "")[:10]
+                    exp_ivs.setdefault(ek, []).append(iv_c)
+            exp_med_iv = {ek: float(np.median(vs)) for ek, vs in exp_ivs.items() if vs}
+            global_med_iv = float(np.median([v for vs in exp_ivs.values() for v in vs])) if exp_ivs else None
         vanna_sum = 0.0
         charm_sum = 0.0
         gex_0dte_call = 0.0
@@ -172,7 +179,7 @@ def _compute_signed_bs_greeks(
             if iv_raw is None:
                 iv_raw = _safe_float(row.get("implied_volatility"))
             iv = _norm_iv_decimal(iv_raw)
-            if iv is None:
+            if iv is None and not mid_fill_ran:
                 iv = exp_med_iv.get(exp_key) or global_med_iv
             if not k or not iv:
                 continue
@@ -214,8 +221,8 @@ def _compute_signed_bs_greeks(
                 continue
 
             # Match production gex/levels.py carry & flagged-fit rule:
-            # drop flagged expiry unless EVERY fit failed (then r=0.0, NEVER 0.068).
-            r_rate = 0.0 if all_fits_flagged else default_r
+            # drop flagged/missing expiry unless EVERY fit failed (then r=0.0, NEVER 0.068).
+            r_rate = 0.0 if all_fits_flagged else None
             pf = None
             if exp_date_obj is not None and exp_date_obj in pfits:
                 pf = pfits[exp_date_obj]
@@ -230,6 +237,10 @@ def _compute_signed_bs_greeks(
                     r_rate = 0.0
                 elif pf_fwd is not None and pf_fwd > 0 and spot > 0:
                     r_rate = _math.log(pf_fwd / float(spot)) / max(t_years, 1e-6)
+            elif pfits and not all_fits_flagged:
+                continue
+            if r_rate is None:
+                continue
 
             d = abs(k - spot)
             if d < atm_dist:
