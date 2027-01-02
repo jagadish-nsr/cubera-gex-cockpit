@@ -1,17 +1,22 @@
-/* Isolated styles for #tab-workflow — reuses cockpit.css theme tokens (dark & light) */
+/* Isolated styles for #tab-workflow — Ledger Lattice-ready tokens (inherits cockpit.css dark & light).
+   Zero cyan glow / hover-lift; flat 1px paper-ink borders, tabular monospace, tracked micro-labels. */
 
 .wf-root {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   padding: 4px 0 24px;
+  font-family: var(--font, "Inter", "Segoe UI", sans-serif);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
 .wf-card {
   background: var(--surface-1);
   border: 1px solid var(--line);
-  border-radius: var(--r);
+  border-radius: var(--r, 10px);
   padding: 12px 14px;
+  box-shadow: none;
 }
 
 .wf-mono {
@@ -73,20 +78,22 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 10.5px;
   font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   border: 1px solid var(--line);
   background: var(--surface-2);
   color: var(--ink-mute);
   white-space: nowrap;
 }
 
-.wf-badge.ok { background: var(--go-bg); color: var(--go); border-color: var(--go-glow); }
-.wf-badge.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-glow); }
-.wf-badge.err { background: var(--stop-bg); color: var(--stop); border-color: var(--stop-glow); }
-.wf-badge.info { background: var(--spark-bg); color: var(--spark); border-color: var(--spark-glow); }
+.wf-badge.ok { background: var(--go-bg); color: var(--go); border-color: var(--go); }
+.wf-badge.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+.wf-badge.err { background: var(--stop-bg); color: var(--stop); border-color: var(--stop); }
+.wf-badge.info { background: var(--spark-bg); color: var(--spark); border-color: var(--spark); }
 
 .wf-gates {
   display: grid;
@@ -110,13 +117,17 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
   color: var(--ink-mute);
 }
 
 .wf-gate-val {
+  font-family: var(--display, var(--font, "Inter", sans-serif));
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--ink);
 }
 
@@ -160,7 +171,10 @@
 }
 
 .wf-kv-lbl {
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--ink-mute);
   margin-bottom: 2px;
 }
@@ -184,9 +198,12 @@
 .wf-table th {
   text-align: left;
   color: var(--ink-mute);
+  font-size: 10px;
   font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   padding: 6px 8px 6px 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-strong, var(--line));
   white-space: nowrap;
 }
 
@@ -262,8 +279,10 @@
 }
 
 .wf-title {
+  font-family: var(--display, var(--font, "Inter", sans-serif));
   font-size: 13.5px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   color: var(--ink);
   margin-bottom: 2px;
 }
@@ -361,7 +380,7 @@
 .wf-guide-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(2, 6, 23, 0.62);
+  background: rgba(17, 17, 16, 0.70);
   z-index: 950;
   display: flex;
   justify-content: flex-end;

@@ -678,11 +678,11 @@
     ctx.scale(dpr, dpr);
 
     const cs = getComputedStyle(document.documentElement);
-    const muted = cs.getPropertyValue("--ink-mute").trim() || "#94a3b8";
-    const line = cs.getPropertyValue("--line").trim() || "rgba(56,189,248,0.2)";
-    const spark = cs.getPropertyValue("--spark").trim() || "#38bdf8";
-    const go = cs.getPropertyValue("--go").trim() || "#22c55e";
-    const stop = cs.getPropertyValue("--stop").trim() || "#ef4444";
+    const muted = cs.getPropertyValue("--ink-mute").trim() || "#B0AAA0";
+    const line = cs.getPropertyValue("--line").trim() || "#2A2824";
+    const spark = cs.getPropertyValue("--spark").trim() || "#6B8CFF";
+    const go = cs.getPropertyValue("--go").trim() || "#2A9D8F";
+    const stop = cs.getPropertyValue("--stop").trim() || "#E05A4F";
 
     const rs = st.data.closed_trade_r_results || [];
     const equity = [0];

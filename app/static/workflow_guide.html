@@ -6,49 +6,61 @@
   <title>Workflow Engine — Complete Plain-English Operator Guide</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --surface-1: #111827;
-      --surface-2: #172033;
-      --line: rgba(148, 163, 184, 0.2);
-      --line-strong: rgba(56, 189, 248, 0.35);
-      --ink: #e5e7eb;
-      --ink-mute: #94a3b8;
-      --accent: #38bdf8;
-      --accent-bg: rgba(56, 189, 248, 0.14);
-      --go: #22c55e;
-      --go-bg: rgba(34, 197, 94, 0.14);
-      --warn: #f59e0b;
-      --warn-bg: rgba(245, 158, 11, 0.14);
-      --stop: #ef4444;
-      --stop-bg: rgba(239, 68, 68, 0.14);
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      /* Ledger Lattice dark tokens (matching cockpit.css / ledger.css) */
+      --bg: #111110;
+      --surface-1: #1A1916;
+      --surface-2: #161513;
+      --line: #2A2824;
+      --line-strong: #3A362F;
+      --ink: #F4F1EA;
+      --ink-mute: #B0AAA0;
+      --verm: #D94E28;
+      --accent: #6B8CFF;
+      --accent-bg: rgba(107, 140, 255, 0.14);
+      --go: #2A9D8F;
+      --go-bg: rgba(42, 157, 143, 0.14);
+      --warn: #D4A054;
+      --warn-bg: rgba(212, 160, 84, 0.14);
+      --stop: #E05A4F;
+      --stop-bg: rgba(224, 90, 79, 0.14);
+      --rule: transparent;
+      --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+      --display: "Space Grotesk", "Inter", sans-serif;
+      --sans: "Inter", "Segoe UI", sans-serif;
     }
     html[data-theme="light"] {
-      --bg: #f8fafc;
-      --surface-1: #ffffff;
-      --surface-2: #f1f5f9;
-      --line: rgba(15, 23, 42, 0.12);
-      --line-strong: rgba(2, 132, 199, 0.35);
-      --ink: #0f172a;
-      --ink-mute: #475569;
-      --accent: #0284c7;
-      --accent-bg: rgba(2, 132, 199, 0.1);
-      --go: #15803d;
-      --go-bg: rgba(21, 128, 61, 0.1);
-      --warn: #b45309;
-      --warn-bg: rgba(180, 83, 9, 0.1);
-      --stop: #b91c1c;
-      --stop-bg: rgba(185, 28, 28, 0.1);
+      /* Ledger Lattice light tokens (paper-ink with subtle grid rule) */
+      --bg: #F4F1EA;
+      --surface-1: #FFFFFF;
+      --surface-2: #F9F7F3;
+      --line: #DFDAD0;
+      --line-strong: #C9C2B4;
+      --ink: #141413;
+      --ink-mute: #5C584F;
+      --verm: #D94E28;
+      --accent: #1D4ED8;
+      --accent-bg: rgba(29, 78, 216, 0.10);
+      --go: #0F766E;
+      --go-bg: rgba(15, 118, 110, 0.10);
+      --warn: #B45309;
+      --warn-bg: rgba(180, 83, 9, 0.10);
+      --stop: #B91C1C;
+      --stop-bg: rgba(185, 28, 28, 0.10);
+      --rule: rgba(20, 20, 19, 0.055);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: var(--sans);
-      background: var(--bg);
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(var(--rule) 1px, transparent 1px),
+        linear-gradient(90deg, var(--rule) 1px, transparent 1px);
+      background-size: 24px 24px;
       color: var(--ink);
-      line-height: 1.55;
-      font-size: 14px;
+      line-height: 1.5;
+      font-size: 13.5px;
+      -webkit-font-smoothing: antialiased;
     }
     .topbar {
       position: sticky;
@@ -64,15 +76,16 @@
       gap: 10px;
     }
     .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    .brand h1 { margin: 0; font-family: var(--display); font-size: 15.5px; font-weight: 600; letter-spacing: 0.02em; }
     .pill {
-      display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
-      font-size: 11px; font-weight: 600; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-mute);
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px;
+      font-size: 10.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;
+      border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-mute);
     }
-    .pill.info { background: var(--accent-bg); color: var(--accent); border-color: var(--line-strong); }
-    .pill.warn { background: var(--warn-bg); color: var(--warn); }
-    .pill.go { background: var(--go-bg); color: var(--go); }
-    .pill.stop { background: var(--stop-bg); color: var(--stop); }
+    .pill.info { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+    .pill.go { background: var(--go-bg); color: var(--go); border-color: var(--go); }
+    .pill.stop { background: var(--stop-bg); color: var(--stop); border-color: var(--stop); }
     .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .btn, .search {
       background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
@@ -101,8 +114,8 @@
       background: var(--accent-bg); border: 1px solid var(--line-strong); border-left: 4px solid var(--accent);
       border-radius: 10px; padding: 12px 15px; font-size: 13.5px;
     }
-    h2 { margin: 0 0 12px; font-size: 18px; font-weight: 700; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
-    h3 { margin: 16px 0 8px; font-size: 14.5px; font-weight: 700; color: var(--accent); }
+    h2 { margin: 0 0 12px; font-family: var(--display); font-size: 17px; font-weight: 600; letter-spacing: 0.01em; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+    h3 { margin: 16px 0 8px; font-family: var(--display); font-size: 14px; font-weight: 600; color: var(--accent); }
     code {
       font-family: var(--mono); font-size: 12px; background: var(--surface-2);
       border: 1px solid var(--line); padding: 1px 5px; border-radius: 5px; color: var(--ink);
