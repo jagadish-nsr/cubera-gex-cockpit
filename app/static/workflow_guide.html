@@ -199,8 +199,8 @@
         <h2>1. The 5-Second Mental Model</h2>
         <p class="mute">Read left-to-right like a pilot checklist before you ever consider entering a trade:</p>
         <div class="flow">
-          <div class="step"><strong>1. WHERE?</strong><span>Are we at a marked support/resistance level?</span></div>
-          <div class="step"><strong>2. BACKDROP?</strong><span>Calm range day, jumpy day, or mixed?</span></div>
+          <div class="step"><strong>1. WHERE?</strong><span>Are we at a marked concentration / reference level?</span></div>
+          <div class="step"><strong>2. BOOK?</strong><span>Call-heavy (+), put-heavy (−), or conflicting?</span></div>
           <div class="step"><strong>3. PROOF?</strong><span>Did a closed 5m bar confirm buyers/sellers?</span></div>
           <div class="step"><strong>4. SAFE?</strong><span>Within ₹DD÷5 budget &amp; 2-trade daily cap?</span></div>
           <div class="step act"><strong>YOU DECIDE</strong><span>Enter · Wait · Skip (no auto-execution)</span></div>
@@ -238,7 +238,7 @@
         <div class="tbl-wrap"><table class="filterable">
           <thead><tr><th>Term on Screen</th><th>Plain-English Meaning</th><th>Why You Care</th><th>Common Trap</th></tr></thead>
           <tbody>
-            <tr><td><code>short_call_short_put / Net GEX</code></td><td><strong>Call − Put Gamma Balance</strong> (<code>+</code> Call-heavy, <code>−</code> Put-heavy)</td><td>Positive tends to feel calmer; negative allows wider swings. Hedging is unmeasured.</td><td>Assuming <code>+GEX</code> guarantees price will go up or pin.</td></tr>
+            <tr><td><code>short_call_short_put / Net GEX</code></td><td><strong>Call − Put Gamma Balance</strong> (<code>+</code> Call-heavy, <code>−</code> Put-heavy)</td><td>Shows book concentration mix only (absolute GEX rank is vol context). Hedging is unmeasured &amp; OI lags.</td><td>Assuming sign predicts direction or volatility (<code>+GEX</code> is not an up/pin guarantee).</td></tr>
             <tr><td><code>Call Wall / Put Wall</code></td><td><strong>Largest Call / Put Gamma Strikes</strong> (shifted to Futures)</td><td>Key magnet/battlefield levels — not guaranteed reversals.</td><td>Putting stops <em>at</em> the magnet instead of <em>beyond</em> it.</td></tr>
             <tr><td><code>Gamma Flip (HVL)</code></td><td><strong>Balance Line</strong> (call-heavy ↔ put-heavy)</td><td>Crossings shift volatility backdrop and re-check the scorecard.</td><td>Shorting far below Flip at the bottom of a move.</td></tr>
             <tr><td><code>0DTE GEX / All − 0DTE</code></td><td><strong>Today's Expiry vs Later Expiries</strong></td><td>On Tue NIFTY / Thu SENSEX, <code>0DTE</code> dominates; <code>All − 0DTE</code> previews tomorrow.</td><td>Ignoring the bigger All-Expiries book on expiry days.</td></tr>
@@ -350,7 +350,7 @@
         <h2>6. Interactive 6-Point Pre-Trade Checklist</h2>
         <p class="mute">Tick every box before clicking Buy/Sell. If any box is unchecked — <strong>Wait. Cash is a position.</strong></p>
         <div class="checklist">
-          <label class="chk"><input type="checkbox" /> <span><strong>1. Marked Level:</strong> Am I at a named support/resistance level (not mid-range)?</span></label>
+          <label class="chk"><input type="checkbox" /> <span><strong>1. Marked Level:</strong> Am I at a named concentration/reference level (not mid-range)?</span></label>
           <label class="chk"><input type="checkbox" /> <span><strong>2. Clean Data:</strong> Is Futures feed green &amp; am I reading Futures prices (basis-adjusted)?</span></label>
           <label class="chk"><input type="checkbox" /> <span><strong>3. Alignment:</strong> Do Radar &amp; Options Backdrop agree (or should I cut size in half)?</span></label>
           <label class="chk"><input type="checkbox" /> <span><strong>4. Closed Proof:</strong> Did a <em>closed</em> 5m bar confirm with room to the next wall?</span></label>

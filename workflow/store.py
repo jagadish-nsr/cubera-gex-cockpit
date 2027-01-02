@@ -421,6 +421,55 @@ class WorkflowStore:
             )
             conn.commit()
 
+    def merge_session_state(self, symbol: IndexSymbol, session_date: str, patch: Dict[str, Any]) -> None:
+        self.ensure_schema()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT state_json FROM workflow_session_state WHERE symbol = ? AND session_date = ?",
+                (symbol.value, session_date),
+            ).fetchone()
+            merged: Dict[str, Any] = {}
+            if row and row["state_json"]:
+                try:
+                    loaded = json.loads(row["state_json"])
+                    if isinstance(loaded, dict):
+                        merged.update(loaded)
+                except Exception:
+                    pass
+            merged.update(patch)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO workflow_session_state (symbol, session_date, state_json, updated_ts)
+                VALUES (?, ?, ?, ?)
+                """,
+                (symbol.value, session_date, json.dumps(merged), now),
+            )
+            conn.commit()
+
+    def load_recent_cooldowns(self, since_iso: str) -> List[tuple[IndexSymbol, str, datetime]]:
+        """Load latest emitted timestamp per ``(symbol, dedupe_key)`` since ``since_iso``."""
+        self.ensure_schema()
+        out: List[tuple[IndexSymbol, str, datetime]] = []
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT symbol, dedupe_key, MAX(ts) AS max_ts
+                FROM workflow_notifications
+                WHERE ts >= ? AND dedupe_key != ''
+                GROUP BY symbol, dedupe_key
+                """,
+                (since_iso,),
+            ).fetchall()
+        for r in rows:
+            try:
+                sym = IndexSymbol(str(r["symbol"]).upper())
+                ts = datetime.fromisoformat(str(r["max_ts"]))
+                out.append((sym, str(r["dedupe_key"]), ts))
+            except Exception:
+                continue
+        return out
+
     def load_session_state(self, symbol: IndexSymbol, session_date: str) -> Optional[Dict[str, Any]]:
         self.ensure_schema()
         with self._lock, self._conn() as conn:

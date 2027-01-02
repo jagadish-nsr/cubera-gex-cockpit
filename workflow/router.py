@@ -137,19 +137,29 @@ def create_workflow_router(
     # Sync `def` routes run in FastAPI's threadpool — never block the asyncio event loop.
     @router.get("/state")
     def get_state(symbol: str = Query(default="NIFTY")):
+        """Read-only snapshot of the last loop state (never mutates engine on 15s GET polls)."""
         sym = _parse_symbol(symbol, required=True)
         assert sym is not None
-        try:
-            adapter.refresh_symbol(sym)
-        except Exception:
-            pass
         return engine.build_state_payload(sym)
 
     @router.post("/refresh")
     def refresh_state(symbol: str = Query(default="NIFTY")):
         sym = _parse_symbol(symbol, required=True)
         assert sym is not None
-        emitted = adapter.refresh_symbol(sym)
+        try:
+            emitted = adapter.refresh_symbol(sym)
+            engine.clear_refresh_error(sym)
+        except Exception as exc:
+            engine.record_refresh_error(sym, str(exc))
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": f"Refresh failed for {sym.value}: {exc}",
+                    "symbol": sym.value,
+                    "state": engine.build_state_payload(sym),
+                },
+            )
         return {
             "symbol": sym.value,
             "emitted_count": len(emitted),

@@ -85,7 +85,7 @@ class SymbolSessionState:
     bridge_fill_zone: Optional[Tuple[float, float]] = None
     futures_was_stale: bool = False
     futures_stale_emitted: bool = False
-    futures_stale_streak: int = 0
+    futures_stale_since: Optional[datetime] = None
     options_was_stale: bool = False
     last_conflict_active: bool = False
     last_emitted_day_type: Optional[str] = None
@@ -197,9 +197,9 @@ class RegimeMonitor:
         if opts.book_flip_conflict or opts.gex_dex_conflict:
             return score, "CONFLICT_DESIZE"
         if score >= 2:
-            return score, "CALL_HEAVY_CALM"
+            return score, "CALL_HEAVY"
         if score <= -2:
-            return score, "PUT_HEAVY_EXPAND"
+            return score, "PUT_HEAVY"
         return score, "MIXED_CAUTION"
 
     def evaluate(
@@ -301,7 +301,7 @@ class RegimeMonitor:
                     title="0DTE vs All-Expiries Book Divergence",
                     message=(
                         f"0DTE GEX ({opts.gex_0dte:,.0f}) opposes All-Expiries ({opts.net_gex:,.0f}). "
-                        "Use All-Expiries as primary context; late-day pin/unpin risk higher."
+                        "Use All-Expiries as primary context; 0DTE concentration shifts faster late-day (hedging unmeasured)."
                     ),
                     dedupe_key="0dte_regime_div",
                     cooldown_seconds=900,
@@ -313,9 +313,9 @@ class RegimeMonitor:
         if opts.charm_net is None or opts.charm_net == 0:
             c_lbl = "Charm Neutral"
         elif opts.charm_net < 0:
-            c_lbl = "Charm Support (buy-drift; unmeasured)"
+            c_lbl = "Charm Negative (− model sign; unmeasured)"
         else:
-            c_lbl = "Charm Suppress (sell-drag; unmeasured)"
+            c_lbl = "Charm Positive (+ model sign; unmeasured)"
         state.charm_quadrant = f"{g_lbl} × {c_lbl}"
 
         # Vanna x IV 4 scenarios
@@ -398,7 +398,7 @@ class FlightPlanEngine:
                 balance_pause_threshold=config.balance_pause_threshold,
                 confirm_closes=config.balance_confirm_closes,
                 edge_pct=config.balance_edge_pct,
-                current_price=snapshot.futures_price or snapshot.spot_price,
+                current_price=snapshot.futures_price,
             )
             state.radar = radar
             log.emit(
@@ -647,8 +647,8 @@ class IBAndDayTypeMonitor:
                 ref = snapshot.empirical_median_range_pts
                 ref_src = "empirical median"
             else:
-                ref = spec.pos_gex_median_range_pts if (snapshot.options.net_gex or 0) >= 0 else spec.neg_gex_median_range_pts
-                ref_src = "config fallback"
+                ref = 0.5 * (spec.pos_gex_median_range_pts + spec.neg_gex_median_range_pts)
+                ref_src = "neutral config fallback"
             ratio = (ib15_w / ref) if ref > 0 else 0.0
             if ratio >= config.ib_fuel_warn_ratio:
                 state.ib15_fuel_logged = True
@@ -1042,16 +1042,18 @@ class OrderFlowAndWallEngine:
             and (fp.high - fp.low) > 1.2 * max(0.01, prev_fp.high - prev_fp.low)
             and abs(fp.close - fl_fut) <= max_flip_chase
         ):
-            if snapshot.options.net_gex < 0 and prev_fp.close >= fl_fut and fp.close < fl_fut:
+            if prev_fp.close >= fl_fut and fp.close < fl_fut:
                 pw_fut_ev = snapshot.spot_to_futures(snapshot.options.put_wall) if snapshot.options.put_wall else None
                 dist_pw = (fp.close - pw_fut_ev) if pw_fut_ev is not None else None
-                # Room-to-target guard: require at least 1.0x level_proximity_pts room to Put Wall
+                # Room-to-target guard: require at least 1.0x level_proximity_pts room to Put Wall.
+                # Demoted to WARNING (watch-only) per PR #24 eval: n=13, EOD -39.4 bps vs +37.8 bps mirror.
+                # No net_gex sign gate (sign is call-heavy vs put-heavy concentration, not direction).
                 if dist_pw is None or dist_pw >= spec.level_proximity_pts:
                     log.emit(
                         timestamp=ts, symbol=snapshot.symbol, phase=phase,
-                        severity=Severity.SIGNAL, category=Category.SETUP,
-                        title="Zero-Gamma Flip Breakdown Momentum",
-                        message=f"Put-heavy break below Flip {fl_fut:.1f} with expanding 5m range. Target Put Wall; invalidate on reclaim.",
+                        severity=Severity.WARNING, category=Category.SETUP,
+                        title="Zero-Gamma Flip Cross Below (Watch-Only)",
+                        message=f"Expanding-range break below Flip border {fl_fut:.1f} (watch-only; negative historical edge pending n≥100 re-eval).",
                         dedupe_key="flip_momentum_down", cooldown_seconds=600,
                         evidence={
                             "direction": "SHORT",
@@ -1149,8 +1151,8 @@ class OrderFlowAndWallEngine:
             state.last_gate3_state = "CLOSED_MID_RANGE"
             return
 
-        # Gate 2: Require extra confirmation in PUT_HEAVY_EXPAND / CONFLICT_DESIZE
-        strict_weather = state.scorecard_label in ("PUT_HEAVY_EXPAND", "CONFLICT_DESIZE")
+        # Gate 2: Require extra confirmation in CONFLICT_DESIZE (book/flip or GEX/DEX conflict)
+        strict_weather = state.scorecard_label == "CONFLICT_DESIZE"
 
         # 5/5 Initiative Candle block at VAL/Put Wall
         if (
@@ -1341,25 +1343,23 @@ class OrderFlowAndWallEngine:
         broke_dn = fp.close < prof.ib15_low and prev_b.close < prof.ib15_low and fp.close < fl.vwap
         if not (broke_up or broke_dn):
             return
-        # Directional weather filter:
-        #   * Call-Heavy + Charm Suppress (sell-drag) opposes UP breaks ONLY (assists DOWN breaks!)
-        #   * Put-Heavy + Charm Support (buy-drift) opposes DOWN breaks ONLY (assists UP breaks!)
-        if broke_up and "Call-Heavy × Charm Suppress" in state.charm_quadrant:
+        # Model charm sign context tag (NSE hedging is unmeasured — not guaranteed drift):
+        if broke_up and "Call-Heavy × Charm Positive" in state.charm_quadrant:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.WARNING, category=Category.PITFALL,
-                title="UP Breakout Filtered (Call-Heavy + Suppressive Sell-Drag Charm)",
-                message="Upside IB15 break faces sell-drag weather — watch for fade trap back inside.",
+                title="UP Breakout Tagged (Call-Heavy × +Charm Context)",
+                message="Upside IB15 break coincides with positive model charm sign (NSE hedging unmeasured) — watch for fade.",
                 dedupe_key="bo_blocked_charm_up", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )
             return
-        if broke_dn and "Put-Heavy × Charm Support" in state.charm_quadrant:
+        if broke_dn and "Put-Heavy × Charm Negative" in state.charm_quadrant:
             log.emit(
                 timestamp=ts, symbol=snapshot.symbol, phase=phase,
                 severity=Severity.WARNING, category=Category.PITFALL,
-                title="DOWN Breakout Filtered (Put-Heavy + Supportive Buy-Drift Charm)",
-                message="Downside IB15 break faces buy-drift weather — watch for snap-back inside.",
+                title="DOWN Breakout Tagged (Put-Heavy × −Charm Context)",
+                message="Downside IB15 break coincides with negative model charm sign (NSE hedging unmeasured) — watch for snap-back.",
                 dedupe_key="bo_blocked_charm_dn", cooldown_seconds=1800,
                 kb_source="2xHSakFev-M",
             )

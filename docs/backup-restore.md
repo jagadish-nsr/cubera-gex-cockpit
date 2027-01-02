@@ -13,6 +13,7 @@ Decision-support data durability. **No auto-execution of restores into live path
 | `data/journal/market_snapshot.db` | Session KPI snaps |
 | `data/journal/go_efficiency.db` | GO efficiency journal |
 | `data/journal/commentary.db` | Commentary (if present) |
+| `data/journal/workflow_engine.db` | Workflow Engine notifications, Flight Plans, paper R-ledger & signal outcomes |
 | `data/journal/latest_snap_*.pkl` | Last published GEX book (cold-start LKGS) |
 
 Missing files are skipped, not failed.

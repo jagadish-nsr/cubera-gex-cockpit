@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import math
+import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import config
+
+_log = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -98,13 +102,13 @@ class IntradayWorkflowEngine:
             jsonl_path=log_path,
             on_persist=(store.save_notification if store is not None else None),
         )
-        if store is not None:
-            try:
-                self.log.seed_seq(store.max_seq())
-            except Exception:
-                pass
         self._states: Dict[IndexSymbol, SymbolSessionState] = {}
         self._latest_snapshots: Dict[IndexSymbol, MarketSnapshot] = {}
+        self._locks_guard = threading.Lock()
+        self._symbol_locks: Dict[IndexSymbol, threading.RLock] = {}
+        self._boot_restored = False
+        self._refresh_errors: Dict[IndexSymbol, str] = {}
+        self._last_refresh_ts: Dict[IndexSymbol, str] = {}
 
         self._regime = RegimeMonitor()
         self._flight_plans = FlightPlanEngine()
@@ -113,6 +117,41 @@ class IntradayWorkflowEngine:
         self._order_flow = OrderFlowAndWallEngine()
         self._exit_monitor = TradeExitMonitor()
         self._mc_monitor = MonteCarloMonitor()
+
+    def _symbol_lock(self, symbol: IndexSymbol) -> threading.RLock:
+        with self._locks_guard:
+            lk = self._symbol_locks.get(symbol)
+            if lk is None:
+                lk = threading.RLock()
+                self._symbol_locks[symbol] = lk
+            return lk
+
+    def _ensure_boot_restored(self) -> None:
+        if self._boot_restored or self.store is None:
+            return
+        with self._locks_guard:
+            if self._boot_restored:
+                return
+            self._boot_restored = True
+            try:
+                self.log.seed_seq(self.store.max_seq())
+            except Exception as exc:
+                _log.warning("Workflow boot seq restore failed: %s", exc)
+            try:
+                since = (datetime.now(IST).replace(tzinfo=None) - timedelta(hours=24)).isoformat()
+                self.log.seed_cooldowns(self.store.load_recent_cooldowns(since))
+            except Exception as exc:
+                _log.warning("Workflow boot cooldown restore failed: %s", exc)
+
+    def record_refresh_error(self, symbol: IndexSymbol, error_msg: str) -> None:
+        with self._symbol_lock(symbol):
+            self._refresh_errors[symbol] = str(error_msg)
+
+    def clear_refresh_error(self, symbol: IndexSymbol, ts: Optional[datetime] = None) -> None:
+        with self._symbol_lock(symbol):
+            self._refresh_errors.pop(symbol, None)
+            stamp = (ts or datetime.now(IST)).isoformat()
+            self._last_refresh_ts[symbol] = stamp
 
     def get_state(self, symbol: IndexSymbol) -> SymbolSessionState:
         if symbol not in self._states:
@@ -123,39 +162,50 @@ class IntradayWorkflowEngine:
         return self._latest_snapshots.get(symbol)
 
     def register_flight_plan(self, symbol: IndexSymbol, plan: FlightPlan, session_date: str) -> FlightPlan:
-        state = self.get_state(symbol)
-        state.flight_plans = [p for p in state.flight_plans if p.plan_id != plan.plan_id]
-        state.flight_plans.append(plan)
-        if self.store is not None:
-            self.store.upsert_flight_plan(symbol, session_date, plan)
-        return plan
+        with self._symbol_lock(symbol):
+            self._ensure_boot_restored()
+            state = self.get_state(symbol)
+            state.flight_plans = [p for p in state.flight_plans if p.plan_id != plan.plan_id]
+            state.flight_plans.append(plan)
+            if self.store is not None:
+                self.store.upsert_flight_plan(symbol, session_date, plan)
+            return plan
 
     def register_trade(self, trade: ActiveTrade, session_date: str) -> ActiveTrade:
-        state = self.get_state(trade.symbol)
-        is_new = trade.trade_id not in state.active_trades
-        state.active_trades[trade.trade_id] = trade
-        if is_new:
-            state.trades_triggered_today += 1
-        if self.store is not None:
-            self.store.upsert_trade(trade, session_date, status="OPEN")
-            try:
-                self.store.save_session_state(
-                    trade.symbol,
-                    session_date,
-                    {"trades_triggered_today": state.trades_triggered_today},
-                )
-            except Exception:
-                pass
-        return trade
+        with self._symbol_lock(trade.symbol):
+            self._ensure_boot_restored()
+            state = self.get_state(trade.symbol)
+            is_new = trade.trade_id not in state.active_trades
+            state.active_trades[trade.trade_id] = trade
+            if is_new:
+                state.trades_triggered_today += 1
+            if self.store is not None:
+                self.store.upsert_trade(trade, session_date, status="OPEN")
+                try:
+                    self.store.merge_session_state(
+                        trade.symbol,
+                        session_date,
+                        {"trades_triggered_today": state.trades_triggered_today},
+                    )
+                except Exception:
+                    pass
+            return trade
 
     def close_trade(self, symbol: IndexSymbol, trade_id: str, r_result: float) -> bool:
-        state = self.get_state(symbol)
-        existed = state.active_trades.pop(trade_id, None) is not None
-        if self.store is not None:
-            existed = self.store.close_trade(trade_id, r_result, symbol=symbol.value) or existed
-        return existed
+        with self._symbol_lock(symbol):
+            self._ensure_boot_restored()
+            state = self.get_state(symbol)
+            existed = state.active_trades.pop(trade_id, None) is not None
+            if self.store is not None:
+                existed = self.store.close_trade(trade_id, r_result, symbol=symbol.value) or existed
+            return existed
 
     def process_snapshot(self, snapshot: MarketSnapshot) -> List[NotificationEvent]:
+        with self._symbol_lock(snapshot.symbol):
+            return self._process_snapshot_locked(snapshot)
+
+    def _process_snapshot_locked(self, snapshot: MarketSnapshot) -> List[NotificationEvent]:
+        self._ensure_boot_restored()
         start_seq = self.log.current_seq
         ist_ts = to_ist_naive(snapshot.timestamp)
         phase = resolve_session_phase(ist_ts, is_expiry=snapshot.options.is_expiry_day)
@@ -174,6 +224,12 @@ class IntradayWorkflowEngine:
                     saved = self.store.load_session_state(snapshot.symbol, ist_ts.date().isoformat())
                     if isinstance(saved, dict):
                         state.trades_triggered_today = int(saved.get("trades_triggered_today", 0))
+                        raw_fp_ts = saved.get("last_fp_ts")
+                        if raw_fp_ts:
+                            try:
+                                state.last_fp_ts = to_ist_naive(datetime.fromisoformat(str(raw_fp_ts)))
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
@@ -193,13 +249,13 @@ class IntradayWorkflowEngine:
 
         self._latest_snapshots[snapshot.symbol] = snapshot
 
-        # Skip all phase/feed/signal alerts on exchange holidays and weekends
-        is_trading_today = True
+        # Skip all phase/feed/signal alerts on exchange holidays and weekends (fail-closed!)
         try:
             from data.holidays import is_trading_day
             is_trading_today = bool(is_trading_day(ist_ts.date()))
-        except Exception:
-            is_trading_today = True
+        except Exception as exc:
+            _log.warning("Workflow holiday check failed for %s (failing closed): %s", ist_ts.date(), exc)
+            is_trading_today = False
         if not is_trading_today:
             state.current_phase = phase
             return self.log.list_since(start_seq, symbol=snapshot.symbol)
@@ -253,12 +309,14 @@ class IntradayWorkflowEngine:
             SessionPhase.ACTIVE_AUCTION,
             SessionPhase.AFTERNOON_CHARM_AND_CLOSE,
         ):
-            # Fail-safe gating is IMMEDIATE on tick 1; CRITICAL alert debounces 2 consecutive stale checks
-            # to suppress single-poll hiccups (66/86 flaps on 2026-12-31 lasted <=120s).
+            # Fail-safe gating is IMMEDIATE on tick 1; CRITICAL alert debounces on ELAPSED stale time
+            # (poll-rate independent: same behavior whether polled every 15s or 60s).
             state.last_gate1_state = "FUT_STALE"
             state.last_gate3_state = "HALTED"
-            state.futures_stale_streak += 1
-            should_alert = (not snapshot.has_valid_futures) or (state.futures_stale_streak >= 2)
+            if state.futures_stale_since is None:
+                state.futures_stale_since = ist_ts
+            stale_elapsed = max(0.0, (ist_ts - state.futures_stale_since).total_seconds())
+            should_alert = (not snapshot.has_valid_futures) or (stale_elapsed >= self.config.futures_stale_alert_delay_sec)
             if should_alert and not state.futures_was_stale:
                 state.futures_was_stale = True
                 ev_stale = self.log.emit(
@@ -271,7 +329,7 @@ class IntradayWorkflowEngine:
                     message=(
                         f"has_futures={snapshot.has_valid_futures}, depth_age={snapshot.futures_depth_age_sec}, "
                         f"ltp_age={snapshot.futures_feed_age_sec:.1f}s (limit {fut_limit:.1f}s / hard {ltp_hard_limit:.0f}s, "
-                        f"streak={state.futures_stale_streak}). Spot is NOT substituted."
+                        f"stale_for={stale_elapsed:.0f}s). Spot is NOT substituted."
                     ),
                     dedupe_key="futures_feed_stale",
                     cooldown_seconds=300,
@@ -279,7 +337,7 @@ class IntradayWorkflowEngine:
                 )
                 state.futures_stale_emitted = ev_stale is not None
         elif futures_healthy:
-            state.futures_stale_streak = 0
+            state.futures_stale_since = None
             if state.last_gate3_state == "HALTED":
                 state.last_gate3_state = "WATCHING"
             if state.futures_was_stale:
@@ -306,7 +364,17 @@ class IntradayWorkflowEngine:
         ):
             self._ib_day.evaluate(snapshot, state, phase, self.config, spec, self.log)
             self._vwap.evaluate(snapshot, state, phase, self.log)
+            prev_bar_ts = state.last_fp_ts
             self._order_flow.evaluate(snapshot, state, phase, self.config, spec, self.log)
+            if self.store is not None and state.last_fp_ts is not None and state.last_fp_ts != prev_bar_ts:
+                try:
+                    self.store.merge_session_state(
+                        snapshot.symbol,
+                        ist_ts.date().isoformat(),
+                        {"last_fp_ts": state.last_fp_ts.isoformat()},
+                    )
+                except Exception:
+                    pass
             tick_events = self.log.list_since(start_seq, symbol=snapshot.symbol)
             self._flight_plans.update_plan_statuses(
                 snapshot, state, spec, phase, self.log, store=self.store, recent_events=tick_events
@@ -401,7 +469,7 @@ class IntradayWorkflowEngine:
 
         if not state.afternoon_charm_warned and cur_min >= charm_start_min and phase == SessionPhase.AFTERNOON_CHARM_AND_CLOSE:
             state.afternoon_charm_warned = True
-            expiry_note = "EXPIRY DAY (0DTE pin/unpin risk)! " if opts.is_expiry_day else ""
+            expiry_note = "EXPIRY DAY (0DTE concentration / higher swing risk)! " if opts.is_expiry_day else ""
             self.log.emit(
                 timestamp=ist_ts,
                 symbol=snapshot.symbol,
@@ -546,6 +614,7 @@ class IntradayWorkflowEngine:
                     "gex_dex_conflict": snap.options.gex_dex_conflict,
                     "is_stale": snap.options.is_stale,
                     "age_seconds": snap.options.age_seconds,
+                    "options_window": snap.options.options_window,
                     "charm_quadrant": state.charm_quadrant,
                     "vanna_quadrant": state.vanna_quadrant,
                     "expected_daily_move": round(state.expected_daily_move, 2) if state.expected_daily_move else None,
@@ -645,4 +714,8 @@ class IntradayWorkflowEngine:
             "closed_trade_r_results": rs,
             "empirical_median_range_pts": snap.empirical_median_range_pts if snap else None,
             "has_live_snapshot": snap is not None,
+            "refresh_error": self._refresh_errors.get(symbol),
+            "last_refresh_ts": self._last_refresh_ts.get(symbol),
+            "data_stale": bool(self._refresh_errors.get(symbol) or (snap is not None and snap.options.is_stale)),
+            "is_last_good": bool(self._refresh_errors.get(symbol) and snap is not None),
         }

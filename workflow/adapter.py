@@ -292,11 +292,14 @@ def _read_big_money_bubble(
         return None, 0.0, None
 
 
-def _read_overnight_gap_pct(symbol_key: str, session_date: str) -> float:
-    """Read authentic opening gap % from synced ``data/journal/market_snapshot.db``."""
+def _read_overnight_gap_pct(symbol_key: str, session_date: str) -> Optional[float]:
+    """Read authentic opening gap % from synced ``data/journal/market_snapshot.db``.
+
+    Returns ``None`` when the DB or row is absent (never fabricates a ``0.0`` flat open).
+    """
     ms_path = Path("data") / "journal" / "market_snapshot.db"
     if not ms_path.exists():
-        return 0.0
+        return None
     try:
         with sqlite3.connect(f"file:{ms_path.resolve()}?mode=ro", uri=True, timeout=2) as conn:
             row = conn.execute(
@@ -307,9 +310,9 @@ def _read_overnight_gap_pct(symbol_key: str, session_date: str) -> float:
                 (symbol_key.upper(), session_date),
             ).fetchone()
         val = _safe_float(row[0]) if row else None
-        return round(float(val), 3) if val is not None else 0.0
+        return round(float(val), 3) if val is not None else None
     except Exception:
-        return 0.0
+        return None
 
 
 def _read_option_net_premium_flow(symbol_key: str, session_date: str, db_path: Any) -> Optional[float]:
@@ -467,11 +470,12 @@ class CockpitWorkflowAdapter:
         except Exception:
             pass
 
-        # 2. Options Context from live_fetcher.latest_any_window (dict: {"data": DashboardData, "fetched": ...})
-        opts = OptionsContext(is_stale=True, age_seconds=999.0)
+        # 2. Options Context pinned to explicit expiry window (default "weekly"; NEVER latest_any_window!)
+        pinned_window = str(getattr(config, "WORKFLOW_OPTIONS_WINDOW", "weekly") or "weekly").strip()
+        opts = OptionsContext(is_stale=True, age_seconds=999.0, options_window=None)
         try:
             from app import live_fetcher
-            rec = live_fetcher.latest_any_window(key)
+            rec = live_fetcher.latest(key, window=pinned_window)
             dash = rec.get("data") if isinstance(rec, dict) else rec
             if dash is not None:
                 fetched_val = getattr(dash, "fetched_at", None) or (rec.get("fetched") if isinstance(rec, dict) else None)
@@ -481,7 +485,10 @@ class CockpitWorkflowAdapter:
                 if spot_px is None:
                     spot_px = _safe_float(getattr(rv, "spot", None) or getattr(lv, "spot", None))
                 chain_spot = _safe_float(getattr(lv, "spot", None) or getattr(rv, "spot", None) or spot_px) or 0.0
-                net_gex = _safe_float(getattr(rv, "total_net_gex", None) or getattr(lv, "total_net_gex", None))
+                # Zero-safe lookup: preserve a true 0.0 book instead of treating it as missing via `or`
+                rv_gex = getattr(rv, "total_net_gex", None) if rv is not None else None
+                lv_gex = getattr(lv, "total_net_gex", None) if lv is not None else None
+                net_gex = _safe_float(rv_gex if rv_gex is not None else lv_gex)
                 gk = _compute_signed_bs_greeks(
                     getattr(dash, "contracts", None),
                     chain_spot,
@@ -576,6 +583,7 @@ class CockpitWorkflowAdapter:
                     is_stale=(net_gex is None or age_s > self.engine.config.options_stale_limit_sec),
                     age_seconds=round(age_s, 1),
                     oi_timestamp=(fetched_val.isoformat() if isinstance(fetched_val, datetime) else str(fetched_val) if fetched_val else None),
+                    options_window=pinned_window,
                 )
         except Exception as exc:
             log.debug("live_fetcher read skipped for %s: %s", key, exc)

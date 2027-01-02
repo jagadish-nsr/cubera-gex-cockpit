@@ -263,7 +263,11 @@
     let tag = "WAIT";
     let msg = "";
 
-    if (phase === "POST_MARKET") {
+    if (d.refresh_error) {
+      cls = "err";
+      tag = "REFRESH ERROR · LAST-GOOD";
+      msg = `Live refresh failed (${esc(d.refresh_error)}). Showing last-good snapshot${d.last_refresh_ts ? ` from ${esc(String(d.last_refresh_ts).slice(11, 19))} IST` : ""} — verify feeds before acting.`;
+    } else if (phase === "POST_MARKET") {
       tag = "MARKET CLOSED";
       msg = `Session ended. Review today's Signal Outcomes and update any open trades in Exit Monitor. Trades used: <strong>${trades}</strong>.`;
     } else if (phase === "CLOSING_SESSION") {
@@ -373,7 +377,7 @@
         <div class="wf-gate-card">
           <div class="wf-gate-head"><span>2. ${isSimple ? "Backdrop (Options)" : "Gate 2 · WEATHER (Book)"}${tip("Options call−put balance (short_call_short_put). Hedging is unmeasured and OI lags.")}</span><span class="wf-badge ${wxCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.weather_label) : (g.weather_label || "DEGRADED"))}</span></div>
           <div class="wf-gate-val wf-mono">${isSimple ? (d.options && d.options.expected_daily_move ? `Day Move ±${fmt(d.options.expected_daily_move, 0)}` : `Score ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}`) : `Score: ${g.weather_score >= 0 ? "+" : ""}${g.weather_score ?? 0}`}</div>
-          <div class="wf-gate-sub">${d.options && d.options.expected_daily_move ? (isSimple ? `Noise step ~${fmt(d.options.iv_unit, 0)} pts · map only` : `ExpMove ±${fmt(d.options.expected_daily_move, 1)} · 1 IV Unit ${fmt(d.options.iv_unit, 1)}`) : "short_call_short_put · hedging unmeasured"}</div>
+          <div class="wf-gate-sub">${d.options && d.options.options_window ? `Window: <strong>${esc(d.options.options_window)}</strong> · ` : ""}${d.options && d.options.expected_daily_move ? (isSimple ? `Noise step ~${fmt(d.options.iv_unit, 0)} pts · map only` : `ExpMove ±${fmt(d.options.expected_daily_move, 1)} · 1 IV Unit ${fmt(d.options.iv_unit, 1)}`) : "short_call_short_put · hedging unmeasured"}</div>
         </div>
         <div class="wf-gate-card">
           <div class="wf-gate-head"><span>3. ${isSimple ? "Proof (5m Flow)" : "Gate 3 · TRIGGER (Flow)"}${tip("Wait for a COMPLETED 5-minute Futures bar confirming buyers or sellers acted.")}</span><span class="wf-badge ${trCls}">${esc(isSimple ? plain(WF_PLAIN_GATE, g.trigger) : (g.trigger || "WAIT"))}</span></div>

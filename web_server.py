@@ -12989,10 +12989,13 @@ async def workflow_guide_page():
 
 # --------------------------------------------------------------------------
 # Workflow Engine Router (isolated decision-support tab, /api/workflow/*)
+# Skip mounting when running as ingest-only process (COCKPIT_ROLE=ingest)
+# so importing boot_broker_ingest_lanes never constructs WorkflowStore.
 # --------------------------------------------------------------------------
-if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
+if getattr(config, "WORKFLOW_ENGINE_ENABLED", True) and os.environ.get("COCKPIT_ROLE", "").lower() != "ingest":
     try:
         from workflow import CockpitWorkflowAdapter as _WFAdapter, IntradayWorkflowEngine as _WFEngine, WorkflowStore as _WFStore
+        from workflow.models import IndexSymbol as _WFIndexSymbol
         from workflow.router import create_workflow_router as _create_workflow_router
         import threading as _wf_threading, time as _wf_time
 
@@ -13033,7 +13036,12 @@ if getattr(config, "WORKFLOW_ENGINE_ENABLED", True):
                     for _sym in config.INDICES.keys():
                         try:
                             _wf_adapter.refresh_symbol(_sym)
+                            _wf_engine.clear_refresh_error(_WFIndexSymbol(_sym), _now_ist)
                         except Exception as _sym_exc:
+                            try:
+                                _wf_engine.record_refresh_error(_WFIndexSymbol(_sym), str(_sym_exc))
+                            except Exception:
+                                pass
                             _now_t = _wf_time.time()
                             if _now_t - _wf_last_warn.get(_sym, 0.0) >= 300.0:
                                 _wf_last_warn[_sym] = _now_t

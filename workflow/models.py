@@ -153,6 +153,7 @@ class EngineConfig:
     program_breadth_extreme: float = 0.80
     futures_stale_limit_sec: float = 20.0       # NSE quiet-tape tolerance (was 5.0 -> false halts)
     sensex_futures_stale_limit_sec: float = 60.0 # BSE thinner futures print cadence
+    futures_stale_alert_delay_sec: float = 90.0  # Elapsed stale time before CRITICAL alert (poll-rate independent)
     options_stale_limit_sec: float = 180.0
     monte_carlo_dd_cone_r: float = 8.0
     lunch_start_hhmm: Tuple[int, int] = (12, 0)
@@ -212,6 +213,7 @@ class OptionsContext:
     age_seconds: float = 0.0
     sign_model: str = SIGN_MODEL
     oi_timestamp: Optional[str] = None
+    options_window: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -229,7 +231,7 @@ class ProfileLevels:
     dev_val: Optional[float] = None
     overnight_high: Optional[float] = None
     overnight_low: Optional[float] = None
-    overnight_gap_pct: float = 0.0
+    overnight_gap_pct: Optional[float] = None
     overnight_heavy_volume: bool = False
     naked_pocs: List[float] = field(default_factory=list)
     single_print_zones: List[Tuple[float, float]] = field(default_factory=list)

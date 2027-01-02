@@ -68,6 +68,16 @@ class NotificationLog:
             if seq > self._seq:
                 self._seq = int(seq)
 
+    def seed_cooldowns(self, entries: List[Tuple[IndexSymbol, str, datetime]]) -> None:
+        """Restore recent ``(symbol, dedupe_key) -> last_ts`` cooldowns after restart."""
+        with self._lock:
+            for sym, dkey, ts in entries:
+                norm = to_ist_naive(ts)
+                k = (sym, dkey)
+                prev = self._last_emitted.get(k)
+                if prev is None or norm > prev:
+                    self._last_emitted[k] = norm
+
     def emit(
         self,
         *,
