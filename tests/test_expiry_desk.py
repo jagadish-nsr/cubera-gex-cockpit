@@ -268,20 +268,29 @@ def test_blank_poll_holds_the_last_complete_read(desk):
 
 def test_expiry_tab_owns_the_blast_card():
     html = Path("app/static/index.html").read_text(encoding="utf-8")
-    cockpit, _, expiry = html.partition('id="tab-expiry"')
-    assert 'id="tab-cockpit"' in cockpit
-    assert 'id="gamma-blast-card"' not in cockpit
-    assert 'id="crossover-watch"' not in cockpit
+    js = Path("app/static/js/cockpit.js").read_text(encoding="utf-8")
+    cockpit = html.split('id="tab-cockpit"', 1)[1].split('id="tab-target-engine"', 1)[0]
+    expiry = html.split('id="tab-expiry"', 1)[1].split('id="structural-map-card"', 1)[0]
+    assert 'id="tab-expiry"' in cockpit
+    assert 'class="tab-pane"' not in html.split('id="tab-expiry"', 1)[1][:80]
     assert 'id="gamma-blast-card"' in expiry
     assert 'id="crossover-watch"' in expiry
     assert 'id="expiry-final-window"' in expiry
+    assert 'id="expiry-quiet"' in expiry
+    assert 'id="expiry-live"' in expiry
     assert 'id="session-desk"' in cockpit
-    assert 'id="book-structure-card"' in cockpit
-    # No Cockpit redirects to Expiry — the tab button is enough.
+    assert 'id="book-structure-card"' not in cockpit
+    assert 'id="book-structure-card"' in html
+    assert 'id="tab-btn-expiry"' not in html
     assert 'id="cockpit-expiry-link"' not in html
     assert 'id="book-structure-expiry-link"' not in html
-    # Session map sits above Decisive GO on the cockpit (preview hierarchy).
-    assert cockpit.index('id="session-desk"') < cockpit.index('id="go-firing-lane"')
+    # Signed-off Desk: alert + GO, then session map.
+    assert cockpit.index('id="go-firing-lane"') < cockpit.index('id="session-desk"')
+    # 0DTE Desk order: session map, then expiry live module, then structural map.
+    assert cockpit.index('id="session-desk"') < cockpit.index('id="tab-expiry"')
+    assert cockpit.index('id="tab-expiry"') < cockpit.index('id="structural-map-card"')
+    assert '"expiry": "tab-expiry"' in js
+    assert 'expiryJump' in js
 
 
 def test_calendar_expiry_after_close_keeps_the_tab(desk):

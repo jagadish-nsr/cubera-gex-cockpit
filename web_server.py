@@ -11329,8 +11329,8 @@ async def standalone_tradingview_chart(symbol: str = "NIFTY", timeframe: str = "
       border-color: #38bdf8;
     }}
     body.theme-light {{
-      background: #f1f5f9;
-      color: #0f172a;
+      background: #F4F1EA;
+      color: #141413;
     }}
     body.theme-light #popout-header {{
       background: #ffffff;
@@ -11402,7 +11402,13 @@ async def standalone_tradingview_chart(symbol: str = "NIFTY", timeframe: str = "
     let currentSym = "{sym}";
     let currentTf = "{tf}";
     let currentEng = "{eng}";
-    let currentTheme = localStorage.getItem("cubera_theme") || "dark";
+    function resolveThemeAlias(raw) {{
+      const t = String(raw || "").trim().toLowerCase();
+      if (t === "light" || t === "paper") return "light";
+      if (t === "dark" || t === "ink") return "dark";
+      return "";
+    }}
+    let currentTheme = resolveThemeAlias(localStorage.getItem("cubera_theme")) || "dark";
     let gexChart = null;
     let candleSeries = null;
     let vwapSeries = null;
@@ -11416,18 +11422,20 @@ async def standalone_tradingview_chart(symbol: str = "NIFTY", timeframe: str = "
     let lastCandlesCount = 0;
 
     function applyPopoutTheme(t) {{
-      currentTheme = t;
-      localStorage.setItem("cubera_theme", t);
-      const isL = t === "light";
+      const next = resolveThemeAlias(t);
+      if (!next) return;
+      currentTheme = next;
+      localStorage.setItem("cubera_theme", next);
+      const isL = next === "light";
       document.body.classList.toggle("theme-light", isL);
       document.body.classList.toggle("theme-dark", !isL);
       const btn = document.getElementById("btn-popout-theme");
       if (btn) btn.textContent = isL ? "☀️ Light" : "🌙 Dark";
       if (gexChart) {{
         gexChart.applyOptions({{
-          layout: {{ background: {{ color: isL ? "#ffffff" : "#080c14" }}, textColor: isL ? "#334155" : "#94a3b8" }},
-          grid: {{ vertLines: {{ color: isL ? "rgba(15,23,42,0.06)" : "rgba(56,189,248,0.06)" }}, horzLines: {{ color: isL ? "rgba(15,23,42,0.06)" : "rgba(56,189,248,0.06)" }} }},
-          rightPriceScale: {{ borderColor: isL ? "rgba(203, 213, 225, 0.8)" : "rgba(51, 65, 85, 0.45)" }}
+          layout: {{ background: {{ color: isL ? "#EBE6DC" : "#0E0D0C" }}, textColor: isL ? "#5C584F" : "#B0AAA0" }},
+          grid: {{ vertLines: {{ color: isL ? "rgba(20,20,19,0.06)" : "rgba(244,241,234,0.06)" }}, horzLines: {{ color: isL ? "rgba(20,20,19,0.06)" : "rgba(244,241,234,0.06)" }} }},
+          rightPriceScale: {{ borderColor: isL ? "#DFDAD0" : "#2A2824" }}
         }});
       }}
     }}

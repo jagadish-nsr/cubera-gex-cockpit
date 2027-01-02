@@ -110,8 +110,8 @@
 }
 .lite-body .cf-cell.lean-down .cf-lean { color: var(--stop); }
 .lite-body .cf-cell.lean-flat {
-  border-color: rgba(56, 189, 248, 0.28);
-  background: rgba(56, 189, 248, 0.08);
+  border-color: rgba(107, 140, 255, 0.28);
+  background: rgba(107, 140, 255, 0.08);
 }
 .lite-body .cf-cell.lean-flat .cf-lean { color: var(--spark); }
 .lite-body .cf-cell.lean-na { opacity: 0.65; }
@@ -221,8 +221,15 @@
 .lite-body {
   margin: 0;
   min-height: 100vh;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: none;
   color: var(--ink);
+  font-family: var(--font);
+}
+[data-theme="light"] .lite-body,
+body.theme-light.lite-body {
+  background-image: linear-gradient(var(--rule) 1px, transparent 1px), linear-gradient(90deg, var(--rule) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 
 #lite-app {
@@ -840,6 +847,7 @@
   bottom: 18px;
   right: 18px;
   z-index: 80;
+  pointer-events: none;
   background: var(--surface-1);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1123,11 +1131,11 @@
 /* Alert trigger: blink the responsible card for 10s */
 @keyframes lite-alert-card-blink {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0);
+    box-shadow: 0 0 0 0 rgba(107, 140, 255, 0);
     border-color: var(--line);
   }
   50% {
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.55), 0 0 22px rgba(56, 189, 248, 0.35);
+    box-shadow: 0 0 0 3px rgba(107, 140, 255, 0.55), 0 0 22px rgba(107, 140, 255, 0.35);
     border-color: var(--spark);
   }
 }
@@ -1166,4 +1174,34 @@
 .lite-body .lite-alert-flash[data-flash-kind="sentinel"],
 .lite-body .lite-alert-flash.alert-tape-go {
   animation-name: lite-alert-card-blink-go;
+}
+
+.lite-brand-title,
+.lite-card .session-desk-title {
+  font-family: var(--display);
+}
+.lite-tab.active {
+  border-color: var(--spark);
+}
+#tab-home .lite-stack,
+.lite-pane[data-pane="NIFTY"] .lite-stack,
+.lite-pane[data-pane="BANKNIFTY"] .lite-stack,
+.lite-pane[data-pane="SENSEX"] .lite-stack {
+  display: grid;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 8px;
+}
+#tab-home .lite-stack > .lite-home-boards,
+#tab-home .lite-stack > .lite-home-foot,
+#tab-home .lite-stack > #home-kpi-card,
+.lite-index-top {
+  grid-column: 1 / -1;
+}
+@media (max-width: 900px) {
+  #tab-home .lite-stack,
+  .lite-pane[data-pane="NIFTY"] .lite-stack,
+  .lite-pane[data-pane="BANKNIFTY"] .lite-stack,
+  .lite-pane[data-pane="SENSEX"] .lite-stack {
+    grid-template-columns: 1fr;
+  }
 }

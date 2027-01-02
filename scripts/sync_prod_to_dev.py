@@ -16,7 +16,7 @@ Synchronizes:
      - data/journal/timeseries/<SYMBOL>.csv
   3. SQLite database records (deletes dev rows for the target date(s) and copies prod rows):
      - data/sentinel.db (sentinel_bars, sentinel_signals, signal_outcomes, sentinel_daily_cvd)
-     - data/journal/market_snapshot.db (market_auctions_history, session_snapshots)
+     - data/journal/market_snapshot.db (market_auctions_history, premarket_path_events, session_snapshots)
      - data/journal/recommendations.db (recommendation_records, score_history, events, ml_features)
      - data/journal/big_money.db (events, futures_state)
      - data/journal/commentary.db (commentary_entries, bites, events, session_recaps)
@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import shutil
 import sqlite3
@@ -141,7 +142,7 @@ def sync_partitioned_files(
             for file_name in files:
                 matched_date = None
                 for d in target_dates:
-                    if d in file_name:
+                    if d in file_name or d.replace("-", "") in file_name:
                         matched_date = d
                         break
                 if not matched_date:
@@ -165,16 +166,16 @@ def sync_partitioned_files(
     if today_iso in target_dates:
         prod_journal = prod_dir / "data" / "journal"
         if prod_journal.is_dir():
-            for pkl in prod_journal.glob("latest_snap_*.pkl"):
-                dev_pkl = dev_dir / "data" / "journal" / pkl.name
+            for snap in list(prod_journal.glob("latest_snap_*.pkl")) + list(prod_journal.glob("latest_snap_*.meta.json")):
+                dev_snap = dev_dir / "data" / "journal" / snap.name
                 synced.append({
                     "date": today_iso,
-                    "rel_path": str(Path("data") / "journal" / pkl.name),
-                    "size_bytes": pkl.stat().st_size,
+                    "rel_path": str(Path("data") / "journal" / snap.name),
+                    "size_bytes": snap.stat().st_size,
                 })
                 if not dry_run:
-                    dev_pkl.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(pkl, dev_pkl)
+                    dev_snap.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(snap, dev_snap)
 
     # Expiry desk books are one JSON per index; sync when the book's date is in range.
     prod_expiry = prod_dir / "data" / "journal" / "expiry_desk"
@@ -300,7 +301,15 @@ def sync_all_combined_csvs(
 # ==============================================================================
 
 def _connect_ro(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+    """Open a prod DB for reading. WAL files without a live -shm can fail URI mode=ro."""
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+        conn.execute("SELECT 1")
+        return conn
+    except sqlite3.Error:
+        conn = sqlite3.connect(str(path), timeout=10.0)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
 
 
 def _connect_rw(path: Path) -> sqlite3.Connection:
@@ -485,7 +494,17 @@ def sync_market_snapshot_db(
         )
         results.append(res)
 
-        # 2. session_snapshots (sync current snapshot rows if today or latest completed session is included)
+        # 2. premarket_path_events
+        res = _sync_table(
+            p_conn, d_conn, "premarket_path_events",
+            select_sql=f"SELECT * FROM premarket_path_events WHERE trade_date IN ({q_marks})",
+            delete_sql=f"DELETE FROM premarket_path_events WHERE trade_date IN ({q_marks})",
+            params=target_dates,
+            dry_run=dry_run,
+        )
+        results.append(res)
+
+        # 3. session_snapshots (sync current snapshot rows if today or latest completed session is included)
         today_iso = date.today().isoformat()
         if today_iso in target_dates or target_dates[-1] >= today_iso:
             res = _sync_table(

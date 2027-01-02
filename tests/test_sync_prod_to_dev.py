@@ -90,6 +90,33 @@ class TestSyncProdToDev(unittest.TestCase):
         # Ensure 2026-11-02 was NOT copied
         self.assertFalse((dev / "data" / "journal" / "dhan_futures" / "NIFTY" / "2026-11-02.parquet").exists())
 
+    def test_sync_partitioned_files_matches_compact_span_dates(self):
+        prod = self.tmp_path / "prod"
+        dev = self.tmp_path / "dev"
+        span = prod / "data" / "journal" / "span"
+        span.mkdir(parents=True)
+        (span / "nsccl.20261103.s.spn").write_text("span-prod")
+        (span / "nsccl.20261102.s.spn").write_text("span-old")
+
+        res = sync_partitioned_files(prod, dev, {"2026-11-03"}, dry_run=False)
+        self.assertEqual(len(res), 1)
+        self.assertEqual((dev / "data" / "journal" / "span" / "nsccl.20261103.s.spn").read_text(), "span-prod")
+        self.assertFalse((dev / "data" / "journal" / "span" / "nsccl.20261102.s.spn").exists())
+
+    def test_sync_expiry_desk_json_requires_json_import(self):
+        prod = self.tmp_path / "prod"
+        dev = self.tmp_path / "dev"
+        expiry = prod / "data" / "journal" / "expiry_desk"
+        expiry.mkdir(parents=True)
+        (expiry / "NIFTY.json").write_text('{"date": "2026-11-03", "synth": []}')
+
+        res = sync_partitioned_files(prod, dev, {"2026-11-03"}, dry_run=False)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(
+            (dev / "data" / "journal" / "expiry_desk" / "NIFTY.json").read_text(),
+            '{"date": "2026-11-03", "synth": []}',
+        )
+
     def test_sync_combined_csv(self):
         p_csv = self.tmp_path / "prod_sessions.csv"
         d_csv = self.tmp_path / "dev_sessions.csv"

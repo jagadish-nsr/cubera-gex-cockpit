@@ -210,6 +210,11 @@ def test_get_root_cockpit_html():
     assert 'id="tab-ops"' in html
     assert 'id="tab-commentary"' in html
     assert 'id="tab-admin"' in html
+    assert 'id="tab-expiry"' in html
+    assert 'id="tab-reports"' in html
+    assert 'id="orderbook-heatmap-card"' in html
+    assert 'id="strike-heatmap-canvas"' in html
+    assert 'id="tab-btn-expiry"' not in html
 
 def test_get_status_schema_and_ist_clock():
     """Verify GET /api/status returns valid state and clean IST clock."""
@@ -1457,6 +1462,9 @@ def test_dark_light_theme_mode_toggle():
     assert 'id="btn-theme-toggle"' not in html, "Header theme toggle should live in the sidebar"
     assert "cubera_theme" in html, "Early theme initializer missing in <head>"
     assert 'data-theme' in html, "data-theme attribute logic missing"
+    assert "paper" in html and "ink" in html, "Theme aliases missing from FOUC"
+    assert "fonts.css" in html, "Self-hosted fonts stylesheet missing"
+    assert 'id="btn-sidebar-menu"' in html, "Mobile rail button missing"
 
     # 2. Check cockpit.css has light mode tokens
     status, _, content = asyncio.run(asgi_request("GET", "/static/css/cockpit.css"))
@@ -1464,7 +1472,8 @@ def test_dark_light_theme_mode_toggle():
     css = content.decode("utf-8")
     assert '[data-theme="light"]' in css, "Light theme CSS rules missing in cockpit.css"
     assert "theme-light" in css, "theme-light class missing in cockpit.css"
-    assert "--bg: #f1f5f9" in css, "Light theme background variable missing"
+    assert "--bg: #F4F1EA" in css, "Paper theme background variable missing"
+    assert "--call:" in css and "--put:" in css, "Wall color tokens missing"
 
     # 3. Check cockpit.js has theme functions
     status, _, content = asyncio.run(asgi_request("GET", "/static/js/cockpit.js"))
@@ -1474,6 +1483,12 @@ def test_dark_light_theme_mode_toggle():
     assert "function toggleTheme" in js, "toggleTheme function missing in cockpit.js"
     assert "btn-theme-toggle" in js, "Theme toggle event binding missing in cockpit.js"
     assert "cubera_theme" in js, "Theme localStorage persistence missing in cockpit.js"
+    assert "function resolveThemeAlias" in js, "Theme alias helper missing"
+    assert 't === "paper"' in js and 't === "ink"' in js, "paper/ink aliases missing"
+    assert 'refreshOrderbookHeatmap(requestedSym)' in js
+    assert 'refreshFootprint5m(requestedSym)' in js
+    assert 'refreshStrikeHeatmap(requestedSym)' in js
+    assert "/api/cockpit-data?symbol=" in js
 
 
 def test_wall_chase_watch_endpoint_all_indices():

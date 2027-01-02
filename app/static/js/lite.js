@@ -16,7 +16,12 @@
     window: WINDOW,
     lastGo: {},
     timers: {},
-    theme: document.documentElement.getAttribute("data-theme") || "dark",
+    theme: (function () {
+      const raw = document.documentElement.getAttribute("data-theme") || "";
+      const t = String(raw).toLowerCase();
+      if (t === "light" || t === "paper") return "light";
+      return "dark";
+    })(),
     /** Same mute key as Pro so Lite/Pro share the Audio ON/MUTE preference. */
     soundEnabled: (function () { try { return localStorage.getItem("cubera_audio_muted") !== "true"; } catch (e) { return true; } })(),
     audioCtx: null,
@@ -71,6 +76,13 @@
       .replace(/"/g, "&quot;");
   }
 
+  function plainChrome(value) {
+    return String(value == null ? "" : value)
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\uFE0F\u200D]/gu, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function fmtPx(v, digits) {
     const n = Number(v);
     if (!Number.isFinite(n) || n <= 0) return "—";
@@ -94,7 +106,7 @@
   function kpiText(node) {
     if (node == null) return "—";
     if (typeof node === "object") {
-      if (node.val != null && node.val !== "" && node.val !== "None") return String(node.val);
+      if (node.val != null && node.val !== "" && node.val !== "None") return plainChrome(node.val) || String(node.val);
       if (node.raw != null && Number(node.raw) > 0) return fmtStrike(node.raw);
       return "—";
     }
@@ -155,6 +167,7 @@
     return `
       <div class="lite-stack" data-lite-symbol="${esc(sym)}">
         <div class="lite-stale-banner" id="${id("stale")}" role="alert" hidden></div>
+        <div class="lite-idx-col">
         <div class="lite-index-top">
           <article class="ladder-card lite-card">
             <div class="session-desk-head">
@@ -228,18 +241,6 @@
           <div id="${id("sm-chase")}" class="structural-map-chase"></div>
         </article>
 
-        <section class="direction-confluence lite-card" id="${id("confluence")}" aria-label="Direction confluence heatmap">
-          <div class="direction-confluence-head">
-            <div>
-              <small>Direction confluence</small>
-              <b id="${id("cf-verdict")}">NO READ</b>
-              <p id="${id("cf-headline")}">Lean board, not a predictor.</p>
-            </div>
-            <div class="direction-confluence-tally" id="${id("cf-tally")}"></div>
-          </div>
-          <div class="direction-confluence-grid" id="${id("cf-grid")}"></div>
-        </section>
-
         <section class="go-firing-lane lite-card" id="${id("go-card")}" aria-label="Decisive GO">
           <div class="go-lane-toolbar">
             <span class="go-lane-label">Decisive GO</span>
@@ -252,6 +253,20 @@
           </div>
           <div id="${id("go-body")}" class="go-primary-card"></div>
           <div class="go-actions" id="${id("go-actions")}"></div>
+        </section>
+        </div>
+
+        <div class="lite-idx-col">
+        <section class="direction-confluence lite-card" id="${id("confluence")}" aria-label="Direction confluence heatmap">
+          <div class="direction-confluence-head">
+            <div>
+              <small>Direction confluence</small>
+              <b id="${id("cf-verdict")}">NO READ</b>
+              <p id="${id("cf-headline")}">Lean board, not a predictor.</p>
+            </div>
+            <div class="direction-confluence-tally" id="${id("cf-tally")}"></div>
+          </div>
+          <div class="direction-confluence-grid" id="${id("cf-grid")}"></div>
         </section>
 
         <div class="cockpit-tape-row lite-tape-row">
@@ -363,6 +378,7 @@
             <div id="${id("expiry-study")}" class="session-desk-sub">Waiting for the parity strike.</div>
           </div>
         </section>
+        </div>
       </div>`;
   }
 
@@ -437,7 +453,7 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Update failed");
       box.checked = !!data.enabled;
-          paintAutoRenew(data);
+      paintAutoRenew(data);
       toast(data.message || "Auto-renew updated.");
     } catch (err) {
       box.checked = !want;
@@ -469,13 +485,13 @@
       label.style.color = st.spot_stale ? "var(--warn)" : "";
     }
     const feed = el(sym, "feed-badge");
-    if (feed) feed.textContent = st.feed_badge || st.session_label || "—";
+    if (feed) feed.textContent = plainChrome(st.feed_badge || st.session_label) || "—";
     const exp = el(sym, "expiry-target");
     if (exp) exp.textContent = st.expiry_target || "—";
     const dte = el(sym, "dte-badge");
-    if (dte) dte.textContent = st.dte_badge || "—";
+    if (dte) dte.textContent = plainChrome(st.dte_badge) || "—";
     const mode = el(sym, "mode-desc");
-    if (mode) mode.textContent = st.mode_desc || `${sym} · ${state.window}`;
+    if (mode) mode.textContent = plainChrome(st.mode_desc) || `${sym} · ${state.window}`;
     const clock = document.getElementById("lite-clock");
     if (clock && st.ist_time) clock.textContent = st.ist_time;
     paintTokenStatus(st.dhan_token);
@@ -526,11 +542,11 @@
           : "unavailable";
       }
     }
-    if (el(sym, "pm-play")) el(sym, "pm-play").textContent = pm.favored_play || "Map only";
-    if (el(sym, "pm-badge")) el(sym, "pm-badge").textContent = pm.regime_badge || (morning ? "Morning briefing" : "Pre-bell");
+    if (el(sym, "pm-play")) el(sym, "pm-play").textContent = plainChrome(pm.favored_play) || "Map only";
+    if (el(sym, "pm-badge")) el(sym, "pm-badge").textContent = plainChrome(pm.regime_badge) || (morning ? "Morning briefing" : "Pre-bell");
     if (el(sym, "pm-brief")) {
       el(sym, "pm-brief").textContent =
-        pm.regime_briefing || pm.briefing || pm.status_text ||
+        plainChrome(pm.regime_briefing || pm.briefing || pm.status_text) ||
         "Prior-session walls. The open is a print on the book, not a fade.";
     }
     const oiShown = pm.oi_as_of_display || pm.oi_as_of || "";
@@ -544,8 +560,8 @@
     const watchEl = el(sym, "pm-watch");
     if (watchEl) {
       if (watch && watch.status && String(watch.status).toUpperCase() !== "UNAVAILABLE") {
-        watchEl.innerHTML = `<b>${esc(watch.title || "Opening watch")}</b> · ${esc(watch.side_hint || watch.status)}
-          <div class="session-desk-sub">${esc(watch.trigger || "")}${watch.invalidation ? " · inval " + esc(watch.invalidation) : ""}</div>`;
+        watchEl.innerHTML = `<b>${esc(plainChrome(watch.title) || "Opening watch")}</b> · ${esc(plainChrome(watch.side_hint || watch.status) || watch.status || "")}
+          <div class="session-desk-sub">${esc(plainChrome(watch.trigger) || "")}${watch.invalidation ? " · inval " + esc(plainChrome(watch.invalidation) || watch.invalidation) : ""}</div>`;
       } else {
         watchEl.textContent = "";
       }
@@ -607,6 +623,28 @@
     }
   }
 
+  function sessionLevelTableHtml(desk, fmt, esc) {
+    const va = (desk && desk.value) || {};
+    const bl = va.book_levels || {};
+    const fut = (desk && desk.futures) || {};
+    const bm = (desk && desk.big_money) || {};
+    const px = (v) => (v == null || !Number.isFinite(Number(v)) || Number(v) <= 0 ? "—" : fmt(v));
+    const futPx = (fut && (fut.near_px || fut.ltp)) || (bm.heaviest && (bm.heaviest.spot_equiv || bm.heaviest.price));
+    return `
+      <table class="session-level-table">
+        <thead><tr><th>Level</th><th>Strike</th><th>Read</th></tr></thead>
+        <tbody>
+          <tr><td class="role">Call wall</td><td class="call">${px(bl.call_wall)}</td><td class="role">concentration</td></tr>
+          <tr><td class="role">Put wall</td><td class="put">${px(bl.put_wall)}</td><td class="role">max pain ${px(bl.max_pain)}</td></tr>
+          <tr><td class="role">Spot / DEX flip</td><td>${px(va.live_spot || va.close)}</td><td class="role">${px(bl.dex_flip)} inventory map</td></tr>
+          <tr><td class="role">Gamma flip</td><td>${px(bl.flip)}</td><td class="role">call−put balance</td></tr>
+          <tr><td class="role">TPO POC / VAH / VAL</td><td>${px(va.poc)}</td><td class="role">${px(va.vah)} / ${px(va.val)}</td></tr>
+          <tr><td class="role">Futures</td><td>${px(futPx)}</td><td class="role">${esc((fut && fut.quadrant) || "—")}</td></tr>
+        </tbody>
+      </table>
+      <p class="session-desk-sub">Concentration under ${esc((desk && desk.sign) || "short_call_short_put")}. NSE hedging unmeasured. OI lags. Not a pin.</p>`;
+  }
+
   function sessionDeskHtml(desk) {
     if (!desk) return `<div class="session-desk-sub">Session strip unavailable.</div>`;
     const esc = (s) => String(s == null ? "—" : s).replace(/</g, "&lt;");
@@ -618,6 +656,7 @@
     const bm = desk.big_money || {};
     const fl = desk.flow || {};
     const fut = desk.futures || {};
+    const levelTable = sessionLevelTableHtml(desk, fmt, esc);
     const fmtVol = (v) => {
       const n = Number(v);
       if (!Number.isFinite(n) || n <= 0) return "—";
@@ -879,6 +918,7 @@
     }
 
     return `
+      ${levelTable}
       <div class="sd-stack">
         ${bmHtml}
         ${vmapHtml}
@@ -920,7 +960,7 @@
       verdict.style.color = conf.color || "var(--spark)";
     }
     if (headline) {
-      headline.textContent = conf.headline
+      headline.textContent = plainChrome(conf.headline)
         || "Bias, regime, PCR, flip, walls, skew, VIX, breadth, max pain, and futures positioning — all vote.";
     }
     if (tally) {
@@ -984,7 +1024,7 @@
     const st = String(decision.state || "HOLD").toUpperCase();
     if (strip) strip.className = "go-posture-strip go-state-" + st.toLowerCase();
     if (pill) pill.textContent = `${st}${decision.score != null ? " " + Number(decision.score).toFixed(0) : ""}`;
-    if (thesis) thesis.textContent = `${decision.strategy_key || "—"} · ${decision.thesis || ""}`;
+    if (thesis) thesis.textContent = `${plainChrome(decision.strategy_key) || "—"} · ${plainChrome(decision.thesis) || decision.thesis || ""}`;
     const ctx = decision.context || {};
     if (levelsEl) {
       levelsEl.textContent = [
@@ -1449,7 +1489,7 @@
       if (badge) badge.textContent = "STARTING";
       return;
     }
-    if (badge) badge.textContent = alert.badge || alert.zone || alert.stance || "—";
+    if (badge) badge.textContent = plainChrome(alert.badge || alert.zone || alert.stance) || "—";
     if (timeEl) timeEl.textContent = alert.timestamp || "--:--:-- IST";
     maybeWatchAlertSound(sym, alert);
     if (tape) {
@@ -1464,8 +1504,8 @@
     }
     const message = String(alert.message || alert.outcome || alert.body || "").trim();
     const parts = message.split("\n").map((p) => p.trim()).filter(Boolean);
-    const regime = parts[0] || `${alert.regime_type || "Book unclear"} · ${alert.stance || "STAY OUT"}`;
-    const play = parts.slice(1).join(" ") || alert.playbook || alert.drivers || "";
+    const regime = plainChrome(parts[0] || `${alert.regime_type || "Book unclear"} · ${alert.stance || "STAY OUT"}`);
+    const play = plainChrome(parts.slice(1).join(" ") || alert.playbook || alert.drivers || "");
     body.innerHTML = `<div class="alert-tape-line"><p class="tape-regime-line">${esc(regime)}</p><p class="tape-playbook-line">${esc(play)}</p></div>`;
   }
 
@@ -1481,7 +1521,7 @@
       rows.push({
         t: a.time || "",
         order: Number(a.ts) || 0,
-        text: a.insight_text || a.message || a.label || a.signal || a.type || "signal",
+        text: plainChrome(a.insight_text || a.message || a.label || a.signal || a.type || "signal") || "signal",
         status: String(a.status || "ACTIVE").toUpperCase(),
         type: a.type || a.category || "SIGNAL",
         bias: a.bias || a.category || "",
@@ -1501,7 +1541,7 @@
           <b>${esc(r.type)}</b>
           <span class="session-desk-sub">${esc(r.t)}${r.status && r.status !== "ACTIVE" ? " · " + esc(r.status) : ""}</span>
         </div>
-        <div style="font-size:0.8rem;color:var(--ink)">${esc(r.text)}</div>
+        <div style="font-size:0.8rem;color:var(--ink)">${esc(plainChrome(r.text) || r.text)}</div>
         <div class="session-desk-sub">${esc(r.bias)}${r.score != null ? " · score " + esc(r.score) : ""}</div>
       </div>`;
     }).join("");
@@ -1518,8 +1558,8 @@
       return;
     }
     if (phase) {
-      const tag = data.date_badge_text || data.session_date || "";
-      phase.textContent = `${data.phase || "Session"}${tag ? " · " + tag : ""}`;
+      const tag = plainChrome(data.date_badge_text || data.session_date) || "";
+      phase.textContent = `${plainChrome(data.phase) || "Session"}${tag ? " · " + tag : ""}`;
     }
     const cards = (data.cards || data.entries || []).filter((c) => !c.is_placeholder);
     if (!cards.length) {
@@ -1529,9 +1569,9 @@
     }
     const lineHtml = (c) => {
       const t = c.time_str || c.time || "";
-      const topic = c.topic ? ` · ${c.topic}` : "";
-      const head = c.headline || "—";
-      const body = c.body ? ` — ${c.body}` : "";
+      const topic = c.topic ? ` · ${plainChrome(c.topic) || c.topic}` : "";
+      const head = plainChrome(c.headline) || "—";
+      const body = c.body ? ` — ${plainChrome(c.body) || c.body}` : "";
       return `<div class="lite-comm-line"><span class="lite-comm-time">${esc(t)}</span><span class="lite-comm-text"><b>${esc(head)}</b>${esc(topic)}${esc(body)}</span></div>`;
     };
     top3.innerHTML = cards.slice(0, 3).map(lineHtml).join("");
@@ -1573,7 +1613,7 @@
           </div>
           <span class="session-desk-sub">LTP ₹${ltp.toFixed(1)} · T1 ₹${t1.toFixed(1)} · SL ₹${sl.toFixed(1)}${inval > 0 ? ` · inval ${Math.round(inval)}` : ""}</span>
         </div>
-        <div style="font-size:0.8rem;color:var(--ink-mute);margin-top:6px;line-height:1.4">${esc(c.rationale || c.play_badge || c.active_label || "")}</div>
+        <div style="font-size:0.8rem;color:var(--ink-mute);margin-top:6px;line-height:1.4">${esc(plainChrome(c.rationale || c.play_badge || c.active_label) || "")}</div>
       </div>`;
     }).join("");
   }
@@ -1676,8 +1716,8 @@
 
     const blastCard = el(sym, "gamma-blast-card");
     if (blastCard) blastCard.style.display = morning ? "none" : "flex";
-    if (el(sym, "blast-badge")) el(sym, "blast-badge").textContent = gb.badge || (gb.active ? "GAMMA BLAST: ACTIVE" : "GAMMA BLAST: INACTIVE");
-    if (el(sym, "blast-desc")) el(sym, "blast-desc").textContent = gb.description || "No gamma-blast trigger. Concentration is a map, not a pin.";
+    if (el(sym, "blast-badge")) el(sym, "blast-badge").textContent = plainChrome(gb.badge) || (gb.active ? "GAMMA BLAST: ACTIVE" : "GAMMA BLAST: INACTIVE");
+    if (el(sym, "blast-desc")) el(sym, "blast-desc").textContent = plainChrome(gb.description) || "No gamma-blast trigger. Concentration is a map, not a pin.";
     if (el(sym, "blast-score")) {
       const loc = gb.location_score != null ? gb.location_score : gb.score;
       el(sym, "blast-score").textContent = loc != null ? `${Number(loc).toFixed(0)}/100` : "—";
@@ -2099,8 +2139,8 @@
       rows.push({
         key: row.key || "",
         sym: row.sym || "—",
-        kind: row.kind || "ALERT",
-        text: String(row.text).trim(),
+        kind: plainChrome(row.kind) || "ALERT",
+        text: plainChrome(row.text) || String(row.text).trim(),
         t: row.t || "",
         side: String(row.side || "").toUpperCase(),
         rank: row.rank || 0,
@@ -2294,7 +2334,7 @@
       ? "—"
       : `${mb.advances} Adv / ${mb.declines} Dec (${mb.ratio == null ? "—" : mb.ratio + "x"})`;
     return [
-      ["Directional bias", kpiText(k.directional_bias)],
+      ["Directional bias (skew + VIX only)", kpiText(k.directional_bias)],
       ["Regime", kpiText(k.regime)],
       ["Writer imbalance", kpiText(k.net_gex)],
       ["PCR (OI)", kpiText(pcrNode)],
@@ -2348,7 +2388,7 @@
         ? `${digest.window_label}${digest.as_of_ist ? " · " + digest.as_of_ist : ""}`
         : "Overnight read";
     }
-    if (narrEl) narrEl.textContent = digest.narrative || digest.one_liner || "Overnight tape unavailable.";
+    if (narrEl) narrEl.textContent = plainChrome(digest.narrative || digest.one_liner) || "Overnight tape unavailable.";
 
     const sec = document.getElementById("home-sector-table");
     if (sec && Array.isArray(data.sectors)) {
@@ -2379,8 +2419,8 @@
       const headlines = Array.isArray(data.news_headlines) ? data.news_headlines : [];
       news.innerHTML = headlines.length
         ? headlines.slice(0, 12).map((h) => {
-          const title = h.title || h.headline || "Headline";
-          const cat = [h.category, h.sentiment, h.impact != null ? `impact ${h.impact}` : ""].filter(Boolean).join(" · ");
+          const title = plainChrome(h.title || h.headline) || "Headline";
+          const cat = [plainChrome(h.category) || h.category, plainChrome(h.sentiment) || h.sentiment, h.impact != null ? `impact ${h.impact}` : ""].filter(Boolean).join(" · ");
           const t = h.pub_time_ist || (h.age_min != null ? `${h.age_min}m ago` : "");
           const link = /^https?:\/\//i.test(String(h.url || ""))
             ? `<a href="${esc(h.url)}" target="_blank" rel="noopener noreferrer">${esc(title)}</a>`
@@ -2743,11 +2783,11 @@
         if (z.status === "swept" || z.status === "run") cls.push("is-mitigated");
 
         const tagsHtml = (z.tags || [])
-          .map((t) => `<span class="sm-tag tone-${esc(t.tone || "mute")}">${esc(t.text)}</span>`)
+          .map((t) => `<span class="sm-tag tone-${esc(t.tone || "mute")}">${esc(plainChrome(t.text) || t.text)}</span>`)
           .join("");
         const subHtml = z.sub ? `<span class="sm-sub" title="${esc(z.sub)}">${esc(z.sub)}</span>` : "";
         const badges = [];
-        if (z.badge) badges.push(`<span class="sm-badge tone-${esc(z.badge_tone || "mute")}">${esc(z.badge)}</span>`);
+        if (z.badge) badges.push(`<span class="sm-badge tone-${esc(z.badge_tone || "mute")}">${esc(plainChrome(z.badge) || z.badge)}</span>`);
         if (z.unverified) badges.push('<span class="sm-badge tone-warn">UNCHECKED</span>');
         const sign = Number(z.dist_pts) >= 0 ? "+" : "−";
         const absPts = Math.abs(Math.round(Number(z.dist_pts) || 0)).toLocaleString("en-IN");
@@ -2910,11 +2950,20 @@
     }
   }
 
+  function resolveThemeAlias(raw) {
+    const t = String(raw || "").trim().toLowerCase();
+    if (t === "light" || t === "paper") return "light";
+    if (t === "dark" || t === "ink") return "dark";
+    return "";
+  }
+
   function toggleTheme() {
-    const next = state.theme === "light" ? "dark" : "light";
+    const current = resolveThemeAlias(state.theme) || "dark";
+    const next = current === "light" ? "dark" : "light";
     state.theme = next;
     document.documentElement.setAttribute("data-theme", next);
     document.documentElement.classList.toggle("theme-light", next === "light");
+    document.documentElement.classList.toggle("theme-dark", next === "dark");
     try { localStorage.setItem("cubera_theme", next); } catch (e) { /* ignore */ }
   }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,19 +45,16 @@ def test_telemetry_chip_in_html():
 def test_go_prefs_not_silent_catch():
     js = COCKPIT_JS.read_text(encoding="utf-8")
     # Every /api/go/prefs POST must route failures through notePrefCatch.
-    assert js.count('fetch("/api/go/prefs"') >= 1
-    assert 'notePrefCatch("GO prefs"' in js
+    # cockpit.js may insert a space after '('; the fail-loud catch is the contract.
+    fetches = list(re.finditer(r'fetch\(\s*"/api/go/prefs"', js))
+    assert fetches, "missing /api/go/prefs fetch"
+    assert re.search(r'notePrefCatch\(\s*"GO prefs"', js)
     # No bare empty catch immediately after prefs in the committed tree.
     # Scan windows around prefs fetches.
-    idx = 0
-    while True:
-        i = js.find('fetch("/api/go/prefs"', idx)
-        if i < 0:
-            break
-        window = js[i : i + 350]
+    for match in fetches:
+        window = js[match.start() : match.start() + 350]
         assert "notePrefCatch" in window, "prefs fetch missing notePrefCatch in nearby window"
         assert ".catch(() => {})" not in window
-        idx = i + 20
 
 
 def test_empty_catch_allowlist_audio_only():
