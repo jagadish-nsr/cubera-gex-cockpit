@@ -408,6 +408,43 @@
       pill.textContent = "Missing";
       pill.className = "sentinel-chip warn";
     }
+    const autoRenew = document.getElementById("lite-dhan-auto-renew-toggle");
+    if (autoRenew && !autoRenew.disabled) paintAutoRenew(tok);
+  }
+
+  function paintAutoRenew(tok) {
+    const box = document.getElementById("lite-dhan-auto-renew-toggle");
+    if (!box || !tok || typeof tok.auto_renew !== "boolean") return;
+    box.checked = tok.auto_renew;
+    const note = document.getElementById("lite-dhan-auto-renew-note");
+    if (note) {
+      note.textContent = tok.auto_renew_note || "";
+      note.hidden = !tok.auto_renew_note;
+      note.style.color = tok.auto_renew_error ? "var(--stop)" : "";
+    }
+  }
+
+  async function setAutoRenew(ev) {
+    const box = ev.target;
+    const want = box.checked;
+    box.disabled = true;
+    try {
+      const res = await fetch("/api/dhan-token/auto-renew", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: want }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Update failed");
+      box.checked = !!data.enabled;
+          paintAutoRenew(data);
+      toast(data.message || "Auto-renew updated.");
+    } catch (err) {
+      box.checked = !want;
+      toast("Auto-renew update failed: " + err.message);
+    } finally {
+      box.disabled = false;
+    }
   }
 
   function paintStatus(sym, st) {
@@ -2888,6 +2925,7 @@
       switchTab(btn.dataset.tab);
     });
     document.getElementById("lite-btn-save-token")?.addEventListener("click", saveToken);
+    document.getElementById("lite-dhan-auto-renew-toggle")?.addEventListener("change", setAutoRenew);
     document.getElementById("lite-theme-toggle")?.addEventListener("click", toggleTheme);
     document.getElementById("lite-audio-toggle")?.addEventListener("click", toggleAudio);
     updateAudioUI();

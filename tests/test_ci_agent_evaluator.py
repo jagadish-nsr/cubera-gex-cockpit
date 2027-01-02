@@ -113,6 +113,28 @@ def test_topology_flags_slow_gate_and_degraded_but_ready(prod):
     assert "rate-gate wait p50" in titles
 
 
+def test_topology_rare_slow_fetches_are_not_a_gate_p50(prod):
+    """24-Dec: chain.timing only logs fetches >= 20 s. 4 slow of 400 publishes is 1.0 %, under
+    the 5 % share, so their 17.8 s median is not the gate p50. 21 slow of 400 is 5.25 %: flagged."""
+    c = ops_db(prod)
+    for i in range(400):
+        _healthy_publish(c, f"{9 + (i // 60) % 6:02d}:{i % 60:02d}:{i % 50:02d}")
+    for ts in ("12:20:11", "12:43:31", "13:03:30", "14:40:15"):
+        put_ev(c, ts, "chain.timing", symbol="NIFTY", gate_ms=17783.8)
+    c.commit()
+    r = topology.audit(ctx_for(prod))
+    gate = r.metrics["dhan_gate_ms"]
+    assert gate["slow_fetches"] == 4 and gate["published"] == 400 and gate["slow_share_pct"] == 1.0
+    assert not any("rate-gate" in f.title for f in r.findings)
+
+    for m in range(17):
+        put_ev(c, f"10:{m:02d}:30", "chain.timing", symbol="NIFTY", gate_ms=18000)
+    c.commit()
+    r = topology.audit(ctx_for(prod))
+    assert r.metrics["dhan_gate_ms"]["slow_share_pct"] == 5.25
+    assert any("rate-gate wait p50" in f.title and f.severity == "P1" for f in r.findings)
+
+
 def test_topology_wrong_lot_is_p0_and_exact_symbol_lookup(prod):
     c = ops_db(prod)
     _healthy_publish(c, "09:20:00", sym="BANKNIFTY", lot=65)   # Nifty's lot on Bank Nifty

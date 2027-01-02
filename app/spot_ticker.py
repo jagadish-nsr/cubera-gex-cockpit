@@ -357,13 +357,18 @@ def push_ws_tick(symbol: str, ohlc: dict | None = None, fut: dict | None = None)
             changed = True
         if fut is not None:
             rec["fut"] = fut
+            rec["fut_at"] = now
             changed = True
         if changed:
-            rec["ws_at"] = now
-            rec["at"] = now
-            rec["source"] = "ws"
+            # Only an index tick proves the spot is live. 24-Dec: IDX_I went dark at 12:39 while
+            # FUT ticks kept bumping ws_at, so the REST index poll never took over.
+            if ohlc is not None:
+                rec["ws_at"] = now
+                rec["at"] = now
+                rec["source"] = "ws"
             rec["quote"] = _compile_quote(symbol, rec.get("ohlc"), rec.get("fut"))
-            snap_quote = dict(rec["quote"]) if isinstance(rec.get("quote"), dict) else None
+            if ohlc is not None and isinstance(rec.get("quote"), dict):
+                snap_quote = dict(rec["quote"])
 
     if snap_quote is None:
         return

@@ -122,3 +122,56 @@ def test_write_lock_single_owner_and_stale_takeover(tmp_path, monkeypatch):
     os.utime(bt._lock_path("NIFTY", "2026-08-04"), (old, old))
     assert bt.archive_locked_fresh("NIFTY", "2026-08-04") is False
     assert bt._acquire_lock("NIFTY", "2026-08-04") is True      # a dead writer's stale lock is takeable
+
+
+def _driver():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_blast_ticks.py"
+    spec = importlib.util.spec_from_file_location("run_blast_ticks_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_nearest_option_expiry_reads_the_master_with_an_exact_prefix():
+    """NIFTY- must not pick up BANKNIFTY- rows. Hand check: NIFTY lists 2099-01-06 and 2099-01-13,
+    BANKNIFTY lists 2099-01-01. NIFTY's nearest is 2099-01-06, BANKNIFTY's 2099-01-01."""
+    import pandas as pd
+    from data.dhan_feed import nearest_option_expiry
+    master = pd.DataFrame({
+        "SEM_INSTRUMENT_NAME": ["OPTIDX"] * 4,
+        "SEM_TRADING_SYMBOL": ["NIFTY-Jan2099-25000-CE", "NIFTY-Jan2099-25000-PE",
+                               "BANKNIFTY-Jan2099-60000-CE", "NIFTY-Jan2099-25100-CE"],
+        "SEM_EXPIRY_DATE": ["2099-01-13 14:30:00", "2099-01-06 14:30:00",
+                            "2099-01-01 14:30:00", "2099-01-13 14:30:00"],
+    })
+    assert nearest_option_expiry("NIFTY", master) == "2099-01-06"
+    assert nearest_option_expiry("BANKNIFTY", master) == "2099-01-01"
+    assert nearest_option_expiry("SENSEX", master) is None
+
+
+def test_driver_gates_on_expiry_before_any_dhan_call():
+    """24-Dec was a SENSEX expiry: NIFTY and BANKNIFTY (next expiry 29-Dec) drop out on the master
+    alone, so the spot quote and set resolution run for SENSEX only."""
+    drv = _driver()
+    asked = []
+    nearest = {"NIFTY": "2026-12-29", "BANKNIFTY": "2026-12-29", "SENSEX": "2026-12-24"}
+    got = drv._expiry_symbols(("NIFTY", "BANKNIFTY", "SENSEX"), "2026-12-24",
+                              nearest=lambda s: asked.append(s) or nearest[s])
+    assert got == ("SENSEX",) and asked == ["NIFTY", "BANKNIFTY", "SENSEX"]
+    assert drv._expiry_symbols(("NIFTY",), "2026-12-24", nearest=lambda s: None) == ()
+
+
+def test_sleep_until_rereads_the_wall_clock(monkeypatch):
+    """Target 100 s ahead, step 15 s: sleeps 15 x 6 then the last 10 s, and stops on the clock."""
+    drv = _driver()
+    clock = [1000.0]
+    naps = []
+    monkeypatch.setattr(drv.time, "time", lambda: clock[0])
+    monkeypatch.setattr(drv.time, "sleep", lambda s: (naps.append(s), clock.__setitem__(0, clock[0] + s)))
+    drv._sleep_until(1100.0)
+    assert naps == [15.0] * 6 + [10.0] and clock[0] == 1100.0
+    naps.clear()
+    drv._sleep_until(900.0)
+    assert naps == []

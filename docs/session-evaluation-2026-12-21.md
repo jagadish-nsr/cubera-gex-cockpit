@@ -140,7 +140,7 @@ Mechanism, from the code and the recommendation store:
 | Sev | Cut | Action |
 |---|---|---|
 | **P1** | Re-opened recommendation keeps its old `triggered_at` (defect 1) | **Fixed** (local): `save_or_update_sentinel_recommendation` now resets `triggered_at`, `spot_entry`, `option_entry`, `paper_trade_id`, `outcome_ts`, `exit_price`, and `exit_reason` on `ON CONFLICT(rec_id)`. Verified with 3-case 21-Dec replay test (`test_reopened_recommendation_resets_triggered_at_and_ignores_prior_5m_closes`). |
-| **P2** | Checklist uncached, with live Dhan expiry calls (defect 3) | **Fixed** (local): added 5 s TTL + single-flight cache in `app/admin/routes.py` (`_get_cached_session_checklist`); pre-open fail-loud intact. Tested (`test_session_checklist_polls_share_one_build`). |
+| **P2** | Checklist uncached, with live Dhan expiry calls (defect 3) | Shipped a 5 s TTL + single-flight cache in v5.3.253. **Corrected on 22-Dec:** the slow calls were pre-open (polled about every 65 s, so the cache does not help), and in session the non-owner serve process yields, making `dhan_expiries` a false FAIL. See `session-evaluation-2026-12-22.md` deep-dive C. |
 | **P2** | OI-only packets refresh the tick clock (defect 2) | **Fixed** (local): `app/ws_spot_feed.py` tags code-5 OI-only packets with `oi_only=True` and `sentinel/feed/live.py` skips `_last_tick_time` updates on OI-only / code-5 packets. Tested (`test_oi_only_packet_does_not_refresh_last_tick_time`). |
 | P3 | BANKNIFTY `0dte_to_next_monthly` empty at open (3×) | Check that the UI shows an honest empty state for that window. |
 | P3 | 15:20 `FEED_DOWN` with a blank reason | Surface the feed probe's reason in the readiness reasons. |

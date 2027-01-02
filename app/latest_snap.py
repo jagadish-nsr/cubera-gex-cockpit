@@ -59,6 +59,7 @@ def write_snap_meta(
     window: str | None = None,
     degraded: bool = False,
     degraded_reason: str = "",
+    data_source: str = "",
     directory: str | Path = "data/journal",
 ) -> Path:
     """Atomic JSON sidecar for readiness probes (no unpickle)."""
@@ -70,6 +71,9 @@ def write_snap_meta(
         "window": window,
         "degraded": bool(degraded),
         "degraded_reason": str(degraded_reason or ""),
+        # Where the book came from ("dhan", "nse (Dhan fallback)", …). A fresh NSE
+        # scrape is not evidence of Dhan entitlement.
+        "data_source": str(data_source or ""),
         "written_at_epoch": time.time(),
     }
     fd, tmp = tempfile.mkstemp(

@@ -401,6 +401,7 @@ def _persist_pickle(symbol: str, window: str | None, data) -> None:
             window=window,
             degraded=bool(getattr(data, "is_degraded", False)),
             degraded_reason=str(getattr(data, "degraded_reason", "") or ""),
+            data_source=str(getattr(data, "source", "") or ""),
             directory=_SNAP_DIR,
         )
         if len(getattr(data, "expiries", None) or []) > 1:

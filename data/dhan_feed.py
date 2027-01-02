@@ -164,6 +164,14 @@ def _option_rows(symbol: str, master=None):
     return o[o["exp"] >= date.today()]
 
 
+def nearest_option_expiry(symbol: str, master=None) -> str | None:
+    """Nearest non-expired listed OPTIDX expiry (ISO date) for ``symbol``, or None. Scrip master only."""
+    o = _option_rows(symbol, master)
+    if o is None or o.empty:
+        return None
+    return min(o["exp"]).isoformat()
+
+
 def resolve_option(symbol: str, strike: float, side: str, expiry: str | None = None, master=None):
     """One option contract → {symbol, security_id, strike, side, expiry, lot, segment} for the Dhan WS
     feed, or None. ``side`` is 'CE'/'PE'; ``strike`` is the absolute strike; ``expiry`` (ISO date) defaults

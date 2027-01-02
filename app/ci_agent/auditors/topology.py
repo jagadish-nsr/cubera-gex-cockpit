@@ -22,6 +22,10 @@ EXPECTED_SIGN_MODEL = "short_call_short_put"
 CHAIN_GAP_MAX_S = 120          # sli-slo: chain age <= 120 s
 GATE_P50_MAX_MS = 5_000        # Dhan rate-gate wait p50; 26-Nov ran 27-34 s
 GATE_P95_MAX_MS = 15_000
+# chain.timing is only written for fetches that took >= 20 s (app/data_access.py), so its median
+# is the median of the slow tail by construction. 24-Dec: 4 slow fetches of ~2,360 publishes read
+# as "p50 17.8 s" while the live per-call gate p95 sat at 3.05 s all day. Judge how often.
+GATE_SLOW_SHARE_MAX_PCT = 5.0
 READINESS_BURN_MAX_PCT = 1.0   # sli-slo: readiness >= 99 % of minutes
 SPOT_HELD_MAX_PCT = 5.0
 HTTP_SLOW_ROUTE_MAX = 200
@@ -58,7 +62,7 @@ def audit(ctx: AuditContext) -> AuditResult:
         by_event[row["event"]].append(row)
 
     _chain_publish(ctx, r, by_event["chain.published"])
-    _gate_wait(r, by_event["chain.timing"])
+    _gate_wait(r, by_event["chain.timing"], n_published=len(by_event["chain.published"]))
     _readiness(r, by_event["slo.readiness.minute"])
     _http(r, by_event["http.slow"], by_event["http.error"])
     _restarts(r, by_event["process.started"], by_event["watchdog.restart"])
@@ -117,7 +121,7 @@ def _chain_publish(ctx: AuditContext, r: AuditResult, pubs: list) -> None:
                   evidence=g, files=["app/live_fetcher.py"], checks=["Dhan rate gate", "ingest heartbeat"])
 
 
-def _gate_wait(r: AuditResult, timings: list) -> None:
+def _gate_wait(r: AuditResult, timings: list, *, n_published: int) -> None:
     gate = []
     for row in timings:
         if row["process"] != "ingest":
@@ -128,10 +132,16 @@ def _gate_wait(r: AuditResult, timings: list) -> None:
     if not gate:
         return
     p50, p95 = percentile(gate, 50), percentile(gate, 95)
-    r.metrics["dhan_gate_ms"] = {"n": len(gate), "p50": p50, "p95": p95, "max": max(gate)}
+    share = round(100.0 * len(gate) / max(n_published, len(gate)), 2)
+    r.metrics["dhan_gate_ms"] = {"n": len(gate), "p50": p50, "p95": p95, "max": max(gate),
+                                 "slow_fetches": len(gate), "published": n_published,
+                                 "slow_share_pct": share, "sample": "fetches >= 20 s only"}
+    if share <= GATE_SLOW_SHARE_MAX_PCT:
+        return
     if p50 is not None and p50 > GATE_P50_MAX_MS:
         r.add(category="latency", key="dhan-gate-wait-p50", severity="P1",
-              title=f"Dhan rate-gate wait p50 is {p50 / 1000:.1f}s (limit {GATE_P50_MAX_MS / 1000:.0f}s)",
+              title=(f"{share:.1f}% of chain fetches were slow; their Dhan rate-gate wait p50 is "
+                     f"{p50 / 1000:.1f}s (limit {GATE_P50_MAX_MS / 1000:.0f}s)"),
               evidence=r.metrics["dhan_gate_ms"], files=["data/dhan_live.py", "app/live_fetcher.py"],
               checks=["rate-gate cadence vs OI refresh need"])
     elif p95 is not None and p95 > GATE_P95_MAX_MS:

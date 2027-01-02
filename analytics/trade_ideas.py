@@ -3351,31 +3351,37 @@ def generate_trade_recommendations(
     except Exception:
         pass
 
-    # Resolve active expiry tag (e.g. '13 OCT')
-    expiry_tag = ""
+    # Resolve the active expiry. expiry_date feeds the Target Engine; expiry_tag
+    # ('13 OCT') is display-only and has no year, so it cannot be parsed back.
+    expiry_date = None
     try:
         if contracts_df is not None and hasattr(contracts_df, "columns") and "expiry" in contracts_df.columns:
             valid_exp = contracts_df["expiry"].dropna()
             if not valid_exp.empty:
                 raw_exp = str(valid_exp.iloc[0]).strip()[:10]
-                dt = datetime.strptime(raw_exp, "%Y-%m-%d")
-                expiry_tag = dt.strftime("%d %b").upper()
-        if not expiry_tag and getattr(data, "expiries", None) and len(data.expiries) > 0:
+                expiry_date = datetime.strptime(raw_exp, "%Y-%m-%d").date()
+    except Exception as exc:
+        log.warning("%s chain expiry unreadable (%s); trying dashboard expiries", symbol, exc)
+    try:
+        if expiry_date is None and getattr(data, "expiries", None) and len(data.expiries) > 0:
             exp_obj = data.expiries[0]
-            if hasattr(exp_obj, "strftime"):
-                expiry_tag = exp_obj.strftime("%d %b").upper()
+            if isinstance(exp_obj, datetime):
+                expiry_date = exp_obj.date()
+            elif hasattr(exp_obj, "strftime"):
+                expiry_date = exp_obj
             else:
-                raw_exp = str(exp_obj)[:10]
-                dt = datetime.strptime(raw_exp, "%Y-%m-%d")
-                expiry_tag = dt.strftime("%d %b").upper()
-        if not expiry_tag:
+                expiry_date = datetime.strptime(str(exp_obj)[:10], "%Y-%m-%d").date()
+    except Exception as exc:
+        log.warning("%s dashboard expiry unreadable (%s); using the calendar expiry", symbol, exc)
+    try:
+        if expiry_date is None:
             from data.expiry import next_weekly_expiry, next_monthly_expiry
             today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
             exch = getattr(idx, "exchange", "NSE")
-            exp_date = next_weekly_expiry(today_ist, exch) if getattr(idx, "has_weekly", True) else next_monthly_expiry(today_ist, exch)
-            expiry_tag = exp_date.strftime("%d %b").upper()
-    except Exception:
-        pass
+            expiry_date = next_weekly_expiry(today_ist, exch) if getattr(idx, "has_weekly", True) else next_monthly_expiry(today_ist, exch)
+    except Exception as exc:
+        log.warning("%s calendar expiry unavailable (%s)", symbol, exc)
+    expiry_tag = expiry_date.strftime("%d %b").upper() if expiry_date is not None else ""
 
     raw_dte = getattr(data, "dte_now", None) if data else None
     dte_days = float(raw_dte if raw_dte is not None else 3.0)
@@ -3392,25 +3398,29 @@ def generate_trade_recommendations(
 
     # Extract Target Engine Scenario Set (Dirichlet distribution over Bull, Base, Bear)
     scenario_set = None
-    try:
-        from target_engine.features import extract_features
-        from target_engine.scenarios import score_scenarios
-        raw_fut = getattr(data, "fut_price", None) if data else None
-        fut_val = float(raw_fut if raw_fut is not None else spot)
-        raw_mp = getattr(levels, "max_pain", None) if levels else None
-        max_pain_val = float(raw_mp if raw_mp is not None else spot)
-        fv = extract_features(
-            spot=spot,
-            fut=fut_val,
-            atm_iv=atm_iv,
-            expiry=expiry_tag or "2026-10-15",
-            contracts_df=contracts_df,
-            vwap=session_vwap,
-            max_pain=max_pain_val,
-        )
-        scenario_set = score_scenarios(fv)
-    except Exception:
-        scenario_set = None
+    if expiry_date is None:
+        log.warning("%s has no resolvable expiry; Target Engine scenarios are off for this batch", symbol)
+    else:
+        try:
+            from target_engine.features import extract_features
+            from target_engine.scenarios import score_scenarios
+            raw_fut = getattr(data, "fut_price", None) if data else None
+            fut_val = float(raw_fut if raw_fut is not None else spot)
+            raw_mp = getattr(levels, "max_pain", None) if levels else None
+            max_pain_val = float(raw_mp if raw_mp is not None else spot)
+            fv = extract_features(
+                spot=spot,
+                fut=fut_val,
+                atm_iv=atm_iv,
+                expiry=expiry_date,
+                contracts_df=contracts_df,
+                vwap=session_vwap,
+                max_pain=max_pain_val,
+            )
+            scenario_set = score_scenarios(fv)
+        except Exception as exc:
+            log.warning("%s Target Engine scenarios failed (%s); scoring without them", symbol, exc, exc_info=True)
+            scenario_set = None
 
     # Resolve Trend Context (EMA-9, EMA-21 cross, 5m ATR, ADX, CVD divergence, Lunch chop)
     bars_for_trend = sentinel_bars if sentinel_bars else ([latest_bar] if latest_bar else None)
@@ -3569,7 +3579,6 @@ def generate_trade_recommendations(
             except Exception as exc:
                 log.warning("Error rehydrating bookmark %s for %s: %s", rid, symbol, exc)
 
-    from datetime import datetime, timezone, timedelta
     now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S")
 
     # Expiry gamma-blast risk conditioner (map, not a CE/PE direction boost).
