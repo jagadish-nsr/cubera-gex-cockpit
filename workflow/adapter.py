@@ -98,6 +98,7 @@ def _compute_signed_bs_greeks(
     if contracts is None or spot <= 0:
         return out
     try:
+        import math as _math
         import numpy as np
         from gex.bs import bs_charm, bs_gamma, bs_vanna
 
@@ -109,11 +110,22 @@ def _compute_signed_bs_greeks(
         if not rows:
             return out
         default_r = float(getattr(config, "WORKFLOW_INR_RISK_FREE_RATE", 0.068))
-        q_yield = float(getattr(config, "WORKFLOW_DIVIDEND_YIELD", 0.0))
+        q_yield = 0.0  # Match production gex/levels.py implied carry (r=ln(F/S)/T, q=0)
         pfits = parity_fits if isinstance(parity_fits, dict) else {}
         now_tz = now_ist.astimezone(IST) if now_ist.tzinfo else now_ist.replace(tzinfo=IST)
         today_d = now_tz.date()
         gex_scale = float(spot) * float(spot) * 0.01 * float(lot_size)
+
+        # A2: Compute per-expiry median IV so missing-IV rows are filled (never silently dropped,
+        # which can invert 0DTE book balance when one side has an IV hole).
+        exp_ivs: Dict[str, List[float]] = {}
+        for row in rows:
+            iv_c = _norm_iv_decimal(_safe_float(row.get("iv") if row.get("iv") is not None else row.get("implied_volatility")))
+            if iv_c is not None:
+                ek = str(row.get("expiry") or "")[:10]
+                exp_ivs.setdefault(ek, []).append(iv_c)
+        exp_med_iv: Dict[str, float] = {ek: float(np.median(vs)) for ek, vs in exp_ivs.items() if vs}
+        global_med_iv: Optional[float] = float(np.median([v for vs in exp_ivs.values() for v in vs])) if exp_ivs else None
         vanna_sum = 0.0
         charm_sum = 0.0
         gex_0dte_call = 0.0
@@ -129,22 +141,26 @@ def _compute_signed_bs_greeks(
 
         for row in rows:
             k = _safe_float(row.get("strike"))
+            exp_key = str(row.get("expiry") or "")[:10]
             iv_raw = _safe_float(row.get("iv"))
             if iv_raw is None:
                 iv_raw = _safe_float(row.get("implied_volatility"))
             iv = _norm_iv_decimal(iv_raw)
+            if iv is None:
+                iv = exp_med_iv.get(exp_key) or global_med_iv
             if not k or not iv:
                 continue
 
             # Resolve fractional T to 15:30 IST expiry close (NO 60s post-close floor!)
             t_years: Optional[float] = None
             is_0dte_row = False
-            exp_key = ""
+            exp_date_obj = None
             exp = row.get("expiry")
             if exp is not None and str(exp).strip():
                 try:
                     exp_key = str(exp)[:10]
                     exp_date = datetime.fromisoformat(exp_key).date()
+                    exp_date_obj = exp_date
                     is_0dte_row = (exp_date == today_d)
                     close_dt = datetime(exp_date.year, exp_date.month, exp_date.day, 15, 30, tzinfo=IST)
                     secs = (close_dt - now_tz).total_seconds()
@@ -166,12 +182,20 @@ def _compute_signed_bs_greeks(
                 else:
                     continue
 
-            # Use per-expiry parity-implied r when available so GEX matches gex.levels
+            # A1: Match production gex/levels.py carry EXACTLY:
+            # parity_fits is keyed by datetime.date (fallback to str), and carry r = ln(forward / spot) / T with q=0
+            # (NO clamping to [-0.25, 0.50] and NO slope fit.r!).
             r_rate = default_r
-            pf = pfits.get(exp_key) if exp_key else None
-            pf_r = _safe_float(pf.get("r") if isinstance(pf, dict) else getattr(pf, "r", None))
-            if pf_r is not None and -0.25 <= pf_r <= 0.50:
-                r_rate = pf_r
+            pf = None
+            if exp_date_obj is not None and exp_date_obj in pfits:
+                pf = pfits[exp_date_obj]
+            elif exp_key and exp_key in pfits:
+                pf = pfits[exp_key]
+            if pf is not None:
+                pf_flagged = bool(pf.get("flagged") if isinstance(pf, dict) else getattr(pf, "flagged", False))
+                pf_fwd = _safe_float(pf.get("forward") if isinstance(pf, dict) else getattr(pf, "forward", None))
+                if not pf_flagged and pf_fwd is not None and pf_fwd > 0 and spot > 0:
+                    r_rate = _math.log(pf_fwd / float(spot)) / max(t_years, 1e-6)
 
             d = abs(k - spot)
             if d < atm_dist:
@@ -560,15 +584,28 @@ class CockpitWorkflowAdapter:
                 # Same-pass ex-0DTE book (never subtract mismatched rv.total_net_gex - gex_0dte!)
                 all_minus_0dte = gk["gex_ex_0dte"] if (gex_0dte is not None and gk["gex_ex_0dte"] is not None) else None
 
+                def _pos_level(v: Any) -> Optional[float]:
+                    fv = _safe_float(v)
+                    return fv if (fv is not None and fv > 0) else None
+
+                oi_stale_flag = bool(getattr(lv, "oi_stale", False)) if lv is not None else False
+                is_degraded_flag = bool(getattr(dash, "is_degraded", False))
+                real_oi_ts = getattr(lv, "oi_timestamp", None) if lv is not None else None
+                oi_ts_str = (
+                    real_oi_ts.isoformat() if isinstance(real_oi_ts, datetime)
+                    else str(real_oi_ts) if real_oi_ts
+                    else (fetched_val.isoformat() if isinstance(fetched_val, datetime) else str(fetched_val) if fetched_val else None)
+                )
+
                 opts = OptionsContext(
                     net_gex=net_gex,
                     gex_0dte=gex_0dte,
                     all_minus_0dte_gex=all_minus_0dte,
                     net_dex=_safe_float(getattr(rv, "total_net_dex", None)),
-                    gamma_flip=_safe_float(getattr(rv, "flip", None)),
-                    call_wall=_safe_float(getattr(rv, "call_wall", None)),
-                    put_wall=_safe_float(getattr(rv, "put_wall", None)),
-                    magnet=_safe_float(getattr(rv, "magnet", None)),
+                    gamma_flip=_pos_level(getattr(rv, "flip", None)),
+                    call_wall=_pos_level(getattr(rv, "call_wall", None)),
+                    put_wall=_pos_level(getattr(rv, "put_wall", None)),
+                    magnet=_pos_level(getattr(rv, "magnet", None)),
                     charm_net=gk["charm"],
                     vanna_net=gk["vanna"],
                     atm_iv=round(atm_iv_pct, 2) if atm_iv_pct is not None else None,
@@ -580,9 +617,9 @@ class CockpitWorkflowAdapter:
                     is_expiry_day=is_exp,
                     book_flip_conflict=bool(getattr(rv, "conflict", False)),
                     gex_dex_conflict=bool(getattr(rv, "dex_conflict", False)),
-                    is_stale=(net_gex is None or age_s > self.engine.config.options_stale_limit_sec),
+                    is_stale=(net_gex is None or age_s > self.engine.config.options_stale_limit_sec or oi_stale_flag or is_degraded_flag),
                     age_seconds=round(age_s, 1),
-                    oi_timestamp=(fetched_val.isoformat() if isinstance(fetched_val, datetime) else str(fetched_val) if fetched_val else None),
+                    oi_timestamp=oi_ts_str,
                     options_window=pinned_window,
                 )
         except Exception as exc:

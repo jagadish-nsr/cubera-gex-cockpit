@@ -103,7 +103,7 @@
     seenSeqs: new Set(),
     pollTimer: null,
     sizing: null,
-    calc: { maxDd: 100000, stopPts: 22, instrument: "FUT", delta: 0.5 },
+    calc: { maxDd: 100000, stopPts: 22, instrument: "FUT", side: "LONG", delta: 0.5 },
   };
 
   const esc = (v) =>
@@ -232,7 +232,8 @@
     }
     const sSeq = ++st.sizingSeq;
     const reqSym = st.symbol;
-    const stop = Math.max(1, entry - Number(st.calc.stopPts || 20));
+    const isShort = st.calc.side === "SHORT";
+    const stop = isShort ? entry + Number(st.calc.stopPts || 20) : Math.max(1, entry - Number(st.calc.stopPts || 20));
     const q = new URLSearchParams({
       symbol: reqSym,
       entry: String(entry),
@@ -602,9 +603,12 @@
           <div class="wf-grid-3" style="margin-bottom:8px">
             <label class="wf-sub">Max DD (₹)<br><input id="wf-dd" class="wf-input wf-mono" style="width:100%" type="number" value="${st.calc.maxDd}"></label>
             <label class="wf-sub">Stop (pts)<br><input id="wf-stop" class="wf-input wf-mono" style="width:100%" type="number" value="${st.calc.stopPts}"></label>
-            <label class="wf-sub">Inst<br><select id="wf-inst" class="wf-select" style="width:100%"><option value="FUT" ${st.calc.instrument === "FUT" ? "selected" : ""}>FUT</option><option value="OPT" ${st.calc.instrument === "OPT" ? "selected" : ""}>OPT</option></select></label>
+            <label class="wf-sub">Side<br><select id="wf-side" class="wf-select" style="width:100%"><option value="LONG" ${st.calc.side !== "SHORT" ? "selected" : ""}>LONG</option><option value="SHORT" ${st.calc.side === "SHORT" ? "selected" : ""}>SHORT</option></select></label>
           </div>
-          ${st.calc.instrument === "OPT" ? `<div style="margin-bottom:8px"><label class="wf-sub">Option Delta (0.1–1.0)<br><input id="wf-delta" class="wf-input wf-mono" style="width:100%" type="number" step="0.05" min="0.1" max="1.0" value="${st.calc.delta}"></label></div>` : ""}
+          <div class="wf-grid-2" style="margin-bottom:8px">
+            <label class="wf-sub">Inst<br><select id="wf-inst" class="wf-select" style="width:100%"><option value="FUT" ${st.calc.instrument === "FUT" ? "selected" : ""}>FUT</option><option value="OPT" ${st.calc.instrument === "OPT" ? "selected" : ""}>OPT</option></select></label>
+            ${st.calc.instrument === "OPT" ? `<label class="wf-sub">Option Delta (0.1–1.0)<br><input id="wf-delta" class="wf-input wf-mono" style="width:100%" type="number" step="0.05" min="0.1" max="1.0" value="${st.calc.delta}"></label>` : `<div></div>`}
+          </div>
           <button id="wf-calc-btn" class="wf-btn active" style="margin-bottom:8px">Calculate via /api/workflow/sizing</button>
           ${s ? `<div class="wf-grid-2">
             <div class="wf-kv"><div class="wf-kv-lbl">Budget (1/5 DD)</div><div class="wf-kv-val wf-mono">₹${fmt(s.risk_budget, 0)}</div></div>
@@ -807,6 +811,7 @@
         btn.onclick = () => {
           st.calc.maxDd = Number(document.getElementById("wf-dd").value) || 100000;
           st.calc.stopPts = Number(document.getElementById("wf-stop").value) || 20;
+          st.calc.side = (document.getElementById("wf-side") || {}).value || "LONG";
           st.calc.instrument = document.getElementById("wf-inst").value || "FUT";
           const dEl = document.getElementById("wf-delta");
           if (dEl) st.calc.delta = Math.max(0.1, Math.min(1.0, Number(dEl.value) || 0.5));

@@ -249,10 +249,14 @@ class IntradayWorkflowEngine:
 
         self._latest_snapshots[snapshot.symbol] = snapshot
 
-        # Skip all phase/feed/signal alerts on exchange holidays and weekends (fail-closed!)
+        # Skip all phase/feed/signal alerts on non-session days while allowing Muhurat sessions (fail-closed!)
         try:
-            from data.holidays import is_trading_day
-            is_trading_today = bool(is_trading_day(ist_ts.date()))
+            try:
+                from data.session_calendar import is_live_session_day
+                is_trading_today = bool(is_live_session_day(ist_ts.date()))
+            except ImportError:
+                from data.holidays import is_trading_day
+                is_trading_today = bool(is_trading_day(ist_ts.date()))
         except Exception as exc:
             _log.warning("Workflow holiday check failed for %s (failing closed): %s", ist_ts.date(), exc)
             is_trading_today = False
@@ -398,10 +402,16 @@ class IntradayWorkflowEngine:
             fut_px = float(snapshot.futures_price)  # type: ignore[arg-type]
             for ev in emitted:
                 if ev.severity == Severity.SIGNAL and ev.category == Category.SETUP:
-                    dir_hint = str((ev.evidence or {}).get("direction") or "")
+                    dir_hint = str((ev.evidence or {}).get("direction") or "").upper()
                     if not dir_hint:
-                        t_u = ev.title.upper()
-                        dir_hint = "SHORT" if ("STALL" in t_u or "DROP TRAP" in t_u or "BREAKDOWN" in t_u or "BEAR" in t_u) else "LONG"
+                        hay = f"{ev.title} {ev.dedupe_key}".upper()
+                        if any(tok in hay for tok in ("STALL", "DROP TRAP", "BREAKDOWN", "BEAR", "(DOWN)", "_DOWN", "_DN", "SELL", "BELOW")):
+                            dir_hint = "SHORT"
+                        elif any(tok in hay for tok in ("CATCH", "BREAKOUT", "BULL", "(UP)", "_UP", "BUY", "ABOVE")):
+                            dir_hint = "LONG"
+                        else:
+                            _log.warning("Skipping outcome entry for ambiguous direction: %s (%s)", ev.dedupe_key, ev.title)
+                            continue
                     try:
                         self.store.record_signal_entry(
                             event_id=ev.event_id,

@@ -109,8 +109,12 @@ class IndexSpec:
 
 
 def get_index_spec(symbol: IndexSymbol | str) -> IndexSpec:
-    """Build an ``IndexSpec`` from ``config.INDICES`` (never hardcoded lots)."""
-    key = config.index_key(symbol.value if isinstance(symbol, IndexSymbol) else str(symbol))
+    """Build an ``IndexSpec`` from ``config.INDICES`` (never hardcoded lots; raises on unknown)."""
+    raw = symbol.value if isinstance(symbol, IndexSymbol) else str(symbol)
+    norm = raw.upper().replace("-FUT", "").strip()
+    if norm not in config.INDICES:
+        raise ValueError(f"Unknown index symbol {symbol!r}; expected one of {list(config.INDICES.keys())}")
+    key = config.index_key(norm)
     idx = config.INDICES[key]
     params = config.WORKFLOW_INDEX_PARAMS[key]
     default_depth = DepthTier.MBP_20 if idx.exchange.upper() == "NSE" else DepthTier.MBP_5
@@ -429,7 +433,7 @@ class MarketSnapshot:
 
     def spot_to_futures(self, spot_level: Optional[float]) -> Optional[float]:
         b = self.basis
-        if spot_level is None or b is None or not math.isfinite(spot_level):
+        if spot_level is None or b is None or not math.isfinite(spot_level) or spot_level <= 0:
             return None
         return float(spot_level) + b
 

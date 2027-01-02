@@ -188,14 +188,29 @@ def create_workflow_router(
                 raise HTTPException(status_code=400, detail=f"Invalid category: {category}") from exc
 
         events = engine.log.list_events(symbol=sym, severity=sev, category=cat, limit=limit)
-        payload = [e.to_dict() for e in events]
-        if not payload and engine.store is not None:
-            payload = engine.store.load_notifications(
-                sym.value if sym else None,
-                severity=sev.value if sev else None,
-                category=cat.value if cat else None,
-                limit=limit,
-            )
+        mem_payload = [e.to_dict() for e in events]
+        db_payload = []
+        if engine.store is not None:
+            try:
+                db_payload = engine.store.load_notifications(
+                    sym.value if sym else None,
+                    severity=sev.value if sev else None,
+                    category=cat.value if cat else None,
+                    limit=limit,
+                )
+            except Exception:
+                db_payload = []
+        # Merge in-memory + SQLite deduped by event_id so the first alert after restart never hides stored history
+        merged: dict[str, dict] = {}
+        for row in db_payload:
+            eid = str(row.get("event_id") or "")
+            if eid:
+                merged[eid] = row
+        for row in mem_payload:
+            eid = str(row.get("event_id") or "")
+            if eid:
+                merged[eid] = row
+        payload = sorted(merged.values(), key=lambda r: (str(r.get("ts") or ""), int(r.get("seq") or 0)), reverse=True)[:limit]
         return {"count": len(payload), "events": payload}
 
     @router.get("/stream")

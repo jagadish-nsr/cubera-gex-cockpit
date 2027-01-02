@@ -905,9 +905,9 @@ def test_audit_critical_high_fixes(tmp_path: Path):
     assert gk_post["gex_0dte"] is None
     assert gk_post["gex_ex_0dte"] is not None and gk_post["gex_ex_0dte"] > 0
 
-    # 2. _is_final_period_ist keeps 14:45-14:59 eligible, excludes 15:00-15:30
-    assert _is_final_period_ist(datetime(2026, 12, 22, 14, 45)) is False
-    assert _is_final_period_ist(datetime(2026, 12, 22, 14, 59)) is False
+    # 2. A7: _is_final_period_ist excludes 14:45-15:30 30m brackets (since 14:45 bracket runs through 15:15)
+    assert _is_final_period_ist(datetime(2026, 12, 22, 14, 44)) is False
+    assert _is_final_period_ist(datetime(2026, 12, 22, 14, 45)) is True
     assert _is_final_period_ist(datetime(2026, 12, 22, 15, 0)) is True
     assert _is_final_period_ist(datetime(2026, 12, 22, 15, 25)) is True
 
@@ -1049,7 +1049,7 @@ def test_unblocked_prod_feeds_and_missing_detectors(tmp_path: Path):
     eng.process_snapshot(MarketSnapshot(
         symbol=IndexSymbol.NIFTY, timestamp=ts0, spot_price=25490.0, futures_price=25490.0,
         futures_feed_age_sec=1.0,
-        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, vanna_net=1e6, atm_iv=16.0, iv_change_since_open=-2.0),
+        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, call_wall=25600.0, vanna_net=1e6, atm_iv=16.0, iv_change_since_open=-2.0),
         profile=ProfileLevels(ib15_high=25480.0, ib15_low=25420.0, pd_high=25600.0),
         flow=FlowState(vwap=25470.0, relative_volume=1.0),
         latest_footprint=FootprintBar(
@@ -1063,7 +1063,7 @@ def test_unblocked_prod_feeds_and_missing_detectors(tmp_path: Path):
     ev1 = eng.process_snapshot(MarketSnapshot(
         symbol=IndexSymbol.NIFTY, timestamp=ts1, spot_price=25520.0, futures_price=25520.0,
         futures_feed_age_sec=1.0,
-        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, vanna_net=1e6, atm_iv=16.0, iv_change_since_open=-2.0),
+        options=OptionsContext(net_gex=5e9, gamma_flip=25500.0, call_wall=25600.0, vanna_net=1e6, atm_iv=16.0, iv_change_since_open=-2.0),
         profile=ProfileLevels(ib15_high=25480.0, ib15_low=25420.0, pd_high=25600.0),
         flow=FlowState(vwap=25470.0, relative_volume=0.75, cvd_spike_only_at_break=True),
         recent_5m_bars=[
@@ -1566,3 +1566,118 @@ def test_pr24_review_fixes_wal_ltp_window_lock_cooldown_holiday_failclosed(tmp_p
         spot_price=25500.0, futures_price=None, futures_feed_age_sec=999.0,
         options=OptionsContext(net_gex=None, is_stale=True), profile=ProfileLevels(), flow=FlowState(),
     )) == []
+
+
+def test_pr24_addendum_a1_a7_and_followups(tmp_path: Path):
+    import math
+    from datetime import date, timedelta, timezone
+    from types import SimpleNamespace
+    from workflow.adapter import _compute_signed_bs_greeks
+    from workflow.models import FlightPlan, get_index_spec
+    from workflow.router import create_workflow_router
+    from workflow.tpo30_and_ib import bucket_to_30m_bars
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime(2026, 12, 22, 11, 0, tzinfo=ist)
+    exp_d = date(2026, 12, 22)
+
+    # A1 + A2: date-keyed parity_fits implied carry ln(F/S)/T (no clamp) + missing-IV median fill
+    rows = [
+        {"strike": 25500.0, "type": "C", "oi": 1000, "iv": 15.0, "expiry": "2026-12-22"},
+        {"strike": 25500.0, "type": "P", "oi": 2000, "iv": None, "expiry": "2026-12-22"},  # filled from 15.0!
+    ]
+    gk = _compute_signed_bs_greeks(
+        rows, 25500.0, 65, now_ist,
+        parity_fits={exp_d: SimpleNamespace(forward=25550.0, flagged=False, r=0.99)},
+    )
+    # Because PE (2000) > CE (1000) and PE missing IV was filled from median 15.0, 0DTE GEX MUST be negative!
+    assert gk["gex_0dte"] is not None and gk["gex_0dte"] < 0
+    # Verify carry used ln(25550/25500)/T rather than slope fit r=0.99 or fallback 0.068
+    from gex.bs import bs_gamma
+    t_yrs = (datetime(2026, 12, 22, 15, 30, tzinfo=ist) - now_ist).total_seconds() / (365.25 * 86400.0)
+    r_imp = math.log(25550.0 / 25500.0) / max(t_yrs, 1e-6)
+    g = float(bs_gamma(25500.0, 25500.0, t_yrs, 0.15, r=r_imp, q=0.0))
+    expected = round((1000 - 2000) * g * (25500.0 * 25500.0 * 0.01 * 65), 2)
+    assert abs(gk["gex_0dte"] - expected) < 0.5
+
+    # A4: Stale options omit CALL_WALL/PUT_WALL/GAMMA_FLIP from named levels
+    from workflow.detectors import OrderFlowAndWallEngine
+    snap_stale = MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 10, 0),
+        spot_price=25500.0, futures_price=25510.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=5e9, call_wall=25500.0, put_wall=25400.0, gamma_flip=25450.0, is_stale=True),
+        profile=ProfileLevels(pd_vah=25700.0), flow=FlowState(),
+    )
+    lvls = OrderFlowAndWallEngine()._named_levels(snap_stale)
+    assert "CALL_WALL" not in lvls and "PUT_WALL" not in lvls and "GAMMA_FLIP" not in lvls
+    assert "PD_VAH" in lvls
+
+    # A5: FP2 ("Break & Hold") stays ARMED when market opens far below trigger
+    eng_fp = IntradayWorkflowEngine(store=WorkflowStore(db_path=tmp_path / "wf_a5.db"))
+    st_fp = eng_fp.get_state(IndexSymbol.NIFTY)
+    st_fp.session_date = date(2026, 12, 31)
+    st_fp.pre_market_completed = True
+    st_fp.flight_plans = [
+        FlightPlan("NIFTY-FP2", "BULLISH", "PD VAH Break & Hold", 25400.0, "Break", 25500.0, "Below 25360", status="ARMED"),
+        FlightPlan("NIFTY-FP4", "BEARISH", "Balance Flip Break", 25400.0, "Break", 25300.0, "Above 25440", status="ARMED"),
+    ]
+    eng_fp.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 9, 20),
+        spot_price=25280.0, futures_price=25280.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert st_fp.flight_plans[0].status == "ARMED"
+    eng_fp.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 9, 25),
+        spot_price=25520.0, futures_price=25520.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    assert st_fp.flight_plans[1].status == "ARMED"
+
+    # A6: Exit monitor checks stop_price FIRST (never SMOKE_BREAK_HOLD after stop traded through!)
+    eng_ex = IntradayWorkflowEngine(store=WorkflowStore(db_path=tmp_path / "wf_a6.db"))
+    tr = ActiveTrade("T_STOP", IndexSymbol.NIFTY, "LONG", 25500.0, 25480.0, lots=1)
+    eng_ex.register_trade(tr, "2026-12-31")
+    evs_ex = eng_ex.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 10, 30),
+        spot_price=25485.0, futures_price=25485.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(),
+        flow=FlowState(relative_volume=0.5),
+        latest_footprint=FootprintBar(
+            timestamp=datetime(2026, 12, 31, 10, 30), open=25495.0, high=25498.0, low=25475.0, close=25485.0,
+            total_volume=1000.0, bid_volume=400.0, ask_volume=600.0, bar_delta=200.0, candle_poc=25488.0, is_closed=True,
+        ),
+    ))
+    assert any(e.dedupe_key == "stop_hit_T_STOP" for e in evs_ex)
+    assert not any(e.dedupe_key == "smoke_break_T_STOP" for e in evs_ex)
+    assert eng_ex.get_state(IndexSymbol.NIFTY).active_trades["T_STOP"].last_exit_verdict == "STOP_BREACHED_EXIT"
+
+    # A7: Unfinished trailing 30m TPO bracket (<6 5m bars) is marked is_closed=False
+    bars_stub = [_c("2026-12-31T09:15:00", 25400, 25420, 25395, 25410), _c("2026-12-31T09:45:00", 25410, 25430, 25405, 25425)]
+    b30 = bucket_to_30m_bars(bars_stub)
+    assert b30[0].is_closed is True and b30[-1].is_closed is False
+
+    # Follow-ups: unknown symbol raises, spot_to_futures(0.0) -> None, GET /notifications merges mem + SQLite
+    import pytest as _pt
+    with _pt.raises(ValueError):
+        get_index_spec("UNKNOWN_IDX")
+    assert snap_stale.spot_to_futures(0.0) is None
+
+    st_merge = WorkflowStore(db_path=tmp_path / "wf_merge.db")
+    eng_m1 = IntradayWorkflowEngine(store=st_merge)
+    eng_m1.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 9, 20),
+        spot_price=25400.0, futures_price=25405.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    eng_m2 = IntradayWorkflowEngine(store=st_merge)
+    eng_m2.process_snapshot(MarketSnapshot(
+        symbol=IndexSymbol.NIFTY, timestamp=datetime(2026, 12, 31, 10, 30),
+        spot_price=25410.0, futures_price=25415.0, futures_feed_age_sec=1.0,
+        options=OptionsContext(net_gex=1e9, atm_iv=13.0), profile=ProfileLevels(), flow=FlowState(),
+    ))
+    rt = create_workflow_router(engine=eng_m2)
+    notif_fn = next(r.endpoint for r in rt.routes if getattr(r, "path", "") == "/api/workflow/notifications")
+    res = notif_fn(symbol="NIFTY", severity=None, category=None, limit=50)
+    phases_seen = {e["dedupe_key"] for e in res["events"]}
+    assert "phase_OPEN_AND_IB" in phases_seen and "phase_ACTIVE_AUCTION" in phases_seen

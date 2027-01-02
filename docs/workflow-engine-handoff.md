@@ -13,7 +13,7 @@
 ## 2. What Ships in PR #24
 - **Core backend (`workflow/`):** `models.py`, `detectors.py`, `engine.py`, `adapter.py`, `store.py`, `notifications.py`, `router.py`, `staircase.py`, `tpo30_and_ib.py`, `footprint_metrics.py`, `synthetic_wall.py`, `historical_loader.py`, `replay.py`.
 - **Signed BS greeks:** `gex/bs.py` (0DTE / ex-0DTE gamma, vanna, charm, 25Δ skew using `365.25` day count, `T=0` post-`15:30`).
-- **Minimal existing-file hooks:** `web_server.py` (startup 60s bg loop guarded by `app.state.wf_bg_started` + `/workflow` → `307 /#workflow` + `/workflow/guide`), `app/orderbook_tape.py` (60s `prints_json` slice accumulation), `config.py` (workflow params), `app/static/index.html`, `cockpit.js`, `desk_chrome.js`.
+- **Minimal existing-file hooks:** `web_server.py` (startup 60s bg loop guarded by `app.state.wf_bg_started` and skipped when `COCKPIT_ROLE=ingest`, plus `/workflow` → `307 /#workflow` and `/workflow/guide`), `app/orderbook_tape.py` (SQLite WAL fallback on `last_trade_ltp_with_ts()` for `COCKPIT_INGEST_EXTERNAL=1` serve; 60s `prints_json` window lives in `workflow/adapter.py`), `app/durability.py`, `config.py` (workflow params), `.github/workflows/ci.yml`, `app/static/index.html`, `cockpit.js`, `desk_chrome.js`.
 - **UI (Paper/Ink Ledger Lattice aligned):**
   - Left-rail nav button `#tab-btn-workflow` (`Workflow`) immediately below `Desk`.
   - Registered in `desk_chrome.js` (`TITLES`, `EYE`, `⌘K` palette).

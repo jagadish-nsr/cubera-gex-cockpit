@@ -557,9 +557,12 @@ class FlightPlanEngine:
             prev_status = p.status
             near_trigger = abs(fut_px - p.trigger_price) <= spec.level_proximity_pts
             is_bull = p.direction == "BULLISH"
+            is_break = "BREAK" in p.trigger_level_name.upper()
             trig_reason = _match_trigger(p, is_bull) if p.status == "VALIDATED" else None
-            # Invalidate on decisive move far past trigger without reclaim
-            if is_bull and fut_px < p.trigger_price - 2.5 * spec.level_proximity_pts:
+            # A5: Only invalidate breakout/breakdown plans (FP2/FP4) AFTER they have been tagged (VALIDATED),
+            # never simply because the market opened below PD VAH or above Flip!
+            can_invalidate = (p.status == "VALIDATED") or (not is_break)
+            if can_invalidate and is_bull and fut_px < p.trigger_price - 2.5 * spec.level_proximity_pts:
                 p.status = "INVALIDATED"
                 log.emit(
                     timestamp=ts, symbol=snapshot.symbol, phase=phase,
@@ -569,7 +572,7 @@ class FlightPlanEngine:
                     dedupe_key=f"fp_inv_{p.plan_id}", cooldown_seconds=3600,
                     flight_plan_ref=p.plan_id,
                 )
-            elif (not is_bull) and fut_px > p.trigger_price + 2.5 * spec.level_proximity_pts:
+            elif can_invalidate and (not is_bull) and fut_px > p.trigger_price + 2.5 * spec.level_proximity_pts:
                 p.status = "INVALIDATED"
                 log.emit(
                     timestamp=ts, symbol=snapshot.symbol, phase=phase,
@@ -775,9 +778,10 @@ class OrderFlowAndWallEngine:
             ("ONH", prof.overnight_high),
             ("ONL", prof.overnight_low),
             ("VWAP", snapshot.flow.vwap),
-            ("CALL_WALL", snapshot.spot_to_futures(opts.call_wall)),
-            ("PUT_WALL", snapshot.spot_to_futures(opts.put_wall)),
-            ("GAMMA_FLIP", snapshot.spot_to_futures(opts.gamma_flip)),
+            # A4: Omit options-derived walls/flip when options context is stale/degraded
+            ("CALL_WALL", None if opts.is_stale else snapshot.spot_to_futures(opts.call_wall)),
+            ("PUT_WALL", None if opts.is_stale else snapshot.spot_to_futures(opts.put_wall)),
+            ("GAMMA_FLIP", None if opts.is_stale else snapshot.spot_to_futures(opts.gamma_flip)),
         ):
             if val is not None and math.isfinite(val):
                 out[name] = float(val)
@@ -1036,19 +1040,18 @@ class OrderFlowAndWallEngine:
         max_flip_chase = max(2.5 * spec.flip_hysteresis_pts, 1.5 * spec.level_proximity_pts)
         if (
             fl_fut is not None
+            and not snapshot.options.is_stale
             and not flip_jumped
             and snapshot.options.net_gex is not None
             and prev_fp is not None
             and (fp.high - fp.low) > 1.2 * max(0.01, prev_fp.high - prev_fp.low)
             and abs(fp.close - fl_fut) <= max_flip_chase
         ):
-            if prev_fp.close >= fl_fut and fp.close < fl_fut:
+            if prev_fp.close >= fl_fut and fp.close < fl_fut - spec.flip_hysteresis_pts:
                 pw_fut_ev = snapshot.spot_to_futures(snapshot.options.put_wall) if snapshot.options.put_wall else None
                 dist_pw = (fp.close - pw_fut_ev) if pw_fut_ev is not None else None
-                # Room-to-target guard: require at least 1.0x level_proximity_pts room to Put Wall.
-                # Demoted to WARNING (watch-only) per PR #24 eval: n=13, EOD -39.4 bps vs +37.8 bps mirror.
-                # No net_gex sign gate (sign is call-heavy vs put-heavy concentration, not direction).
-                if dist_pw is None or dist_pw >= spec.level_proximity_pts:
+                # Require known Put Wall with >= 1.0x level_proximity_pts room; demoted to WARNING (watch-only)
+                if dist_pw is not None and dist_pw >= spec.level_proximity_pts:
                     log.emit(
                         timestamp=ts, symbol=snapshot.symbol, phase=phase,
                         severity=Severity.WARNING, category=Category.SETUP,
@@ -1060,15 +1063,15 @@ class OrderFlowAndWallEngine:
                             "entry_price": fp.close,
                             "flip": fl_fut,
                             "dist_from_flip_pts": round(fp.close - fl_fut, 2),
-                            "dist_to_put_wall_pts": round(dist_pw, 2) if dist_pw is not None else None,
+                            "dist_to_put_wall_pts": round(dist_pw, 2),
                         },
                         kb_source="vT3javtAde8",
                     )
-            elif prev_fp.close <= fl_fut and fp.close > fl_fut and fp.bar_delta > 0:
+            elif snapshot.options.net_gex > 0 and prev_fp.close <= fl_fut and fp.close > fl_fut + spec.flip_hysteresis_pts and fp.bar_delta > 0:
                 cw_fut_ev = snapshot.spot_to_futures(snapshot.options.call_wall) if snapshot.options.call_wall else None
                 dist_cw = (cw_fut_ev - fp.close) if cw_fut_ev is not None else None
-                # Symmetric room-to-target guard: require at least 1.0x level_proximity_pts room to Call Wall
-                if dist_cw is None or dist_cw >= spec.level_proximity_pts:
+                # Require known Call Wall with >= 1.0x level_proximity_pts room & call-heavy book
+                if dist_cw is not None and dist_cw >= spec.level_proximity_pts:
                     log.emit(
                         timestamp=ts, symbol=snapshot.symbol, phase=phase,
                         severity=Severity.SIGNAL, category=Category.SETUP,
@@ -1080,7 +1083,7 @@ class OrderFlowAndWallEngine:
                             "entry_price": fp.close,
                             "flip": fl_fut,
                             "dist_from_flip_pts": round(fp.close - fl_fut, 2),
-                            "dist_to_call_wall_pts": round(dist_cw, 2) if dist_cw is not None else None,
+                            "dist_to_call_wall_pts": round(dist_cw, 2),
                         },
                         kb_source="vT3javtAde8",
                     )
@@ -1334,6 +1337,9 @@ class OrderFlowAndWallEngine:
     ) -> None:
         prof = snapshot.profile
         fl = snapshot.flow
+        # IB15 breakout cannot fire before 09:30 IST while IB15 is still forming
+        if (ts.hour, ts.minute) < (9, 30):
+            return
         if prof.ib15_high is None or prof.ib15_low is None or fl.vwap is None:
             return
         if len(snapshot.recent_5m_bars) < 2:
@@ -1342,6 +1348,9 @@ class OrderFlowAndWallEngine:
         broke_up = fp.close > prof.ib15_high and prev_b.close > prof.ib15_high and fp.close > fl.vwap
         broke_dn = fp.close < prof.ib15_low and prev_b.close < prof.ib15_low and fp.close < fl.vwap
         if not (broke_up or broke_dn):
+            return
+        # Fail-closed when options weather is DEGRADED (do not silently bypass charm context)
+        if state.charm_quadrant == "DEGRADED":
             return
         # Model charm sign context tag (NSE hedging is unmeasured — not guaranteed drift):
         if broke_up and "Call-Heavy × Charm Positive" in state.charm_quadrant:
@@ -1455,11 +1464,39 @@ class TradeExitMonitor:
             "SMOKE_BREAK_HOLD": 1,
             "OPT_HEADWIND_CAUTION": 2,
             "LOUD_ROOM_EXIT": 3,
+            "STOP_BREACHED_EXIT": 4,
         }
         agg_verdict = "HOLD"
 
         for trade in state.active_trades.values():
             is_long = trade.side.upper() == "LONG"
+            # A6: Check registered stop_price FIRST on every closed bar (never print SMOKE_BREAK_HOLD after stop hit!)
+            stop_hit = (
+                trade.stop_price is not None
+                and trade.stop_price > 0
+                and ((is_long and fp.low <= trade.stop_price) or ((not is_long) and fp.high >= trade.stop_price))
+            )
+            if stop_hit:
+                trade.last_exit_verdict = "STOP_BREACHED_EXIT"
+                state.last_exit_verdict = "STOP_BREACHED_EXIT"
+                if verdict_rank["STOP_BREACHED_EXIT"] > verdict_rank.get(agg_verdict, 0):
+                    agg_verdict = "STOP_BREACHED_EXIT"
+                log.emit(
+                    timestamp=ts,
+                    symbol=snapshot.symbol,
+                    phase=phase,
+                    severity=Severity.CRITICAL,
+                    category=Category.EXIT,
+                    title=f"Trade {trade.trade_id}: STOP BREACHED — Exit Review",
+                    message=(
+                        f"Bar traded through registered stop {trade.stop_price:.1f} "
+                        f"({'low ' + f'{fp.low:.1f}' if is_long else 'high ' + f'{fp.high:.1f}'})."
+                    ),
+                    dedupe_key=f"stop_hit_{trade.trade_id}",
+                    cooldown_seconds=300,
+                    kb_source="rscCaTGd9-I",
+                )
+                continue
             aligned_delta = (fp.bar_delta > 0) if is_long else (fp.bar_delta < 0)
             curr_ext = fp.high if is_long else fp.low
             made_new_ext = False

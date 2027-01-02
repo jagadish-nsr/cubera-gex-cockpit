@@ -50,13 +50,17 @@ def _period_index_ist(ts: datetime) -> int:
 
 
 def _is_final_period_ist(ts: datetime) -> bool:
-    """True for the final 15:00-15:30 IST cash window (excludes 14:45-15:00 prints!)."""
+    """True for 30m brackets covering the final 14:45-15:30 IST cash close window."""
     ist = to_ist_naive(ts)
-    return (ist.hour, ist.minute) >= (15, 0)
+    return (ist.hour, ist.minute) >= (14, 45)
 
 
 def bucket_to_30m_bars(bars: Sequence[Candle]) -> List[Candle]:
-    """Aggregate closed intraday Futures bars into chronological 30-min TPO brackets (09:15-15:30)."""
+    """Aggregate closed intraday Futures bars into chronological 30-min TPO brackets (09:15-15:30).
+
+    A trailing bracket with no subsequent bracket and fewer than 6 closed 5m bars is marked
+    ``is_closed=False`` so developing stubs aren't treated as completed 30m periods.
+    """
     buckets: dict[int, List[Candle]] = {}
     for b in bars:
         if not b.is_closed:
@@ -67,17 +71,21 @@ def bucket_to_30m_bars(bars: Sequence[Candle]) -> List[Candle]:
         buckets.setdefault(pidx, []).append(b)
 
     out: List[Candle] = []
+    if not buckets:
+        return out
+    max_pidx = max(buckets)
     for pidx in sorted(buckets):
         grp = sorted(buckets[pidx], key=lambda c: c.timestamp)
+        is_complete = (pidx < max_pidx) or (len(grp) >= 6)
         out.append(
             Candle(
-                timestamp=grp[0].timestamp,  # Stamp with bracket START so 14:30-15:00 is never confused with 15:00-15:30
+                timestamp=grp[0].timestamp,  # Stamp with bracket START
                 open=grp[0].open,
                 high=max(c.high for c in grp),
                 low=min(c.low for c in grp),
                 close=grp[-1].close,
                 volume=sum(c.volume for c in grp),
-                is_closed=True,
+                is_closed=is_complete,
             )
         )
     return out
