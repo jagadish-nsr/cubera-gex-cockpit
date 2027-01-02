@@ -5,16 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cubera GEX Lite — Nifty · Bank Nifty · Sensex</title>
   <meta name="description" content="Lighter Cubera GEX surface: Home boards plus per-index cockpit for NIFTY, BANKNIFTY, and SENSEX. Decision support only — no auto-execution.">
-  <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg">
-  <link rel="stylesheet" href="/static/css/cockpit.css?v=lite-4">
-  <link rel="stylesheet" href="/static/css/lite.css?v=14">
+  <link rel="icon" type="image/svg+xml" href="/static/img/cubera-logo-mark.svg?v=ledger">
+  <link rel="stylesheet" href="/static/css/fonts.css?v=1">
+  <link rel="preload" href="/static/fonts/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuLyfMZg.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8-qxjPQ.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/cockpit.css?v=lite-8">
+  <link rel="stylesheet" href="/static/css/lite.css?v=19">
+  <link rel="stylesheet" href="/static/css/ledger.css?v=18">
   <script>
     (function () {
       try {
+        function resolveTheme(raw) {
+          var t = String(raw || '').toLowerCase();
+          if (t === 'light' || t === 'paper') return 'light';
+          if (t === 'dark' || t === 'ink') return 'dark';
+          return '';
+        }
         var saved = localStorage.getItem('cubera_theme');
-        var theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        var theme = resolveTheme(saved) || 'dark';
         document.documentElement.setAttribute('data-theme', theme);
         if (theme === 'light') document.documentElement.classList.add('theme-light');
+        else document.documentElement.classList.add('theme-dark');
       } catch (e) { }
     })();
   </script>
@@ -23,10 +34,10 @@
   <div id="lite-app">
     <header class="lite-chrome" id="lite-chrome">
       <a href="/lite" class="lite-brand" aria-label="Cubera GEX Lite home">
-        <img src="/static/img/cubera-logo-mark.svg" alt="" class="lite-brand-logo" width="28" height="28">
+        <img src="/static/img/cubera-logo-mark.svg?v=ledger" alt="" class="lite-brand-logo" width="24" height="24">
         <span class="lite-brand-text">
           <span class="lite-brand-title">CUBERA</span>
-          <span class="lite-brand-badge">GEX Lite</span>
+          <span class="lite-brand-badge">GEX desk · Lite</span>
         </span>
       </a>
       <nav class="lite-tabs" id="lite-tabs" role="tablist" aria-label="Lite views">
@@ -47,12 +58,33 @@
       <!-- HOME -->
       <section id="tab-home" class="lite-pane active" role="tabpanel" data-pane="home">
         <div class="lite-stack">
+          <article class="ladder-card lite-card" id="home-kpi-card" aria-label="KPIs across indexes">
+            <div class="session-desk-head">
+              <span class="session-desk-title">KPIs · all indexes</span>
+              <span class="session-desk-meta">One card per index · name and value</span>
+            </div>
+            <div id="home-kpi-groups" class="lite-hk-groups">Loading KPIs…</div>
+          </article>
+
           <article class="ladder-card lite-card" id="home-alert-log-card" aria-label="Alert notification log">
             <div class="session-desk-head">
               <span class="session-desk-title">Alert notification log</span>
               <span id="home-alert-meta" class="session-desk-meta">All indexes</span>
             </div>
             <div id="home-alert-log" class="lite-alert-log">Loading alerts…</div>
+          </article>
+
+          <article class="ladder-card lite-card strike-sr-card" id="home-strike-sr-card" aria-label="Combined strike support and resistance">
+            <div class="structural-map-head">
+              <h3>Combined strike S/R (cash)</h3>
+              <span class="session-desk-meta">Nearest levels · fade idea · paper tally</span>
+            </div>
+            <p class="structural-map-summary">Same wick-reject store as Pro. Recommendation: fade a stored level — resistance → PE, support → CE. Read-only on Lite.</p>
+            <div class="lite-sr-grid" id="home-strike-sr-grid">
+              <div class="lite-sr-col strike-sr-block" data-symbol="NIFTY"><h3>NIFTY</h3><div class="lite-sr-body">Loading…</div></div>
+              <div class="lite-sr-col strike-sr-block" data-symbol="BANKNIFTY"><h3>BANKNIFTY</h3><div class="lite-sr-body">Loading…</div></div>
+              <div class="lite-sr-col strike-sr-block" data-symbol="SENSEX"><h3>SENSEX</h3><div class="lite-sr-body">Loading…</div></div>
+            </div>
           </article>
 
           <article class="ladder-card lite-card" id="home-session-qa-panel" aria-label="Session Desk Ask">
@@ -89,27 +121,6 @@
                 Decision support from stamped session facts — you confirm; chat never stages orders.
               </div>
             </details>
-          </article>
-
-          <article class="ladder-card lite-card" id="home-kpi-card" aria-label="KPIs across indexes">
-            <div class="session-desk-head">
-              <span class="session-desk-title">KPIs · all indexes</span>
-              <span class="session-desk-meta">One card per index · name and value</span>
-            </div>
-            <div id="home-kpi-groups" class="lite-hk-groups">Loading KPIs…</div>
-          </article>
-
-          <article class="ladder-card lite-card strike-sr-card" id="home-strike-sr-card" aria-label="Combined strike support and resistance">
-            <div class="structural-map-head">
-              <h3>Combined strike S/R (cash)</h3>
-              <span class="session-desk-meta">Nearest levels · fade idea · paper tally</span>
-            </div>
-            <p class="structural-map-summary">Same wick-reject store as Pro. Recommendation: fade a stored level — resistance → PE, support → CE. Read-only on Lite.</p>
-            <div class="lite-sr-grid" id="home-strike-sr-grid">
-              <div class="lite-sr-col strike-sr-block" data-symbol="NIFTY"><h3>NIFTY</h3><div class="lite-sr-body">Loading…</div></div>
-              <div class="lite-sr-col strike-sr-block" data-symbol="BANKNIFTY"><h3>BANKNIFTY</h3><div class="lite-sr-body">Loading…</div></div>
-              <div class="lite-sr-col strike-sr-block" data-symbol="SENSEX"><h3>SENSEX</h3><div class="lite-sr-body">Loading…</div></div>
-            </div>
           </article>
 
           <article class="ladder-card lite-card" id="home-preopen-card" aria-label="Pre-open news digest">
@@ -185,6 +196,6 @@
 
     <div id="lite-toast" class="lite-toast" hidden role="status"></div>
   </div>
-  <script src="/static/js/lite.js?v=29"></script>
+  <script src="/static/js/lite.js?v=38"></script>
 </body>
 </html>
